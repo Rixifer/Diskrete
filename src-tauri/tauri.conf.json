@@ -1,0 +1,58 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Diskrete",
+  "version": "0.3.0",
+  "identifier": "org.diskrete.desktop",
+  "build": {
+    "beforeDevCommand": "pnpm --dir ../ui dev",
+    "beforeBuildCommand": "pnpm --dir ../ui build",
+    "devUrl": "http://127.0.0.1:5173",
+    "frontendDist": "../ui/dist"
+  },
+  "app": {
+    "withGlobalTauri": false,
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob: diskrete-stream: http://diskrete-stream.localhost https://diskrete-stream.localhost; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+      "capabilities": ["default"]
+    },
+    "windows": [
+      {
+        "label": "main",
+        "title": "Diskrete",
+        "width": 1280,
+        "height": 800,
+        "resizable": true,
+        "visible": true,
+        "create": false
+      }
+    ],
+    "trayIcon": {
+      "id": "diskrete-tray",
+      "iconPath": "icons/icon.png",
+      "menuOnLeftClick": false
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "shortDescription": "BitTorrent client with fail-closed VPN and SOCKS5 compartments",
+    "longDescription": "Diskrete is a BitTorrent client with a desktop app, headless daemon, and CLI built around fail-closed network compartments, compartment-bound DNS, handle-pinned file confinement, private-tracker compliance, and opt-in authenticated remote access.",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico",
+      "icons/icon.png"
+    ],
+    "fileAssociations": [
+      {
+        "ext": ["torrent"],
+        "name": "BitTorrent Metainfo",
+        "description": "BitTorrent Metainfo File",
+        "mimeType": "application/x-bittorrent",
+        "role": "Viewer"
+      }
+    ]
+  }
+}

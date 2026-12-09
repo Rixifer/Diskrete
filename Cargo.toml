@@ -1,0 +1,64 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/bt-bencode",
+    "crates/bt-metainfo",
+    "crates/bt-wire",
+    "crates/bt-utp",
+    "crates/bt-dht",
+    "crates/bt-tracker",
+    "crates/bt-sys",
+    "crates/bt-net",
+    "crates/bt-disk",
+    "crates/bt-state",
+    "crates/bt-core",
+    "crates/bt-api",
+    "crates/bt-sim",
+    "crates/bt-app",
+]
+exclude = ["fuzz", "src-tauri"]
+
+[workspace.package]
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MPL-2.0"
+repository = "https://github.com/Rixifer/Diskrete"
+publish = false
+
+[workspace.dependencies]
+thiserror = "2.0"
+tokio = { version = "1.44", default-features = false, features = ["rt", "rt-multi-thread", "sync", "time", "macros"] }
+sha1 = { version = "0.11", default-features = false }
+sha2 = { version = "0.11", default-features = false }
+num-bigint = "0.5"
+getrandom = "0.4"
+regex = "1.11"
+unicode-normalization = "0.1"
+ed25519-dalek = "3"
+
+bt-bencode = { version = "0.3.0", path = "crates/bt-bencode" }
+bt-metainfo = { version = "0.3.0", path = "crates/bt-metainfo" }
+bt-wire = { version = "0.3.0", path = "crates/bt-wire" }
+bt-utp = { version = "0.3.0", path = "crates/bt-utp" }
+bt-dht = { version = "0.3.0", path = "crates/bt-dht" }
+bt-tracker = { version = "0.3.0", path = "crates/bt-tracker" }
+bt-sys = { version = "0.3.0", path = "crates/bt-sys" }
+bt-net = { version = "0.3.0", path = "crates/bt-net" }
+bt-disk = { version = "0.3.0", path = "crates/bt-disk" }
+bt-state = { version = "0.3.0", path = "crates/bt-state" }
+bt-core = { version = "0.3.0", path = "crates/bt-core" }
+bt-api = { version = "0.3.0", path = "crates/bt-api" }
+bt-sim = { version = "0.3.0", path = "crates/bt-sim" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+disallowed_types = "deny"
+disallowed_methods = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+overflow-checks = true

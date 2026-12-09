@@ -1,0 +1,20 @@
+# `bt-sys` is permitted to construct local Unix domain sockets strictly for
+# OS-confined control IPC (`crates/bt-sys/src/ipc.rs`). All ambient TCP/UDP,
+# raw `socket2`, and OS DNS resolution remain strictly forbidden here.
+
+disallowed-types = [
+    { path = "std::net::TcpStream", allow-invalid = true, reason = "Ambient OS networking forbidden in bt-sys; use bt_net::NetTransport" },
+    { path = "std::net::TcpListener", allow-invalid = true, reason = "Ambient OS networking forbidden in bt-sys; use bt_net::NetTransport" },
+    { path = "std::net::UdpSocket", allow-invalid = true, reason = "Ambient OS networking forbidden in bt-sys; use bt_net::NetTransport" },
+    { path = "std::net::ToSocketAddrs", allow-invalid = true, reason = "Ambient OS DNS resolution forbidden in bt-sys; use bt_net::DnsResolver" },
+    { path = "tokio::net::TcpStream", allow-invalid = true, reason = "Ambient Tokio networking forbidden in bt-sys; use bt_net::NetTransport" },
+    { path = "tokio::net::TcpListener", allow-invalid = true, reason = "Ambient Tokio networking forbidden in bt-sys; use bt_net::NetTransport" },
+    { path = "tokio::net::TcpSocket", allow-invalid = true, reason = "Ambient Tokio TcpSocket forbidden in bt-sys; use bt_net::NetTransport" },
+    { path = "tokio::net::UdpSocket", allow-invalid = true, reason = "Ambient Tokio networking forbidden in bt-sys; use bt_net::NetTransport" },
+    { path = "socket2::Socket", allow-invalid = true, reason = "Raw socket2 construction forbidden in bt-sys; use bt_net::NetTransport" },
+]
+
+disallowed-methods = [
+    { path = "std::net::ToSocketAddrs::to_socket_addrs", allow-invalid = true, reason = "Ambient OS DNS resolution forbidden in bt-sys; use bt_net::DnsResolver" },
+    { path = "tokio::net::lookup_host", allow-invalid = true, reason = "Ambient Tokio DNS resolution forbidden in bt-sys; use bt_net::DnsResolver" },
+]

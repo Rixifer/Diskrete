@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=Diskrete
+GenericName=BitTorrent Client
+Comment=BitTorrent client with fail-closed VPN and SOCKS5 compartments
+Exec=diskrete-desktop %U
+Icon=org.diskrete.Desktop
+Terminal=false
+Categories=Network;FileTransfer;P2P;
+Keywords=bittorrent;torrent;magnet;vpn;privacy;p2p;
+MimeType=application/x-bittorrent;x-scheme-handler/magnet;
+StartupNotify=true
+StartupWMClass=diskrete-desktop

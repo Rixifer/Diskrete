@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-desktop-reveal-path"
+description = "Enables the desktop_reveal_path command without any pre-configured scope."
+commands.allow = ["desktop_reveal_path"]
+
+[[permission]]
+identifier = "deny-desktop-reveal-path"
+description = "Denies the desktop_reveal_path command without any pre-configured scope."
+commands.deny = ["desktop_reveal_path"]

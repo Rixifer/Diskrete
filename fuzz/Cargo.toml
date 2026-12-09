@@ -1,0 +1,113 @@
+[package]
+name = "bt-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "MPL-2.0"
+repository = "https://github.com/Rixifer/Diskrete"
+
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+bt-bencode = { path = "../crates/bt-bencode" }
+bt-metainfo = { path = "../crates/bt-metainfo" }
+bt-wire = { path = "../crates/bt-wire" }
+bt-utp = { path = "../crates/bt-utp" }
+bt-dht = { path = "../crates/bt-dht" }
+bt-tracker = { path = "../crates/bt-tracker" }
+bt-api = { path = "../crates/bt-api" }
+bt-core = { path = "../crates/bt-core" }
+bt-net = { path = "../crates/bt-net" }
+bt-disk = { path = "../crates/bt-disk" }
+bt-state = { path = "../crates/bt-state" }
+bt-app = { path = "../crates/bt-app" }
+bt-sys = { path = "../crates/bt-sys" }
+
+[[bin]]
+name = "fuzz_bencode"
+path = "fuzz_targets/fuzz_bencode.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_metainfo"
+path = "fuzz_targets/fuzz_metainfo.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_magnet"
+path = "fuzz_targets/fuzz_magnet.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_wire"
+path = "fuzz_targets/fuzz_wire.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_mse"
+path = "fuzz_targets/fuzz_mse.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_utp"
+path = "fuzz_targets/fuzz_utp.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_dht"
+path = "fuzz_targets/fuzz_dht.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_tracker"
+path = "fuzz_targets/fuzz_tracker.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_api"
+path = "fuzz_targets/fuzz_api.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_rss"
+path = "fuzz_targets/fuzz_rss.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_layout"
+path = "fuzz_targets/fuzz_layout.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_peer_driver"
+path = "fuzz_targets/fuzz_peer_driver.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_net_parsers"
+path = "fuzz_targets/fuzz_net_parsers.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_nat_lsd"
+path = "fuzz_targets/fuzz_nat_lsd.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_scanner"
+path = "fuzz_targets/fuzz_scanner.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_disk_parts"
+path = "fuzz_targets/fuzz_disk_parts.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_misc_parsers"
+path = "fuzz_targets/fuzz_misc_parsers.rs"
+doc = false

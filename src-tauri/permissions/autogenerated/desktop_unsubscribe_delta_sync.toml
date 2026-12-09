@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-desktop-unsubscribe-delta-sync"
+description = "Enables the desktop_unsubscribe_delta_sync command without any pre-configured scope."
+commands.allow = ["desktop_unsubscribe_delta_sync"]
+
+[[permission]]
+identifier = "deny-desktop-unsubscribe-delta-sync"
+description = "Denies the desktop_unsubscribe_delta_sync command without any pre-configured scope."
+commands.deny = ["desktop_unsubscribe_delta_sync"]

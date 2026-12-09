@@ -1,0 +1,24 @@
+{
+  "identifier": "default",
+  "description": "Least-privilege desktop UI capability for Diskrete (zero ambient shell or fs wildcards)",
+  "windows": ["main"],
+  "permissions": [
+    "core:default",
+    "core:event:default",
+    "core:window:allow-show",
+    "core:window:allow-hide",
+    "core:window:allow-set-focus",
+    "allow-desktop-get-environment",
+    "allow-desktop-bridge-request",
+    "allow-desktop-subscribe-delta-sync",
+    "allow-desktop-unsubscribe-delta-sync",
+    "allow-desktop-resolve-stream-url",
+    "allow-desktop-pick-directory",
+    "allow-desktop-reveal-path",
+    "allow-desktop-run-leak-self-test",
+    "allow-desktop-set-close-to-tray",
+    "allow-desktop-pick-import-source",
+    "allow-desktop-preview-migration",
+    "allow-desktop-execute-migration"
+  ]
+}

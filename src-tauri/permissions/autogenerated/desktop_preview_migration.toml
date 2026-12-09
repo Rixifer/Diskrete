@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-desktop-preview-migration"
+description = "Enables the desktop_preview_migration command without any pre-configured scope."
+commands.allow = ["desktop_preview_migration"]
+
+[[permission]]
+identifier = "deny-desktop-preview-migration"
+description = "Denies the desktop_preview_migration command without any pre-configured scope."
+commands.deny = ["desktop_preview_migration"]

@@ -1,0 +1,32 @@
+[package]
+name = "bt-net"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Fail-closed network compartments, compartment-bound DNS (DoH/DoT), SOCKS5, TLS, and pooled HTTP transport"
+
+[dependencies]
+bt-sim.workspace = true
+bt-sys.workspace = true
+getrandom.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+rustls-pki-types = "1"
+rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "std"] }
+sha2.workspace = true
+socket2 = "0.6"
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "io-util", "sync", "time"] }
+
+[dev-dependencies]
+bt-bencode.workspace = true
+bt-metainfo.workspace = true
+bt-wire.workspace = true
+ed25519-dalek = "3"
+rcgen = "0.14"
+
+[lints]
+workspace = true

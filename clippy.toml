@@ -1,0 +1,25 @@
+# Workspace-wide Ambient Network & IPC Socket Ban.
+# Only `bt-net` (via `crates/bt-net/clippy.toml`) may instantiate OS network sockets,
+# and only `bt-sys` (via `crates/bt-sys/clippy.toml`) may open OS-confined local Unix IPC sockets.
+# Ambient DNS resolution remains forbidden everywhere. Never add `#[allow(clippy::disallowed_*)]`.
+
+disallowed-types = [
+    { path = "std::net::TcpStream", allow-invalid = true, reason = "Ambient OS networking forbidden outside bt-net; use bt_net::NetTransport" },
+    { path = "std::net::TcpListener", allow-invalid = true, reason = "Ambient OS networking forbidden outside bt-net; use bt_net::NetTransport" },
+    { path = "std::net::UdpSocket", allow-invalid = true, reason = "Ambient OS networking forbidden outside bt-net; use bt_net::NetTransport" },
+    { path = "std::net::ToSocketAddrs", allow-invalid = true, reason = "Ambient OS DNS resolution forbidden outside bt-net; use bt_net::DnsResolver" },
+    { path = "tokio::net::TcpStream", allow-invalid = true, reason = "Ambient Tokio networking forbidden outside bt-net; use bt_net::NetTransport" },
+    { path = "tokio::net::TcpListener", allow-invalid = true, reason = "Ambient Tokio networking forbidden outside bt-net; use bt_net::NetTransport" },
+    { path = "tokio::net::TcpSocket", allow-invalid = true, reason = "Ambient Tokio TcpSocket forbidden outside bt-net; use bt_net::NetTransport" },
+    { path = "tokio::net::UdpSocket", allow-invalid = true, reason = "Ambient Tokio networking forbidden outside bt-net; use bt_net::NetTransport" },
+    { path = "tokio::net::UnixStream", allow-invalid = true, reason = "Local Unix IPC sockets restricted to bt-sys::ipc; use bt_sys OS-confined helpers" },
+    { path = "tokio::net::UnixListener", allow-invalid = true, reason = "Local Unix IPC sockets restricted to bt-sys::ipc; use bt_sys OS-confined helpers" },
+    { path = "std::os::unix::net::UnixStream", allow-invalid = true, reason = "Local Unix IPC sockets restricted to bt-sys::ipc; use bt_sys OS-confined helpers" },
+    { path = "std::os::unix::net::UnixListener", allow-invalid = true, reason = "Local Unix IPC sockets restricted to bt-sys::ipc; use bt_sys OS-confined helpers" },
+    { path = "socket2::Socket", allow-invalid = true, reason = "Raw socket2 construction forbidden outside bt-net; use bt_net::NetTransport" },
+]
+
+disallowed-methods = [
+    { path = "std::net::ToSocketAddrs::to_socket_addrs", allow-invalid = true, reason = "Ambient OS DNS resolution forbidden outside bt-net; use bt_net::DnsResolver" },
+    { path = "tokio::net::lookup_host", allow-invalid = true, reason = "Ambient Tokio DNS resolution forbidden outside bt-net; use bt_net::DnsResolver" },
+]

@@ -1,0 +1,418 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      run_fuzz_smoke:
+        description: "Run bounded libFuzzer smoke pass across all 17 fuzz targets"
+        type: boolean
+        default: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  changes:
+    name: Detect Changed Paths
+    runs-on: ubuntu-latest
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+      ui: ${{ steps.filter.outputs.ui }}
+      tauri: ${{ steps.filter.outputs.tauri }}
+      wfp: ${{ steps.filter.outputs.wfp }}
+      netns: ${{ steps.filter.outputs.netns }}
+      bt_sys: ${{ steps.filter.outputs.bt_sys }}
+      fuzz: ${{ steps.filter.outputs.fuzz }}
+      deny: ${{ steps.filter.outputs.deny }}
+      packaging: ${{ steps.filter.outputs.packaging }}
+    steps:
+      - if: github.event_name == 'pull_request' || github.event_name == 'push'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          set_all_true() {
+            for key in rust ui tauri wfp netns bt_sys fuzz deny packaging; do
+              echo "${key}=true" >> "$GITHUB_OUTPUT"
+            done
+          }
+
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            CHANGED=$(git diff --name-only "$BASE_SHA...$HEAD_SHA" 2>/dev/null || git diff --name-only "$BASE_SHA" "$HEAD_SHA" 2>/dev/null || true)
+          elif [ "$EVENT_NAME" = "push" ]; then
+            if [ -z "$BEFORE_SHA" ] || [ "$BEFORE_SHA" = "0000000000000000000000000000000000000000" ]; then
+              set_all_true
+              exit 0
+            fi
+            CHANGED=$(git diff --name-only "$BEFORE_SHA" "$HEAD_SHA" 2>/dev/null || true)
+          else
+            set_all_true
+            exit 0
+          fi
+
+          if [ -z "$CHANGED" ]; then
+            set_all_true
+            exit 0
+          fi
+
+          rust=false
+          ui=false
+          tauri=false
+          wfp=false
+          netns=false
+          bt_sys=false
+          fuzz=false
+          deny=false
+          packaging=false
+
+          while IFS= read -r path; do
+            [ -z "$path" ] && continue
+            case "$path" in
+              .github/workflows/release.yml)
+                packaging=true
+                ;;
+              .github/*)
+                rust=true
+                ui=true
+                tauri=true
+                wfp=true
+                netns=true
+                bt_sys=true
+                fuzz=true
+                deny=true
+                packaging=true
+                ;;
+              Cargo.toml|Cargo.lock|rust-toolchain.toml)
+                rust=true
+                tauri=true
+                wfp=true
+                netns=true
+                bt_sys=true
+                fuzz=true
+                deny=true
+                ;;
+              clippy.toml)
+                rust=true
+                tauri=true
+                wfp=true
+                fuzz=true
+                ;;
+              deny.toml)
+                deny=true
+                ;;
+              crates/bt-sys/*)
+                rust=true
+                tauri=true
+                netns=true
+                bt_sys=true
+                fuzz=true
+                case "$path" in
+                  */Cargo.toml) deny=true ;;
+                esac
+                ;;
+              crates/bt-net/*|crates/bt-sim/*)
+                rust=true
+                tauri=true
+                netns=true
+                fuzz=true
+                case "$path" in
+                  */Cargo.toml) deny=true ;;
+                esac
+                ;;
+              crates/*)
+                rust=true
+                tauri=true
+                fuzz=true
+                case "$path" in
+                  */Cargo.toml) deny=true ;;
+                esac
+                ;;
+              src-tauri/*)
+                tauri=true
+                case "$path" in
+                  src-tauri/Cargo.toml|src-tauri/Cargo.lock) deny=true ;;
+                esac
+                ;;
+              ui/*)
+                ui=true
+                ;;
+              tools/diskrete-wfp-helper/*)
+                wfp=true
+                case "$path" in
+                  */Cargo.toml|*/Cargo.lock) deny=true ;;
+                esac
+                ;;
+              tests/netns/*)
+                netns=true
+                ;;
+              fuzz/*|tests/fuzz/*)
+                fuzz=true
+                ;;
+              packaging/*|docs/*|*.md|LICENSE|.gitattributes|.gitignore)
+                packaging=true
+                ;;
+              *)
+                rust=true
+                packaging=true
+                ;;
+            esac
+          done <<< "$CHANGED"
+
+          {
+            echo "rust=$rust"
+            echo "ui=$ui"
+            echo "tauri=$tauri"
+            echo "wfp=$wfp"
+            echo "netns=$netns"
+            echo "bt_sys=$bt_sys"
+            echo "fuzz=$fuzz"
+            echo "deny=$deny"
+            echo "packaging=$packaging"
+          } | tee -a "$GITHUB_OUTPUT"
+
+  fmt:
+    name: Format Check
+    needs: changes
+    if: >-
+      needs.changes.outputs.rust == 'true' ||
+      needs.changes.outputs.tauri == 'true' ||
+      needs.changes.outputs.wfp == 'true' ||
+      needs.changes.outputs.fuzz == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+      - run: rustfmt --edition 2024 --check src-tauri/src/main.rs fuzz/fuzz_targets/*.rs
+      - run: cargo fmt --manifest-path tools/diskrete-wfp-helper/Cargo.toml --all -- --check
+
+  clippy:
+    name: Clippy & Privacy Firewall
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Verify no ambient-network clippy bypasses exist
+        run: |
+          if grep -rn --include="*.rs" "disallowed_types\|disallowed_methods" crates/ fuzz/ src-tauri/; then
+            echo "Forbidden allow/suppression of disallowed network lints detected"
+            exit 1
+          fi
+      - name: Fetch locked crates for offline clippy build
+        run: cargo fetch --locked
+      - run: cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+
+  test:
+    name: Test Suite (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Fetch locked crates for offline test build
+        run: cargo fetch --locked
+      - run: cargo test --workspace --locked --offline --no-fail-fast
+
+  ui-and-tauri:
+    name: UI SPA Check & Tauri v2 Compile Check
+    needs: changes
+    if: >-
+      needs.changes.outputs.ui == 'true' ||
+      needs.changes.outputs.tauri == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 10
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+      - name: Install Linux WebKitGTK & Tray dependencies for Tauri v2
+        if: needs.changes.outputs.tauri == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libxdo-dev \
+            libssl-dev \
+            libgtk-3-dev
+      - if: needs.changes.outputs.tauri == 'true'
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - if: needs.changes.outputs.tauri == 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: |
+            .
+            src-tauri
+      - run: pnpm --dir ui install --frozen-lockfile
+      - run: pnpm --dir ui check
+      - name: Fetch locked crates for offline Tauri check
+        if: needs.changes.outputs.tauri == 'true'
+        run: cargo fetch --manifest-path src-tauri/Cargo.toml --locked
+      - if: needs.changes.outputs.tauri == 'true'
+        run: cargo check --manifest-path src-tauri/Cargo.toml --locked --offline
+
+  wfp-helper:
+    name: WFP Helper Check (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.wfp == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: tools/diskrete-wfp-helper
+      - name: Fetch locked crates for offline WFP helper check
+        run: cargo fetch --manifest-path tools/diskrete-wfp-helper/Cargo.toml --locked
+      - run: cargo clippy --manifest-path tools/diskrete-wfp-helper/Cargo.toml --all-targets --locked --offline -- -D warnings
+      - run: cargo test --manifest-path tools/diskrete-wfp-helper/Cargo.toml --locked --offline --no-fail-fast
+
+  netns-zero-leak:
+    name: Linux ip netns Zero-Leak Proof
+    needs: changes
+    if: needs.changes.outputs.netns == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install iproute2 and tcpdump
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y iproute2 tcpdump python3
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Run root ip netns zero-leak verification
+        run: |
+          cargo build -p bt-net --example netns_probe --locked
+          sudo env "PATH=$PATH" CARGO_TARGET_DIR="$PWD/target" SKIP_BUILD=1 ./tests/netns/run_netns_leak_test.sh
+
+  deny:
+    name: Cargo Deny (SPDX, Bans & Advisories)
+    needs: changes
+    if: needs.changes.outputs.deny == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # Dependency Cooldown Policy: lockfile updates must observe a minimum 7-day
+      # release cooldown (except vetted zero-day security patches).
+      - name: Cargo Deny (Workspace)
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        with:
+          command: check
+      - name: Cargo Deny (Desktop Tauri v2)
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        with:
+          command: check
+          manifest-path: src-tauri/Cargo.toml
+      - name: Cargo Deny (WFP Helper)
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        with:
+          command: check
+          manifest-path: tools/diskrete-wfp-helper/Cargo.toml
+
+  miri:
+    name: Miri Soundness Check (bt-sys)
+    needs: changes
+    if: needs.changes.outputs.bt_sys == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@6a52aad76a94a5fbc50d567bb5be24419801c1fb # nightly
+        with:
+          components: miri
+      - run: cargo +nightly miri test -p bt-sys --locked
+
+  fuzz-smoke:
+    name: Fuzz Targets Check & Scheduled Smoke
+    needs: changes
+    if: needs.changes.outputs.fuzz == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: fuzz
+      - run: rustfmt --edition 2024 --check fuzz/fuzz_targets/*.rs
+      - name: Fetch locked fuzz crates for offline check
+        run: cargo fetch --manifest-path fuzz/Cargo.toml --locked
+      - run: cargo check --manifest-path fuzz/Cargo.toml --bins --locked --offline
+      - run: cargo clippy --manifest-path fuzz/Cargo.toml --bins --locked --offline -- -D warnings
+      - name: Install nightly toolchain for scheduled libFuzzer smoke run
+        if: inputs.run_fuzz_smoke == true
+        uses: dtolnay/rust-toolchain@6a52aad76a94a5fbc50d567bb5be24419801c1fb # nightly
+      - name: Run bounded libFuzzer smoke pass across all 17 targets
+        if: inputs.run_fuzz_smoke == true
+        run: |
+          cargo install cargo-fuzz --locked
+          FUZZ_TIME_PER_TARGET=15 FUZZ_ARTIFACT_DIR="$RUNNER_TEMP/fuzz-artifacts" ./tests/fuzz/run_24h_campaign.sh
+      - name: Upload fuzz crash artifacts on failure
+        if: failure() && inputs.run_fuzz_smoke == true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fuzz-smoke-artifacts
+          path: ${{ runner.temp }}/fuzz-artifacts
+
+  packaging-check:
+    name: Packaging & Script Checks
+    needs: changes
+    if: needs.changes.outputs.packaging == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - name: Validate packaging script syntax
+        run: |
+          shopt -s nullglob
+          for f in packaging/scripts/*.mjs; do node --check "$f"; done
+          for f in packaging/scripts/*.sh; do bash -n "$f"; done
+      - if: needs.changes.outputs.rust != 'true'
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - if: needs.changes.outputs.rust != 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Fetch locked crates for packaging test
+        if: needs.changes.outputs.rust != 'true'
+        run: cargo fetch --locked
+      - name: Run release packaging integration tests
+        if: needs.changes.outputs.rust != 'true'
+        run: cargo test -p bt-app --test integration release_packaging --locked --offline

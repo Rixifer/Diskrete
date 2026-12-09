@@ -1,0 +1,22 @@
+[package]
+name = "bt-metainfo"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "BitTorrent v1, v2 (BEP 52), and hybrid metainfo parser, magnet URI codec, and path sanitizer"
+
+[dependencies]
+bt-bencode.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+unicode-normalization.workspace = true
+
+[dev-dependencies]
+bt-sim.workspace = true
+
+[lints]
+workspace = true

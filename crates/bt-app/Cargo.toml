@@ -1,0 +1,39 @@
+[package]
+name = "bt-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Diskrete headless daemon (diskreted), CLI (diskrete-ctl), desktop bridge, and signed release verifier"
+
+[dependencies]
+argon2 = "0.6"
+base64 = "0.23"
+bt-api.workspace = true
+bt-core.workspace = true
+bt-disk.workspace = true
+bt-metainfo.workspace = true
+bt-net.workspace = true
+bt-sim.workspace = true
+bt-state.workspace = true
+bt-sys.workspace = true
+bt-tracker.workspace = true
+chacha20poly1305 = { version = "0.11", features = ["zeroize", "getrandom"] }
+ed25519-dalek.workspace = true
+getrandom.workspace = true
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time", "macros", "signal"] }
+zeroize = "1.9"
+
+[dev-dependencies]
+bt-bencode.workspace = true
+getrandom.workspace = true
+sha1.workspace = true
+
+[lints]
+workspace = true

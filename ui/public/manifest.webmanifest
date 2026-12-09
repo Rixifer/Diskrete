@@ -1,0 +1,34 @@
+{
+  "name": "Diskrete Remote",
+  "short_name": "Diskrete",
+  "description": "Privacy-first BitTorrent desktop interface & mobile Phone Remote PWA",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#181b20",
+  "theme_color": "#181b20",
+  "icons": [
+    {
+      "src": "./icons/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "./icons/icon-maskable.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "maskable"
+    }
+  ],
+  "share_target": {
+    "action": "./",
+    "method": "GET",
+    "params": {
+      "title": "title",
+      "text": "text",
+      "url": "magnet"
+    }
+  }
+}

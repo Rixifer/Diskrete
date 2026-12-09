@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-desktop-execute-migration"
+description = "Enables the desktop_execute_migration command without any pre-configured scope."
+commands.allow = ["desktop_execute_migration"]
+
+[[permission]]
+identifier = "deny-desktop-execute-migration"
+description = "Denies the desktop_execute_migration command without any pre-configured scope."
+commands.deny = ["desktop_execute_migration"]

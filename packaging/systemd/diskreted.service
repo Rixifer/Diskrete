@@ -1,0 +1,116 @@
+# Hardened systemd service unit for Diskrete headless daemon (`diskreted`)
+#
+# Install:
+#   sudo useradd --system --home-dir /var/lib/diskrete --shell /usr/sbin/nologin diskrete
+#   sudo install -D -m 0755 target/release/diskreted /usr/local/bin/diskreted
+#   sudo install -D -m 0755 target/release/diskrete-ctl /usr/local/bin/diskrete-ctl
+#   sudo install -D -m 0644 packaging/systemd/diskreted.service /etc/systemd/system/diskreted.service
+#   sudo install -d -m 0700 /etc/diskrete
+#   sudo sh -c 'umask 077; head -c 32 /dev/urandom | base64 > /etc/diskrete/vault-passphrase'
+#   sudo systemctl daemon-reload && sudo systemctl enable --now diskreted.service
+#
+# Vault key (required): a system service has no OS keystore session, so `diskreted` refuses to
+# start without an explicit vault key source (fail-closed; it never falls back to a plaintext
+# key on its own). This unit passes `/etc/diskrete/vault-passphrase` (mode 0600, root-owned,
+# created by the install steps above) as the systemd credential `diskrete_vault_passphrase`,
+# which `diskreted` reads from `$CREDENTIALS_DIRECTORY`. Back this file up: losing it makes the
+# encrypted vault (tracker passkeys, LAN TLS identity, API secrets) unreadable. If the file is
+# missing, systemd fails the unit before the daemon starts.
+#
+# Documented Network Compartment CLI Flags (`diskreted`):
+#   --compartment-mode <clearnet|vpn_interface|socks5_proxy|i2p_sam>
+#     Fail-closed egress policy. Use `vpn_interface` or `socks5_proxy` in production
+#     so zero clearnet packets leak if the VPN interface drops or proxy fails.
+#     Note: `i2p_sam` is an unimplemented fail-closed stub in v0.3 (rejects all traffic).
+#   --vpn-interface <iface>
+#     Required for `vpn_interface` mode (e.g. `wg0`, `tun0`); optional bind interface
+#     for `socks5_proxy` mode.
+#   --socks5-endpoint <host:port>
+#     Required for `socks5_proxy` mode (e.g. `127.0.0.1:1080`, `proxy_hostnames=true`).
+#   --i2p-sam <ip:port>
+#     SAMv3 TCP bridge address for `i2p_sam` mode (default `127.0.0.1:7656`).
+#     NOTE: Unimplemented in v0.3; `i2p_sam` fails closed and rejects all connections.
+#   --dns-policy <interface_dns_only|proxy_remote_only|bound_doh:<url>|bound_dot:<host:port>>
+#     Compartment-bound DNS resolution policy (zero ambient OS DNS).
+#   --dns-endpoint <endpoint>
+#     Additional DoH/DoT resolver endpoint(s) when using `bound_doh` or `bound_dot`.
+#   --data-dir <path>
+#     State/WAL/vault directory (mode 0700).
+#   --ipc <socket-path>
+#     Owner-only (0600) Unix domain socket path for `diskrete-ctl` (zero localhost TCP ports).
+#   --save-root <path>
+#     Approved download root enforced for `StandardRemote` API callers.
+#
+# Optional overrides can be placed in `/etc/diskrete/diskreted.env` (mode 0600, root-owned):
+#   DISKRETED_COMPARTMENT_ARGS="--compartment-mode vpn_interface --vpn-interface wg0 --dns-policy bound_doh:https://1.1.1.1/dns-query"
+
+[Unit]
+Description=Diskrete Privacy-First BitTorrent Daemon (fail-closed network compartments)
+Documentation=https://github.com/Rixifer/Diskrete
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=diskrete
+Group=diskrete
+
+# State (`/var/lib/diskrete`) and IPC runtime (`/run/diskrete`) with strict 0700 dirs.
+StateDirectory=diskrete
+StateDirectoryMode=0700
+RuntimeDirectory=diskrete
+RuntimeDirectoryMode=0700
+WorkingDirectory=/var/lib/diskrete
+
+# Default fail-closed VPN compartment (`wg0`). Override via `/etc/diskrete/diskreted.env`.
+Environment="DISKRETED_COMPARTMENT_ARGS=--compartment-mode vpn_interface --vpn-interface wg0 --dns-policy interface_dns_only"
+EnvironmentFile=-/etc/diskrete/diskreted.env
+
+# Vault key source (see "Vault key" above): exposed to the daemon only, via $CREDENTIALS_DIRECTORY.
+LoadCredential=diskrete_vault_passphrase:/etc/diskrete/vault-passphrase
+
+ExecStart=/usr/local/bin/diskreted \
+  --data-dir /var/lib/diskrete \
+  --ipc /run/diskrete/diskreted.sock \
+  --save-root /var/lib/diskrete/downloads \
+  ${DISKRETED_COMPARTMENT_ARGS}
+ExecStop=/usr/local/bin/diskrete-ctl --ipc /run/diskrete/diskreted.sock shutdown
+KillSignal=SIGINT
+TimeoutStopSec=5
+Restart=on-failure
+RestartSec=3
+
+# Filesystem, privilege, memory, and syscall hardening
+UMask=0077
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictFileSystems=@basic-api @common-block
+LimitNOFILE=4096
+LimitCORE=0
+ProtectProc=invisible
+# Kernel-enforced interface allowlist matching the default `--vpn-interface wg0`.
+# Override via `systemctl edit diskreted.service` if using a different VPN device
+# (e.g. `RestrictNetworkInterfaces=lo tun0`) or `socks5_proxy` mode.
+RestrictNetworkInterfaces=lo wg0
+
+[Install]
+WantedBy=multi-user.target

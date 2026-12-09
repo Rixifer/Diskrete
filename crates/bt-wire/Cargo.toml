@@ -1,0 +1,24 @@
+[package]
+name = "bt-wire"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "BitTorrent peer wire codec, BEP 10 extensions, IP blocklist, and MSE/PE stream obfuscation"
+
+[dependencies]
+bt-bencode.workspace = true
+bt-metainfo.workspace = true
+getrandom.workspace = true
+num-bigint.workspace = true
+sha1.workspace = true
+thiserror.workspace = true
+zeroize = "1.9"
+
+[dev-dependencies]
+bt-sim.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,38 @@
+[package]
+name = "bt-api"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Owner-only Local IPC and opt-in LAN HTTPS REST/WebSocket control plane, RBAC auth, and HTTP Range streaming"
+
+[dependencies]
+argon2 = "0.6"
+base64 = "0.23"
+bt-bencode.workspace = true
+bt-core.workspace = true
+bt-disk.workspace = true
+bt-metainfo.workspace = true
+bt-net.workspace = true
+bt-sim.workspace = true
+bt-state.workspace = true
+bt-sys.workspace = true
+bytes = "1.12"
+getrandom.workspace = true
+parking_lot = "0.12"
+rcgen = "0.14"
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+rustls-pki-types = "1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha1.workspace = true
+sha2.workspace = true
+subtle = "2.6"
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "io-util", "sync", "time", "macros"] }
+zeroize = "1.9"
+
+[lints]
+workspace = true

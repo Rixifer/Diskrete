@@ -1,0 +1,85 @@
+# Flathub manifest for Diskrete Desktop (`org.diskrete.Desktop`).
+#
+# Offline Flathub build requirements:
+#   Flatpak builds run with `--sandbox` and without network access (`build-args`
+#   must never grant `--share=network`). Before submitting to Flathub:
+#     1. Generate offline Cargo source manifests from the locked workspace and
+#        Tauri lockfiles using `flatpak-cargo-generator.py`:
+#          python3 flatpak-cargo-generator.py Cargo.lock -o cargo-sources.json
+#          python3 flatpak-cargo-generator.py src-tauri/Cargo.lock -o tauri-cargo-sources.json
+#     2. Generate offline pnpm/npm sources from the locked UI lockfile using
+#        `flatpak-node-generator`:
+#          flatpak-node-generator pnpm ui/pnpm-lock.yaml -o pnpm-sources.json
+#     3. For Flathub release submissions, replace the local `type: dir` source
+#        entry below with the pinned release tarball (`type: archive`, `url`,
+#        and `sha256` matching `SHA256SUMS` / signed `release-manifest.json`)
+#        and pass `DISKRETE_PINNED_RELEASE_PUBKEY_HEX` in `build-options.env`.
+id: org.diskrete.Desktop
+runtime: org.gnome.Platform
+runtime-version: "48"
+sdk: org.gnome.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+  - org.freedesktop.Sdk.Extension.node22
+command: diskrete-desktop
+
+finish-args:
+  # Required for X11/WebKitGTK shared memory and GPU acceleration
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  # Peer/tracker/compartment networking inside the supervised `diskreted` daemon
+  - --share=network
+  # Native Linux Secret Service vault key wrapping (`crates/bt-sys`)
+  - --talk-name=org.freedesktop.secrets
+  # Desktop system tray icon integration
+  - --talk-name=org.kde.StatusNotifierWatcher
+  # Least-privilege save root matching `default_downloads_dir`; additional save
+  # roots can be picked via the XDG Desktop Portal file chooser dialog
+  - --filesystem=xdg-download
+  # Point `diskrete-desktop` directly to the bundled `diskreted` supervisor binary
+  - --env=BT_DISKRETED_BIN=/app/bin/diskreted
+
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin:/usr/lib/sdk/node22/bin
+  env:
+    CARGO_HOME: /run/build/diskrete/cargo
+    CARGO_NET_OFFLINE: "true"
+    CARGO_INCREMENTAL: "0"
+    RUSTFLAGS: --remap-path-prefix=/run/build/diskrete=/src
+
+modules:
+  - name: diskrete
+    buildsystem: simple
+    build-commands:
+      - pnpm --dir ui install --offline --frozen-lockfile
+      - pnpm --dir ui build
+      - cargo build --locked --offline --release -p bt-app --bins
+      - cargo build --manifest-path src-tauri/Cargo.toml --locked --offline --release --features tauri/custom-protocol
+      - install -Dm0755 target/release/diskreted /app/bin/diskreted
+      - install -Dm0755 target/release/diskrete-ctl /app/bin/diskrete-ctl
+      - install -Dm0755 src-tauri/target/release/diskrete-desktop /app/bin/diskrete-desktop
+      - install -Dm0644 packaging/systemd/diskreted.service /app/share/doc/diskrete/diskreted.service
+      - install -Dm0644 LICENSE /app/share/licenses/diskrete/LICENSE
+      - install -Dm0644 packaging/flathub/org.diskrete.Desktop.desktop /app/share/applications/org.diskrete.Desktop.desktop
+      - install -Dm0644 packaging/flathub/org.diskrete.Desktop.metainfo.xml /app/share/metainfo/org.diskrete.Desktop.metainfo.xml
+      - install -Dm0644 src-tauri/icons/32x32.png /app/share/icons/hicolor/32x32/apps/org.diskrete.Desktop.png
+      - install -Dm0644 src-tauri/icons/128x128.png /app/share/icons/hicolor/128x128/apps/org.diskrete.Desktop.png
+      - install -Dm0644 src-tauri/icons/128x128@2x.png /app/share/icons/hicolor/256x256/apps/org.diskrete.Desktop.png
+      - install -Dm0644 src-tauri/icons/icon.png /app/share/icons/hicolor/512x512/apps/org.diskrete.Desktop.png
+    sources:
+      - type: dir
+        path: ../..
+      - type: inline
+        dest: cargo
+        dest-filename: config.toml
+        contents: |
+          [source.crates-io]
+          replace-with = "vendored-sources"
+
+          [source.vendored-sources]
+          directory = "cargo/vendor"
+      - cargo-sources.json
+      - tauri-cargo-sources.json
+      - pnpm-sources.json

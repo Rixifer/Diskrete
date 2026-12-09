@@ -1,0 +1,705 @@
+name: Reproducible Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Release signing mode (offline-stage builds & stages unsigned manifest; offline-publish verifies offline signature & publishes; ci-secret signs in CI)"
+        type: choice
+        options:
+          - offline-stage
+          - offline-publish
+          - ci-secret
+        default: offline-stage
+        required: true
+      tag:
+        description: "Release tag (vMAJOR.MINOR.PATCH[-prerelease])"
+        type: string
+        required: true
+      stage_run_id:
+        description: "Workflow run ID from offline-stage (required for offline-publish)"
+        type: string
+        required: false
+        default: ""
+      offline_signature_hex:
+        description: "128-hex Ed25519 signature over release-manifest.json (required for offline-publish)"
+        type: string
+        required: false
+        default: ""
+      manifest_seq:
+        description: "Optional monotonic release sequence number (>= 1)"
+        type: string
+        required: false
+        default: ""
+      manifest_expires_at:
+        description: "Optional manifest expiry UTC RFC 3339 timestamp (YYYY-MM-DDTHH:MM:SSZ)"
+        type: string
+        required: false
+        default: ""
+
+# Least privilege: every job gets a read-only token. Only `sbom-sign-and-verify`
+# and `publish-offline-signed` are granted write scopes for provenance attestation
+# and GitHub Release publication.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  prep-metadata:
+    name: Prepare Reproducible Release Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      source_date_epoch: ${{ steps.meta.outputs.source_date_epoch }}
+      published_at: ${{ steps.meta.outputs.published_at }}
+      signing_mode: ${{ steps.meta.outputs.signing_mode }}
+      manifest_seq: ${{ steps.meta.outputs.manifest_seq }}
+      manifest_expires_at: ${{ steps.meta.outputs.manifest_expires_at }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          fetch-depth: 0
+      - id: meta
+        shell: bash
+        env:
+          # Never interpolate the ref name or dispatch inputs into the script text:
+          # they reach the shell only via environment variables and are validated below.
+          REF_NAME: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+          DISPATCH_MODE: ${{ inputs.mode }}
+          REPO_SIGNING_MODE: ${{ vars.RELEASE_SIGNING_MODE }}
+          INPUT_SEQ: ${{ inputs.manifest_seq }}
+          INPUT_EXPIRES_AT: ${{ inputs.manifest_expires_at }}
+        run: |
+          TAG="${REF_NAME}"
+          TAG_RE='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
+          if [[ ! "${TAG}" =~ ${TAG_RE} ]]; then
+            echo "ERROR: the target tag is not a vMAJOR.MINOR.PATCH[-prerelease] release tag; refusing to build a release (fail-closed)." >&2
+            exit 1
+          fi
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            case "${DISPATCH_MODE}" in
+              offline-stage|offline-publish|ci-secret) SIGNING_MODE="${DISPATCH_MODE}" ;;
+              *)
+                echo "ERROR: invalid workflow_dispatch mode '${DISPATCH_MODE}'." >&2
+                exit 1
+                ;;
+            esac
+          else
+            case "${REPO_SIGNING_MODE:-ci-secret}" in
+              offline) SIGNING_MODE="offline-stage" ;;
+              ci-secret|"") SIGNING_MODE="ci-secret" ;;
+              *)
+                echo "ERROR: invalid vars.RELEASE_SIGNING_MODE '${REPO_SIGNING_MODE}'; expected 'offline' or 'ci-secret'." >&2
+                exit 1
+                ;;
+            esac
+          fi
+          if [ -n "${INPUT_SEQ}" ] && [[ ! "${INPUT_SEQ}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "ERROR: manifest_seq must be a positive integer >= 1." >&2
+            exit 1
+          fi
+          if [ -n "${INPUT_EXPIRES_AT}" ] && [[ ! "${INPUT_EXPIRES_AT}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$ ]]; then
+            echo "ERROR: manifest_expires_at must be UTC RFC 3339 (YYYY-MM-DDTHH:MM:SSZ)." >&2
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          EPOCH="$(git log -1 --format=%ct)"
+          PUBLISHED_AT="$(date -u -d "@${EPOCH}" +%Y-%m-%dT%H:%M:%SZ)"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "source_date_epoch=${EPOCH}" >> "$GITHUB_OUTPUT"
+          echo "published_at=${PUBLISHED_AT}" >> "$GITHUB_OUTPUT"
+          echo "signing_mode=${SIGNING_MODE}" >> "$GITHUB_OUTPUT"
+          echo "manifest_seq=${INPUT_SEQ}" >> "$GITHUB_OUTPUT"
+          echo "manifest_expires_at=${INPUT_EXPIRES_AT}" >> "$GITHUB_OUTPUT"
+
+  build-ui-dist:
+    name: Build Deterministic UI Assets
+    needs: prep-metadata
+    if: needs.prep-metadata.outputs.signing_mode != 'offline-publish'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: refs/tags/${{ needs.prep-metadata.outputs.tag }}
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 10
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - run: pnpm --dir ui install --frozen-lockfile
+      - run: pnpm --dir ui check
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ui-dist
+          path: ui/dist
+
+  build-windows:
+    name: Build Windows (CLI/Daemon + MSI/NSIS/MSIX)
+    needs: [prep-metadata, build-ui-dist]
+    if: needs.prep-metadata.outputs.signing_mode != 'offline-publish'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: refs/tags/${{ needs.prep-metadata.outputs.tag }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ui-dist
+          path: ui/dist
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 10
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Install Tauri CLI v2
+        run: cargo install tauri-cli --version "^2" --locked
+      - name: Fetch locked dependencies for offline Windows build
+        shell: pwsh
+        run: |
+          cargo fetch --locked
+          cargo fetch --manifest-path src-tauri/Cargo.toml --locked
+      - name: Build diskreted.exe & diskrete-ctl.exe reproducibly
+        shell: pwsh
+        env:
+          SOURCE_DATE_EPOCH: ${{ needs.prep-metadata.outputs.source_date_epoch }}
+          DISKRETE_PINNED_RELEASE_PUBKEY_HEX: ${{ vars.RELEASE_SIGNING_PUBLIC_KEY_HEX }}
+          RELEASE_TAG: ${{ needs.prep-metadata.outputs.tag }}
+        run: |
+          $ws = $env:GITHUB_WORKSPACE
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$env:USERPROFILE\.cargo" }
+          $env:RUSTFLAGS = "--remap-path-prefix=$ws=/src --remap-path-prefix=$cargoHome=/cargo"
+          cargo build --locked --offline --release -p bt-app --bins
+          New-Item -ItemType Directory -Force -Path dist-win/bin | Out-Null
+          Copy-Item target/release/diskreted.exe dist-win/bin/
+          Copy-Item target/release/diskrete-ctl.exe dist-win/bin/
+          $tag = $env:RELEASE_TAG
+          Compress-Archive -Path dist-win/bin/* -DestinationPath "dist-win/diskrete-${tag}-x86_64-pc-windows-msvc.zip" -Force
+      # `cargo tauri build` runs the `beforeBuildCommand` (`pnpm --dir ../ui build`), which needs
+      # `ui/node_modules`; the downloaded `ui-dist` artifact does not contain it.
+      - name: Install locked UI dependencies for the Tauri build
+        run: pnpm --dir ui install --frozen-lockfile
+      - name: Build Tauri v2 MSI and NSIS installers
+        shell: pwsh
+        env:
+          SOURCE_DATE_EPOCH: ${{ needs.prep-metadata.outputs.source_date_epoch }}
+          DISKRETE_PINNED_RELEASE_PUBKEY_HEX: ${{ vars.RELEASE_SIGNING_PUBLIC_KEY_HEX }}
+        run: |
+          $ws = $env:GITHUB_WORKSPACE
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$env:USERPROFILE\.cargo" }
+          $env:RUSTFLAGS = "--remap-path-prefix=$ws=/src --remap-path-prefix=$cargoHome=/cargo"
+          cargo tauri build --config src-tauri/tauri.conf.json --bundles msi,nsis -- --locked --offline
+          Get-ChildItem -Path src-tauri/target/release/bundle -Recurse -Include *.msi,*.exe | ForEach-Object {
+            Copy-Item $_.FullName dist-win/
+          }
+      - name: Package MSIX installer
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ needs.prep-metadata.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.prep-metadata.outputs.version }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          $ver = $env:RELEASE_VERSION
+          # Normalize SemVer pre-release suffixes into 4-part numeric MSIX version
+          $baseVer = ($ver -split '-')[0]
+          $msixVer = "${baseVer}.0"
+          $msixDir = New-Item -ItemType Directory -Force -Path dist-win/msix-stage
+          Copy-Item src-tauri/target/release/diskrete-desktop.exe "$msixDir/"
+          New-Item -ItemType Directory -Force -Path "$msixDir/Assets" | Out-Null
+          Copy-Item src-tauri/icons/icon.png "$msixDir/Assets/StoreLogo.png"
+          Copy-Item src-tauri/icons/icon.png "$msixDir/Assets/Square44x44Logo.png"
+          Copy-Item src-tauri/icons/icon.png "$msixDir/Assets/Square150x150Logo.png"
+          @"
+          <?xml version="1.0" encoding="utf-8"?>
+          <Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+                   xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+                   IgnorableNamespaces="uap">
+            <Identity Name="org.diskrete.desktop" Publisher="CN=Diskrete" Version="$msixVer" ProcessorArchitecture="x64" />
+            <Properties>
+              <DisplayName>Diskrete</DisplayName>
+              <PublisherDisplayName>Diskrete</PublisherDisplayName>
+              <Logo>Assets\StoreLogo.png</Logo>
+            </Properties>
+            <Dependencies>
+              <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26100.0" />
+            </Dependencies>
+            <Resources><Resource Language="en-us" /></Resources>
+            <Applications>
+              <Application Id="Diskrete" Executable="diskrete-desktop.exe" EntryPoint="Windows.FullTrustApplication">
+                <uap:VisualElements DisplayName="Diskrete" Description="Privacy-first BitTorrent client"
+                  BackgroundColor="transparent" Square150x150Logo="Assets\Square150x150Logo.png"
+                  Square44x44Logo="Assets\Square44x44Logo.png" />
+              </Application>
+            </Applications>
+          </Package>
+          "@ | Set-Content -Encoding UTF8 "$msixDir/AppxManifest.xml"
+          $makeappx = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter makeappx.exe | Select-Object -First 1
+          if ($makeappx) {
+            & $makeappx.FullName pack /d "$msixDir" /p "dist-win/diskrete-${tag}-x86_64-pc-windows-msvc.msix" /o
+          } else {
+            Write-Error "Windows SDK makeappx.exe not found"
+            exit 1
+          }
+          Remove-Item -Recurse -Force dist-win/bin, dist-win/msix-stage
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-windows
+          path: dist-win/*
+
+  build-macos:
+    name: Build macOS Universal (lipo CLI/Daemon + Universal DMG)
+    needs: [prep-metadata, build-ui-dist]
+    if: needs.prep-metadata.outputs.signing_mode != 'offline-publish'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: refs/tags/${{ needs.prep-metadata.outputs.tag }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ui-dist
+          path: ui/dist
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 10
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
+      # The action above adds the targets to `stable`, but every cargo call in this checkout
+      # resolves the toolchain pinned by `rust-toolchain.toml`. Install that toolchain and add the
+      # targets to it (run in the repository directory so the pin is the active toolchain).
+      - name: Install Apple targets for the pinned toolchain (rust-toolchain.toml)
+        run: |
+          rustup toolchain install || cargo --version
+          rustup target add x86_64-apple-darwin aarch64-apple-darwin
+          rustup show
+      - name: Install Tauri CLI v2
+        run: cargo install tauri-cli --version "^2" --locked
+      - name: Fetch locked dependencies for offline macOS build
+        run: |
+          cargo fetch --locked
+          cargo fetch --manifest-path src-tauri/Cargo.toml --locked
+      - name: Build lipo Universal diskreted & diskrete-ctl
+        env:
+          SOURCE_DATE_EPOCH: ${{ needs.prep-metadata.outputs.source_date_epoch }}
+          DISKRETE_PINNED_RELEASE_PUBKEY_HEX: ${{ vars.RELEASE_SIGNING_PUBLIC_KEY_HEX }}
+          RELEASE_TAG: ${{ needs.prep-metadata.outputs.tag }}
+        run: |
+          CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
+          export RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=/src --remap-path-prefix=$CARGO_HOME_DIR=/cargo"
+          cargo build --locked --offline --release --target x86_64-apple-darwin -p bt-app --bins
+          cargo build --locked --offline --release --target aarch64-apple-darwin -p bt-app --bins
+          mkdir -p dist-macos/univ
+          lipo -create -output dist-macos/univ/diskreted \
+            target/x86_64-apple-darwin/release/diskreted \
+            target/aarch64-apple-darwin/release/diskreted
+          lipo -create -output dist-macos/univ/diskrete-ctl \
+            target/x86_64-apple-darwin/release/diskrete-ctl \
+            target/aarch64-apple-darwin/release/diskrete-ctl
+          chmod 0755 dist-macos/univ/diskreted dist-macos/univ/diskrete-ctl
+          TAG="${RELEASE_TAG}"
+          tar -C dist-macos/univ -cf - diskreted diskrete-ctl | gzip -n > "dist-macos/diskrete-${TAG}-universal-apple-darwin.tar.gz"
+          rm -rf dist-macos/univ
+      # `cargo tauri build` runs the `beforeBuildCommand` (`pnpm --dir ../ui build`), which needs
+      # `ui/node_modules`; the downloaded `ui-dist` artifact does not contain it.
+      - name: Install locked UI dependencies for the Tauri build
+        run: pnpm --dir ui install --frozen-lockfile
+      - name: Build Tauri v2 Universal DMG
+        env:
+          SOURCE_DATE_EPOCH: ${{ needs.prep-metadata.outputs.source_date_epoch }}
+          DISKRETE_PINNED_RELEASE_PUBKEY_HEX: ${{ vars.RELEASE_SIGNING_PUBLIC_KEY_HEX }}
+        run: |
+          CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
+          export RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=/src --remap-path-prefix=$CARGO_HOME_DIR=/cargo"
+          cargo tauri build --config src-tauri/tauri.conf.json --target universal-apple-darwin --bundles dmg -- --locked --offline
+          find src-tauri/target/universal-apple-darwin/release/bundle -name "*.dmg" -exec cp {} dist-macos/ \;
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-macos
+          path: dist-macos/*
+
+  build-linux:
+    name: Build Linux (${{ matrix.arch }} CLI/Daemon + AppImage/.deb/.rpm + systemd)
+    needs: [prep-metadata, build-ui-dist]
+    if: needs.prep-metadata.outputs.signing_mode != 'offline-publish'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            target: x86_64-unknown-linux-gnu
+            runner: ubuntu-latest
+          - arch: aarch64
+            target: aarch64-unknown-linux-gnu
+            runner: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: refs/tags/${{ needs.prep-metadata.outputs.tag }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ui-dist
+          path: ui/dist
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 10
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - name: Install Linux build, packaging & cross-compile dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libxdo-dev \
+            libssl-dev \
+            libgtk-3-dev \
+            rpm \
+            gcc-aarch64-linux-gnu
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: ${{ matrix.target }}
+      # The action above adds the target to `stable`, but every cargo call in this checkout
+      # resolves the toolchain pinned by `rust-toolchain.toml`. Install that toolchain and add the
+      # target to it (run in the repository directory so the pin is the active toolchain).
+      - name: Install ${{ matrix.target }} for the pinned toolchain (rust-toolchain.toml)
+        env:
+          RUST_TARGET: ${{ matrix.target }}
+        run: |
+          rustup toolchain install || cargo --version
+          rustup target add "${RUST_TARGET}"
+          rustup show
+      - name: Install Tauri CLI v2
+        run: cargo install tauri-cli --version "^2" --locked
+      - name: Fetch locked dependencies for offline Linux build
+        run: |
+          cargo fetch --locked --target "${{ matrix.target }}"
+          cargo fetch --manifest-path src-tauri/Cargo.toml --locked --target "${{ matrix.target }}"
+      - name: Build deterministic Linux diskreted/diskrete-ctl & systemd bundle (${{ matrix.arch }})
+        env:
+          SOURCE_DATE_EPOCH: ${{ needs.prep-metadata.outputs.source_date_epoch }}
+          DISKRETE_PINNED_RELEASE_PUBKEY_HEX: ${{ vars.RELEASE_SIGNING_PUBLIC_KEY_HEX }}
+          RELEASE_TAG: ${{ needs.prep-metadata.outputs.tag }}
+        run: |
+          CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
+          export LC_ALL=C
+          export TZ=UTC
+          export ZERO_AR_DATE=1
+          export RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=/src --remap-path-prefix=$CARGO_HOME_DIR=/cargo"
+          export CFLAGS="-ffile-prefix-map=$GITHUB_WORKSPACE=/src -ffile-prefix-map=$CARGO_HOME_DIR=/cargo"
+          if [ "${{ matrix.target }}" = "aarch64-unknown-linux-gnu" ]; then
+            export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
+            export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+          fi
+          cargo build --locked --offline --release --target "${{ matrix.target }}" -p bt-app --bins
+          mkdir -p dist-linux/stage
+          install -m 0755 "target/${{ matrix.target }}/release/diskreted" dist-linux/stage/diskreted
+          install -m 0755 "target/${{ matrix.target }}/release/diskrete-ctl" dist-linux/stage/diskrete-ctl
+          install -m 0644 packaging/systemd/diskreted.service dist-linux/stage/diskreted.service
+          TAG="${RELEASE_TAG}"
+          tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
+            -C dist-linux/stage -cf - diskreted diskrete-ctl diskreted.service | gzip -n > "dist-linux/diskrete-${TAG}-${{ matrix.target }}.tar.gz"
+          cp packaging/systemd/diskreted.service "dist-linux/diskreted.service"
+          rm -rf dist-linux/stage
+      - name: Verify byte-for-byte reproducible Linux binaries (${{ matrix.arch }})
+        env:
+          SOURCE_DATE_EPOCH: ${{ needs.prep-metadata.outputs.source_date_epoch }}
+          DISKRETE_PINNED_RELEASE_PUBKEY_HEX: ${{ vars.RELEASE_SIGNING_PUBLIC_KEY_HEX }}
+          RUST_TARGET: ${{ matrix.target }}
+        run: |
+          bash packaging/scripts/verify_reproducible_linux.sh \
+            --target "${RUST_TARGET}" \
+            --source-date-epoch "${SOURCE_DATE_EPOCH}" \
+            --existing-bin-dir "target/${RUST_TARGET}/release"
+      # `cargo tauri build` runs the `beforeBuildCommand` (`pnpm --dir ../ui build`), which needs
+      # `ui/node_modules`; the downloaded `ui-dist` artifact does not contain it.
+      - name: Install locked UI dependencies for the Tauri build
+        if: matrix.arch == 'x86_64'
+        run: pnpm --dir ui install --frozen-lockfile
+      - name: Build Tauri v2 Linux packages (.deb / .rpm / AppImage on x86_64)
+        if: matrix.arch == 'x86_64'
+        env:
+          SOURCE_DATE_EPOCH: ${{ needs.prep-metadata.outputs.source_date_epoch }}
+          DISKRETE_PINNED_RELEASE_PUBKEY_HEX: ${{ vars.RELEASE_SIGNING_PUBLIC_KEY_HEX }}
+        run: |
+          CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
+          export RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=/src --remap-path-prefix=$CARGO_HOME_DIR=/cargo"
+          cargo tauri build --config src-tauri/tauri.conf.json --target "${{ matrix.target }}" --bundles deb,rpm,appimage -- --locked --offline
+          find "src-tauri/target/${{ matrix.target }}/release/bundle" -type f \( -name "*.deb" -o -name "*.rpm" -o -name "*.AppImage" \) -exec cp {} dist-linux/ \;
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-linux-${{ matrix.arch }}
+          path: dist-linux/*
+
+  build-container:
+    name: Build Minimal Distroless diskreted Container
+    needs: prep-metadata
+    if: needs.prep-metadata.outputs.signing_mode != 'offline-publish'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: refs/tags/${{ needs.prep-metadata.outputs.tag }}
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Build distroless diskreted OCI image
+        env:
+          RELEASE_TAG: ${{ needs.prep-metadata.outputs.tag }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          SOURCE_DATE_EPOCH: ${{ needs.prep-metadata.outputs.source_date_epoch }}
+          DISKRETE_PINNED_RELEASE_PUBKEY_HEX: ${{ vars.RELEASE_SIGNING_PUBLIC_KEY_HEX }}
+        run: |
+          mkdir -p dist-container
+          TAG="${RELEASE_TAG}"
+          REPO_LC="$(printf '%s' "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          docker buildx build \
+            --file packaging/docker/Dockerfile.diskreted \
+            --build-arg "SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}" \
+            --build-arg "DISKRETE_PINNED_RELEASE_PUBKEY_HEX=${DISKRETE_PINNED_RELEASE_PUBKEY_HEX}" \
+            --tag "ghcr.io/${REPO_LC}/diskreted:${TAG}" \
+            --output "type=oci,dest=dist-container/diskrete-diskreted-${TAG}-linux-amd64.oci.tar,rewrite-timestamp=true" \
+            .
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-container
+          path: dist-container/*
+
+  sbom-sign-and-verify:
+    name: Generate SPDX 2.3 SBOMs, SHA256SUMS & Sign/Stage Release Manifest
+    needs: [prep-metadata, build-windows, build-macos, build-linux, build-container]
+    if: needs.prep-metadata.outputs.signing_mode != 'offline-publish'
+    runs-on: ubuntu-latest
+    # The only job with write scopes (alongside publish-offline-signed): release publication
+    # (`contents`) and build provenance attestation (`id-token`, `attestations`).
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: refs/tags/${{ needs.prep-metadata.outputs.tag }}
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 10
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - run: pnpm --dir ui install --frozen-lockfile
+      - run: cargo fetch --locked
+      - name: Download all release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: release-stage
+      - name: Flatten release assets
+        run: |
+          mkdir -p release-assets
+          find release-stage -type f -exec mv {} release-assets/ \;
+      - name: Generate SPDX 2.3 SBOMs & SHA256SUMS
+        env:
+          SOURCE_DATE_EPOCH: ${{ needs.prep-metadata.outputs.source_date_epoch }}
+        run: |
+          node packaging/scripts/generate_sbom_and_checksums.mjs \
+            --artifacts-dir release-assets \
+            --out-dir release-assets
+          node packaging/scripts/generate_sbom_and_checksums.mjs \
+            --verify \
+            --artifacts-dir release-assets \
+            --out-dir release-assets
+          test -f release-assets/sbom-rust.spdx.json
+          test -f release-assets/sbom-ui.spdx.json
+          test -f release-assets/SHA256SUMS
+      - name: Build & Sign/Stage Ed25519 release-manifest.json
+        env:
+          SIGNING_MODE: ${{ needs.prep-metadata.outputs.signing_mode }}
+          RELEASE_SIGNING_PRIVATE_KEY_HEX: ${{ secrets.RELEASE_SIGNING_PRIVATE_KEY_HEX }}
+          RELEASE_SIGNING_PUBLIC_KEY_HEX: ${{ vars.RELEASE_SIGNING_PUBLIC_KEY_HEX }}
+          DISKRETE_PINNED_RELEASE_PUBKEY_HEX: ${{ vars.RELEASE_SIGNING_PUBLIC_KEY_HEX }}
+          RELEASE_VERSION: ${{ needs.prep-metadata.outputs.version }}
+          RELEASE_TAG: ${{ needs.prep-metadata.outputs.tag }}
+          RELEASE_PUBLISHED_AT: ${{ needs.prep-metadata.outputs.published_at }}
+          MANIFEST_SEQ: ${{ needs.prep-metadata.outputs.manifest_seq }}
+          MANIFEST_EXPIRES_AT: ${{ needs.prep-metadata.outputs.manifest_expires_at }}
+        run: |
+          if [ -z "${RELEASE_SIGNING_PUBLIC_KEY_HEX:-}" ] || [[ ! "${RELEASE_SIGNING_PUBLIC_KEY_HEX}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "ERROR: RELEASE_SIGNING_PUBLIC_KEY_HEX must be configured as 64 hex characters (fail-closed)." >&2
+            exit 1
+          fi
+          PUB_HEX="${RELEASE_SIGNING_PUBLIC_KEY_HEX}"
+          node -e '
+            const crypto = require("node:crypto");
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const dir = "release-assets";
+            const files = fs.readdirSync(dir).filter(f => f !== "SHA256SUMS" && !f.endsWith(".sig") && f !== "release-manifest.json").sort();
+            const artifacts = files.map(filename => {
+              const buf = fs.readFileSync(path.join(dir, filename));
+              const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
+              const target =
+                filename.includes("windows") || filename.endsWith(".msi") || filename.endsWith(".exe") || filename.endsWith(".msix") ? "x86_64-pc-windows-msvc" :
+                filename.includes("apple-darwin") || filename.endsWith(".dmg") ? "universal-apple-darwin" :
+                filename.includes("aarch64") ? "aarch64-unknown-linux-gnu" :
+                filename.includes("oci.tar") ? "linux-oci-container" :
+                filename.endsWith(".spdx.json") ? "spdx-sbom" : "x86_64-unknown-linux-gnu";
+              return { target, filename, sha256, size_bytes: buf.length };
+            });
+            const manifest = {
+              version: process.env.RELEASE_VERSION,
+              tag: process.env.RELEASE_TAG,
+              published_at: process.env.RELEASE_PUBLISHED_AT,
+            };
+            if (process.env.MANIFEST_SEQ) {
+              manifest.seq = Number(process.env.MANIFEST_SEQ);
+            }
+            if (process.env.MANIFEST_EXPIRES_AT) {
+              manifest.expires_at = process.env.MANIFEST_EXPIRES_AT;
+            }
+            manifest.artifacts = artifacts;
+            fs.writeFileSync(path.join(dir, "release-manifest.json"), JSON.stringify(manifest, null, 2) + "\n");
+          '
+          if [ "${SIGNING_MODE}" = "offline-stage" ]; then
+            test -s release-assets/release-manifest.json
+            echo "OFFLINE-STAGE: release-manifest.json staged for air-gapped signing (run_id=${GITHUB_RUN_ID})."
+            echo "Follow docs/RELEASE_SIGNING.md to sign offline and trigger mode=offline-publish."
+            exit 0
+          fi
+          if [ -z "${RELEASE_SIGNING_PRIVATE_KEY_HEX:-}" ]; then
+            echo "ERROR: RELEASE_SIGNING_PRIVATE_KEY_HEX must be configured in ci-secret mode (fail-closed)." >&2
+            exit 1
+          fi
+          cargo build --locked --offline --release -p bt-app --bin diskrete-ctl
+          TMP_KEY_FILE="$(mktemp "${RUNNER_TEMP}/diskrete-signing-key-XXXXXX")"
+          trap 'rm -f "${TMP_KEY_FILE}"' EXIT
+          chmod 0600 "${TMP_KEY_FILE}"
+          printf '%s' "${RELEASE_SIGNING_PRIVATE_KEY_HEX}" > "${TMP_KEY_FILE}"
+          node packaging/scripts/sign_release_offline.mjs \
+            --manifest release-assets/release-manifest.json \
+            --key-file "${TMP_KEY_FILE}" \
+            --artifacts-dir release-assets \
+            --expected-pubkey-hex "${PUB_HEX}" \
+            --out-sig release-assets/release-manifest.json.sig
+          rm -f "${TMP_KEY_FILE}"
+          test -s release-assets/release-manifest.json.sig
+          ./target/release/diskrete-ctl check-release \
+            --manifest-file release-assets/release-manifest.json \
+            --sig-file release-assets/release-manifest.json.sig \
+            --pubkey-hex "$PUB_HEX" \
+            --current-version "0.0.0"
+      - name: Upload unsigned release bundle for offline signing
+        if: needs.prep-metadata.outputs.signing_mode == 'offline-stage'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-unsigned-${{ needs.prep-metadata.outputs.tag }}
+          path: release-assets/*
+      - name: Generate Build Provenance Attestation
+        if: needs.prep-metadata.outputs.signing_mode == 'ci-secret' && startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
+        with:
+          subject-path: release-assets/*
+      - name: Publish GitHub Release
+        if: needs.prep-metadata.outputs.signing_mode == 'ci-secret' && startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true
+
+  publish-offline-signed:
+    name: Verify Offline Ed25519 Signature & Publish GitHub Release
+    needs: prep-metadata
+    if: needs.prep-metadata.outputs.signing_mode == 'offline-publish'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Validate offline-publish inputs (fail-closed)
+        env:
+          STAGE_RUN_ID: ${{ inputs.stage_run_id }}
+          OFFLINE_SIGNATURE_HEX: ${{ inputs.offline_signature_hex }}
+          RELEASE_SIGNING_PUBLIC_KEY_HEX: ${{ vars.RELEASE_SIGNING_PUBLIC_KEY_HEX }}
+        run: |
+          if [ -z "${STAGE_RUN_ID:-}" ] || [[ ! "${STAGE_RUN_ID}" =~ ^[0-9]+$ ]]; then
+            echo "ERROR: stage_run_id must be a numeric workflow run ID (fail-closed)." >&2
+            exit 1
+          fi
+          if [ -z "${OFFLINE_SIGNATURE_HEX:-}" ] || [[ ! "${OFFLINE_SIGNATURE_HEX}" =~ ^[0-9a-fA-F]{128}$ ]]; then
+            echo "ERROR: offline_signature_hex must be a 128-character hex Ed25519 signature (fail-closed)." >&2
+            exit 1
+          fi
+          if [ -z "${RELEASE_SIGNING_PUBLIC_KEY_HEX:-}" ] || [[ ! "${RELEASE_SIGNING_PUBLIC_KEY_HEX}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "ERROR: RELEASE_SIGNING_PUBLIC_KEY_HEX must be configured as 64 hex characters (fail-closed)." >&2
+            exit 1
+          fi
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: refs/tags/${{ needs.prep-metadata.outputs.tag }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - run: cargo fetch --locked
+      - name: Build diskrete-ctl verifier
+        run: cargo build --locked --offline --release -p bt-app --bin diskrete-ctl
+      - name: Download staged unsigned release bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-unsigned-${{ needs.prep-metadata.outputs.tag }}
+          run-id: ${{ inputs.stage_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: release-assets
+      - name: Verify SPDX 2.3 SBOMs & SHA256SUMS
+        run: |
+          node packaging/scripts/generate_sbom_and_checksums.mjs \
+            --verify \
+            --artifacts-dir release-assets \
+            --out-dir release-assets
+      - name: Verify offline Ed25519 signature against staged manifest & artifacts
+        env:
+          OFFLINE_SIGNATURE_HEX: ${{ inputs.offline_signature_hex }}
+          RELEASE_SIGNING_PUBLIC_KEY_HEX: ${{ vars.RELEASE_SIGNING_PUBLIC_KEY_HEX }}
+        run: |
+          PUB_HEX="${RELEASE_SIGNING_PUBLIC_KEY_HEX}"
+          printf '%s\n' "$(printf '%s' "${OFFLINE_SIGNATURE_HEX}" | tr '[:upper:]' '[:lower:]')" > release-assets/release-manifest.json.sig
+          node packaging/scripts/sign_release_offline.mjs \
+            --verify \
+            --manifest release-assets/release-manifest.json \
+            --sig release-assets/release-manifest.json.sig \
+            --pubkey-hex "${PUB_HEX}" \
+            --artifacts-dir release-assets
+          ./target/release/diskrete-ctl check-release \
+            --manifest-file release-assets/release-manifest.json \
+            --sig-file release-assets/release-manifest.json.sig \
+            --pubkey-hex "${PUB_HEX}" \
+            --current-version "0.0.0"
+      - name: Generate Build Provenance Attestation
+        uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
+        with:
+          subject-path: release-assets/*
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          tag_name: ${{ needs.prep-metadata.outputs.tag }}
+          files: release-assets/*
+          generate_release_notes: true

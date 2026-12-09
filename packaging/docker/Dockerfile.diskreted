@@ -1,0 +1,85 @@
+# syntax=docker/dockerfile:1.7
+# Minimal static distroless container for Diskrete headless daemon (`diskreted` + `diskrete-ctl`).
+#
+# Security properties:
+# - Multi-stage build with `--locked --release` and static musl linking.
+# - Runtime base: `gcr.io/distroless/static-debian12:nonroot` (UID/GID 65532, zero shell).
+# - State volume `/var/lib/diskrete` initialized with `0700` permissions owned by `65532:65532`.
+# - Healthcheck operates exclusively over owner-only Local IPC (`0600` UDS) via `diskrete-ctl`.
+# - Zero default TCP ports exposed (`EXPOSE` omitted intentionally).
+#
+# Vault key (required at run time): a container has no OS keystore, so `diskreted` refuses to
+# start until a vault key source is supplied (fail-closed; it never creates a plaintext key on
+# its own). Mount a passphrase file as a secret and point the daemon at it, for example:
+#   docker run \
+#     --mount type=bind,src=/etc/diskrete/vault-passphrase,dst=/run/secrets/diskrete_vault_passphrase,readonly \
+#     -e DISKRETE_VAULT_PASSPHRASE_FILE=/run/secrets/diskrete_vault_passphrase \
+#     -v diskrete-state:/var/lib/diskrete <image>
+# The file must be readable by UID 65532. Keep a backup of it: without it the encrypted vault
+# (tracker passkeys, LAN TLS identity, API secrets) in the state volume cannot be read.
+
+# The builder image tag IS the toolchain pin for the container build: this Dockerfile
+# intentionally does not copy `rust-toolchain.toml` (rustup would otherwise try to download
+# a second toolchain inside the build), so keep this tag in sync with `rust-toolchain.toml`.
+FROM --platform=$BUILDPLATFORM rust:1.100.1-bookworm AS builder
+
+ARG TARGETARCH
+ARG SOURCE_DATE_EPOCH=0
+ARG DISKRETE_PINNED_RELEASE_PUBKEY_HEX=""
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      musl-tools \
+      gcc-aarch64-linux-gnu \
+      ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+
+RUN case "${TARGETARCH:-amd64}" in \
+      amd64) echo "x86_64-unknown-linux-musl" > /tmp/rust_target ;; \
+      arm64) echo "aarch64-unknown-linux-musl" > /tmp/rust_target ;; \
+      *) echo "Unsupported TARGETARCH=${TARGETARCH}" >&2; exit 1 ;; \
+    esac \
+    && RUST_TARGET="$(cat /tmp/rust_target)" \
+    && rustup target add "${RUST_TARGET}"
+
+RUN RUST_TARGET="$(cat /tmp/rust_target)" \
+    && export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH}" \
+    && export CARGO_INCREMENTAL=0 \
+    && if [ -n "${DISKRETE_PINNED_RELEASE_PUBKEY_HEX}" ]; then export DISKRETE_PINNED_RELEASE_PUBKEY_HEX; fi \
+    && export RUSTFLAGS="--remap-path-prefix=/src=/build --remap-path-prefix=/usr/local/cargo=/cargo" \
+    && if [ "${RUST_TARGET}" = "aarch64-unknown-linux-musl" ]; then \
+         export CC_aarch64_unknown_linux_musl=aarch64-linux-gnu-gcc; \
+         export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-gnu-gcc; \
+       else \
+         export CC_x86_64_unknown_linux_musl=musl-gcc; \
+       fi \
+    && cargo build --locked --release --target "${RUST_TARGET}" -p bt-app --bins \
+    && install -d -m 0755 /stage/usr/local/bin \
+    && install -m 0755 "target/${RUST_TARGET}/release/diskreted" /stage/usr/local/bin/diskreted \
+    && install -m 0755 "target/${RUST_TARGET}/release/diskrete-ctl" /stage/usr/local/bin/diskrete-ctl \
+    && install -d -m 0700 -o 65532 -g 65532 /stage/var/lib/diskrete \
+    && install -d -m 0700 -o 65532 -g 65532 /stage/var/lib/diskrete/downloads
+
+FROM gcr.io/distroless/static-debian12:nonroot
+
+LABEL org.opencontainers.image.title="Diskrete diskreted" \
+      org.opencontainers.image.description="Privacy-first BitTorrent daemon with fail-closed network compartments and owner-only Local IPC" \
+      org.opencontainers.image.source="https://github.com/Rixifer/Diskrete"
+
+COPY --from=builder --chown=0:0 /stage/usr/local/bin/diskreted /usr/local/bin/diskreted
+COPY --from=builder --chown=0:0 /stage/usr/local/bin/diskrete-ctl /usr/local/bin/diskrete-ctl
+COPY --from=builder --chown=65532:65532 /stage/var/lib/diskrete /var/lib/diskrete
+
+USER 65532:65532
+WORKDIR /var/lib/diskrete
+VOLUME ["/var/lib/diskrete"]
+
+# Owner-only Local IPC healthcheck (zero localhost/LAN TCP port exposure)
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD ["/usr/local/bin/diskrete-ctl", "--data-dir", "/var/lib/diskrete", "status"]
+
+ENTRYPOINT ["/usr/local/bin/diskreted"]
+CMD ["--data-dir", "/var/lib/diskrete", "--save-root", "/var/lib/diskrete/downloads"]

@@ -1,0 +1,1903 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AddTorrentSheet, extractMagnetFromSearch } from "./components/AddTorrentSheet";
+import { BrandLogo, useBrandAnimationLatch } from "./components/BrandLogo";
+import { ClusterDeleteModal, formatClusterDeleteToast, isLinkedClusterConflict, type ClusterDeleteTarget } from "./components/ClusterDeleteModal";
+import { CommandPalette, type CommandPaletteAction } from "./components/CommandPalette";
+import { CreateTorrentModal } from "./components/CreateTorrentModal";
+import { FirstRunWizard } from "./components/FirstRunWizard";
+import { InspectorPanel } from "./components/InspectorPanel";
+import { LeakSelfTestModal } from "./components/LeakSelfTestModal";
+import { MigrationWizard } from "./components/MigrationWizard";
+import { OrphanSweeperModal } from "./components/OrphanSweeperModal";
+import { PairIntakeScreen } from "./components/PairIntakeScreen";
+import { PhonePairingModal } from "./components/PhonePairingModal";
+import { PrivacyStatusPill } from "./components/PrivacyStatusPill";
+import { SettingsView } from "./components/SettingsView";
+import { TorrentTable } from "./components/TorrentTable";
+import { TrackerManagerModal } from "./components/TrackerManagerModal";
+import { revealAndEscapeBidi } from "./security/filenameSafety";
+import { getRbacCapabilities } from "./security/rbac";
+import { runKillSwitchLeakSelfTest, type LeakProbeOverride } from "./state/leakSelfTest";
+import {
+  cancelSettingsDraft,
+  cloneSettings,
+  commitSettingsDraft,
+  createSettingsStoreState,
+  updateSettingsDraft,
+  type TransactionalSettingsStore,
+} from "./state/settingsStore";
+import {
+  ACCENT_PALETTES,
+  DEFAULT_HIDDEN_COMPACT_COLUMNS,
+  loadUiPreferences,
+  saveUiPreferences,
+  WORKSPACE_THEMES,
+  type AccentPaletteId,
+  type CompactColumnId,
+  type ProgressDisplayMode,
+  type UiDensity,
+  type UiPreferences,
+  type WorkspaceThemeId,
+} from "./state/uiPreferences";
+import { useTorrentSync } from "./state/useTorrentSync";
+import {
+  createDefaultTransport,
+  DesktopBridgeControlTransport,
+  type ControlTransport,
+} from "./transport";
+import type {
+  AdminNetworkResponse,
+  AutomationSchedulePatch,
+  AutomationScheduleResponse,
+  DetectedInterfaceInfo,
+  IssuedCredential,
+  LocalScannerInfo,
+  RbacScope,
+  StatusResponse,
+  TorrentFilter,
+  TorrentSortField,
+} from "./types/api";
+import {
+  DEFAULT_APP_SETTINGS,
+  type AppSettings,
+  type LeakSelfTestReport,
+} from "./types/settings";
+import { formatBytes } from "./utils/format";
+import {
+  buildCompletionNotificationContent,
+  dispatchCompletionNotification,
+  requestOsNotificationPermission,
+} from "./utils/notifications";
+
+export interface AppProps {
+  transport?: ControlTransport;
+  initialSettings?: AppSettings;
+  initialWizardOpen?: boolean;
+  initialView?: "torrents" | "settings";
+  initialLocationHref?: string;
+  initialSearchQuery?: string;
+  isMobileLayoutOverride?: boolean;
+  leakProbeOverride?: LeakProbeOverride;
+  /** Interval for re-reading live privacy health from the daemon (ms). */
+  privacyHealthPollMs?: number;
+}
+
+/**
+ * How often the privacy watchdog re-reads `/status`. The pill must follow a tunnel that drops
+ * (or an IPv6 route that appears) mid-session, not the snapshot taken at sign-in.
+ */
+export const DEFAULT_PRIVACY_HEALTH_POLL_MS = 5_000;
+
+const WIZARD_DONE_KEY = "diskrete_wizard_completed_v1";
+const LEGACY_WIZARD_DONE_KEYS = [
+  "kovlisse_wizard_completed_v1",
+  "anchorbit_wizard_completed_v1",
+];
+
+const QUEUE_FILTERS: Array<{ value: TorrentFilter; label: string }> = [
+  { value: "all", label: "All" },
+  { value: "active", label: "Active" },
+  { value: "downloading", label: "Downloading" },
+  { value: "seeding", label: "Seeding" },
+  { value: "paused", label: "Paused" },
+  { value: "completed", label: "Completed" },
+  { value: "unregistered", label: "Unregistered" },
+];
+
+function detectMobileViewport(): boolean {
+  if (typeof window === "undefined") return false;
+  return window.innerWidth > 0 && window.innerWidth <= 768;
+}
+
+function detectCompactSidebarViewport(): boolean {
+  if (typeof window === "undefined") return false;
+  return window.innerWidth > 0 && window.innerWidth <= 680;
+}
+
+function readWizardCompleted(): boolean {
+  try {
+    return (
+      typeof window !== "undefined" &&
+      typeof window.localStorage !== "undefined" &&
+      (window.localStorage.getItem(WIZARD_DONE_KEY) === "1" ||
+        LEGACY_WIZARD_DONE_KEYS.some((k) => window.localStorage.getItem(k) === "1"))
+    );
+  } catch {
+    return false;
+  }
+}
+
+export const App: React.FC<AppProps> = ({
+  transport: injectedTransport,
+  initialSettings = DEFAULT_APP_SETTINGS,
+  initialWizardOpen,
+  initialView = "torrents",
+  initialLocationHref,
+  initialSearchQuery,
+  isMobileLayoutOverride,
+  leakProbeOverride,
+  privacyHealthPollMs = DEFAULT_PRIVACY_HEALTH_POLL_MS,
+}) => {
+  const transport = useMemo(
+    () => injectedTransport ?? createDefaultTransport(),
+    [injectedTransport],
+  );
+
+  const [sessionCtx, setSessionCtx] = useState(() => transport.getSessionContext());
+  const [statusInfo, setStatusInfo] = useState<StatusResponse | null>(null);
+  const [privacyHealthStale, setPrivacyHealthStale] = useState(false);
+  const [activeView, setActiveView] = useState<"torrents" | "settings">(initialView);
+
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    if (!sessionCtx.authenticated) {
+      document.title = "Sign In | Diskrete";
+    } else if (activeView === "settings") {
+      document.title = "Settings | Diskrete";
+    } else {
+      document.title = "Downloads | Diskrete";
+    }
+  }, [sessionCtx.authenticated, activeView]);
+
+  const [settingsStore, setSettingsStore] = useState<TransactionalSettingsStore>(() =>
+    createSettingsStoreState(initialSettings),
+  );
+  const [detectedInterfaces, setDetectedInterfaces] = useState<DetectedInterfaceInfo[]>([]);
+  const [localScanner, setLocalScanner] = useState<LocalScannerInfo | null>(null);
+  const [uiPrefs, setUiPrefs] = useState<UiPreferences>(() => loadUiPreferences());
+
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    document.documentElement.dataset.theme = uiPrefs.theme;
+    document.documentElement.dataset.accent = uiPrefs.accent;
+  }, [uiPrefs.theme, uiPrefs.accent]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    void window.__BT_DESKTOP_BRIDGE__
+      ?.setCloseToTray?.(Boolean(uiPrefs.closeToTray))
+      .catch(() => undefined);
+  }, [uiPrefs.closeToTray]);
+
+  const [applyingSettings, setApplyingSettings] = useState(false);
+  const [settingsStatusMsg, setSettingsStatusMsg] = useState<string | null>(null);
+  const [settingsErrors, setSettingsErrors] = useState<string[]>([]);
+  const [settingsSearch, setSettingsSearch] = useState("");
+  const [scheduleInfo, setScheduleInfo] = useState<AutomationScheduleResponse | null>(null);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [migrationOpen, setMigrationOpen] = useState(false);
+
+  const [wizardOpen, setWizardOpen] = useState<boolean>(() => {
+    if (initialWizardOpen !== undefined) return initialWizardOpen;
+    return transport.mode === "ipc" && !readWizardCompleted();
+  });
+  const [leakModalOpen, setLeakModalOpen] = useState(false);
+  const [lastLeakReport, setLastLeakReport] = useState<LeakSelfTestReport | null>(null);
+  const [pairingModalOpen, setPairingModalOpen] = useState(false);
+  const [createModalOpen, setCreateModalOpen] = useState(false);
+  const [trackerModalOpen, setTrackerModalOpen] = useState(false);
+  const [orphanModalOpen, setOrphanModalOpen] = useState(false);
+  const [clusterDeleteTarget, setClusterDeleteTarget] = useState<ClusterDeleteTarget | null>(null);
+  const [addSheetOpen, setAddSheetOpen] = useState<boolean>(() => {
+    const q = initialSearchQuery ?? (typeof window !== "undefined" ? window.location.search : "");
+    return Boolean(q && extractMagnetFromSearch(q));
+  });
+
+  const [isMobileLayout, setIsMobileLayout] = useState<boolean>(
+    () => isMobileLayoutOverride ?? detectMobileViewport(),
+  );
+  const [isCompactSidebar, setIsCompactSidebar] = useState<boolean>(
+    () => isMobileLayoutOverride ?? detectCompactSidebarViewport(),
+  );
+
+  const [filter, setFilter] = useState<TorrentFilter>("all");
+  const [search, setSearch] = useState("");
+  const [sort, setSort] = useState<TorrentSortField>("id");
+  const [desc, setDesc] = useState(false);
+  const [serverPaged, setServerPaged] = useState(false);
+  const [offset, setOffset] = useState(0);
+  const [limit] = useState(100);
+  const [selectedTorrentId, setSelectedTorrentId] = useState<number | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [toast, setToast] = useState<{
+    id: number;
+    message: string;
+    tone: "info" | "success" | "warn";
+  } | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const toastSeqRef = useRef(0);
+  const { isAnimating: isBrandAnimating, triggerAnimation: triggerBrandAnimation } =
+    useBrandAnimationLatch();
+
+  const showToast = useCallback(
+    (message: string, tone: "info" | "success" | "warn" = "info") => {
+      if (toastTimerRef.current) {
+        clearTimeout(toastTimerRef.current);
+      }
+      const id = ++toastSeqRef.current;
+      setToast({ id, message, tone });
+      toastTimerRef.current = setTimeout(() => {
+        setToast((cur) => (cur?.id === id ? null : cur));
+      }, 2800);
+    },
+    [],
+  );
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) {
+        clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (isMobileLayoutOverride !== undefined) {
+      setIsMobileLayout(isMobileLayoutOverride);
+      setIsCompactSidebar(isMobileLayoutOverride);
+      return;
+    }
+    const onResize = () => {
+      setIsMobileLayout(detectMobileViewport());
+      setIsCompactSidebar(detectCompactSidebarViewport());
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, [isMobileLayoutOverride]);
+
+  useEffect(() => {
+    if (transport instanceof DesktopBridgeControlTransport) {
+      transport
+        .initEnvironment()
+        .then((ctx) => setSessionCtx(ctx))
+        .catch(() => undefined);
+    }
+  }, [transport]);
+
+  const applyAdminNetworkSnapshot = useCallback((resp: AdminNetworkResponse) => {
+    if (Array.isArray(resp.detected_interfaces)) {
+      setDetectedInterfaces(resp.detected_interfaces);
+    }
+    if (resp.local_scanner) {
+      setLocalScanner(resp.local_scanner);
+    }
+    setSettingsStore((prev) => {
+      if (prev.dirtyKeys.length > 0) {
+        return prev;
+      }
+      const next = cloneSettings(prev.committed);
+      const det = resp.live_policy_details;
+      if (det) {
+        if (det.mode !== "unconfigured") {
+          next.compartmentMode = det.mode;
+        }
+        if (typeof det.vpn_interface_name === "string") {
+          next.vpnInterfaceName = det.vpn_interface_name;
+        }
+        if (typeof det.strict_kill_switch === "boolean") {
+          next.strictKillSwitch = det.strict_kill_switch;
+        }
+        if (typeof det.suppress_v6_if_v4_only === "boolean") {
+          next.suppressV6IfV4Only = det.suppress_v6_if_v4_only;
+        }
+        if (det.address_family) {
+          next.addressFamily = det.address_family;
+        }
+        if (det.dns_policy) {
+          next.dnsPolicy = det.dns_policy;
+        }
+        if (typeof det.doh_or_dot_endpoints === "string") {
+          next.dohOrDotEndpoints = det.doh_or_dot_endpoints;
+        }
+        if (typeof det.socks5_host === "string") {
+          next.socks5Host = det.socks5_host;
+        }
+        if (typeof det.socks5_port === "number" && det.socks5_port > 0) {
+          next.socks5Port = det.socks5_port;
+        }
+        if (typeof det.socks5_proxy_hostnames === "boolean") {
+          next.socks5ProxyHostnames = det.socks5_proxy_hostnames;
+        }
+        if (typeof det.socks5_udp_associate === "boolean") {
+          next.socks5UdpAssociate = det.socks5_udp_associate;
+        }
+        if (typeof det.socks5_bind_interface === "string") {
+          next.socks5BindInterface = det.socks5_bind_interface;
+        }
+        if (typeof det.i2p_sam_endpoint === "string") {
+          next.i2pSamEndpoint = det.i2p_sam_endpoint;
+        }
+      }
+      if (resp.network && typeof resp.network === "object") {
+        const net = resp.network as Record<string, unknown>;
+        if (typeof net.staging_dir === "string") {
+          next.stagingDir = net.staging_dir;
+        }
+        if (typeof net.vpn_nat_pmp_enabled === "boolean") {
+          next.vpnNatPmpEnabled = net.vpn_nat_pmp_enabled;
+        }
+        if (typeof net.vpn_nat_pmp_gateway === "string") {
+          next.vpnNatPmpGateway = net.vpn_nat_pmp_gateway;
+        }
+      }
+      if (Array.isArray(resp.approved_save_roots) && resp.approved_save_roots.length > 0) {
+        next.approvedSaveRoots = [...resp.approved_save_roots];
+        if (next.defaultSavePath === DEFAULT_APP_SETTINGS.defaultSavePath) {
+          next.defaultSavePath = resp.approved_save_roots[0] ?? next.defaultSavePath;
+        }
+      } else if (
+        resp.default_save_path &&
+        next.defaultSavePath === DEFAULT_APP_SETTINGS.defaultSavePath
+      ) {
+        next.defaultSavePath = resp.default_save_path;
+      }
+      return createSettingsStoreState(next);
+    });
+  }, []);
+
+  const capabilities = useMemo(
+    () => getRbacCapabilities(sessionCtx.scope, sessionCtx.allowStandardRemoteDeleteFiles),
+    [sessionCtx.scope, sessionCtx.allowStandardRemoteDeleteFiles],
+  );
+
+  const refreshAdminNetwork = useCallback(async () => {
+    if (!sessionCtx.authenticated || !capabilities.canManageAdminSettings || !transport.getAdminNetwork) {
+      return;
+    }
+    try {
+      const resp = await transport.getAdminNetwork();
+      applyAdminNetworkSnapshot(resp);
+    } catch {
+      // Non-fatal; local UI continues with current defaults
+    }
+  }, [
+    sessionCtx.authenticated,
+    capabilities.canManageAdminSettings,
+    transport,
+    applyAdminNetworkSnapshot,
+  ]);
+
+  useEffect(() => {
+    if (!sessionCtx.authenticated) return;
+    let cancelled = false;
+    transport
+      .getStatus()
+      .then((resp) => {
+        if (cancelled) return;
+        setStatusInfo(resp);
+        if (initialWizardOpen === undefined && resp.compartment_policy === "unconfigured") {
+          setWizardOpen(true);
+        }
+      })
+      .catch(() => undefined);
+    if (capabilities.canManageAdminSettings && transport.getAdminNetwork) {
+      transport
+        .getAdminNetwork()
+        .then((resp) => {
+          if (!cancelled) applyAdminNetworkSnapshot(resp);
+        })
+        .catch(() => undefined);
+    }
+    if (capabilities.canManageAdminSettings && transport.getAutomationSchedule) {
+      transport
+        .getAutomationSchedule()
+        .then((resp) => {
+          if (!cancelled) setScheduleInfo(resp);
+        })
+        .catch(() => undefined);
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    transport,
+    sessionCtx.authenticated,
+    capabilities.canManageAdminSettings,
+    applyAdminNetworkSnapshot,
+  ]);
+
+  // Live privacy watchdog: keep re-reading daemon health. A failed read means the last-known
+  // "protected" state can no longer be trusted, so it is flagged stale instead of left green.
+  useEffect(() => {
+    if (!sessionCtx.authenticated || privacyHealthPollMs <= 0) return;
+    let cancelled = false;
+    const timer = window.setInterval(() => {
+      transport
+        .getStatus()
+        .then((resp) => {
+          if (cancelled) return;
+          setStatusInfo(resp);
+          setPrivacyHealthStale(false);
+        })
+        .catch(() => {
+          if (!cancelled) setPrivacyHealthStale(true);
+        });
+    }, privacyHealthPollMs);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [transport, sessionCtx.authenticated, privacyHealthPollMs]);
+
+  const {
+    deltaState,
+    visibleTorrents,
+    downloadRatesById,
+    uploadRatesById,
+    wsState,
+    serverPage,
+    refreshServerPage,
+  } = useTorrentSync({
+    transport,
+    enabled: sessionCtx.authenticated,
+    filter,
+    search,
+    sort,
+    desc,
+    serverPaged,
+    offset,
+    limit,
+  });
+
+  const finishedTrackerRef = useRef<{ seeded: boolean; ids: Set<number> }>({
+    seeded: false,
+    ids: new Set(),
+  });
+  useEffect(() => {
+    if (!sessionCtx.authenticated || deltaState.rid === 0) {
+      return;
+    }
+    const curFinished = new Set<number>();
+    const newlyCompleted: Array<{ id: number; name: string }> = [];
+    for (const t of deltaState.byId.values()) {
+      if (t.is_finished) {
+        curFinished.add(t.id);
+        if (finishedTrackerRef.current.seeded && !finishedTrackerRef.current.ids.has(t.id)) {
+          newlyCompleted.push({ id: t.id, name: t.name });
+        }
+      }
+    }
+    finishedTrackerRef.current = { seeded: true, ids: curFinished };
+
+    if (newlyCompleted.length > 0 && uiPrefs.notifyOnComplete !== false) {
+      const mask = uiPrefs.maskNotificationTitles !== false;
+      const sample = newlyCompleted[0];
+      if (sample) {
+        const notice = buildCompletionNotificationContent(sample.name, mask);
+        showToast(
+          newlyCompleted.length === 1
+            ? `${notice.title}: ${notice.body}`
+            : `${newlyCompleted.length} downloads completed`,
+          "success",
+        );
+        dispatchCompletionNotification(sample.name, uiPrefs);
+      }
+    }
+  }, [
+    sessionCtx.authenticated,
+    deltaState.rid,
+    deltaState.byId,
+    uiPrefs.notifyOnComplete,
+    uiPrefs.maskNotificationTitles,
+    showToast,
+  ]);
+
+  const queueCounts = useMemo<Record<TorrentFilter, number>>(() => {
+    let active = 0;
+    let downloading = 0;
+    let seeding = 0;
+    let paused = 0;
+    let completed = 0;
+    let unregistered = 0;
+    for (const t of deltaState.byId.values()) {
+      if (!t.paused) {
+        active += 1;
+        if (!t.is_finished && !t.is_seeding) {
+          downloading += 1;
+        }
+        if (t.is_seeding) {
+          seeding += 1;
+        }
+      } else {
+        paused += 1;
+      }
+      if (t.is_finished || t.is_seeding) {
+        completed += 1;
+      }
+      if (t.has_unregistered_tracker) {
+        unregistered += 1;
+      }
+    }
+    return {
+      all: Math.max(deltaState.stats.total_torrents, deltaState.byId.size),
+      active,
+      downloading,
+      seeding,
+      paused,
+      completed,
+      unregistered,
+    };
+  }, [deltaState.byId, deltaState.stats.total_torrents]);
+
+  const selectedTorrent = useMemo(
+    () =>
+      selectedTorrentId !== null
+        ? deltaState.byId.get(selectedTorrentId) ??
+          visibleTorrents.find((t) => t.id === selectedTorrentId) ??
+          null
+        : null,
+    [selectedTorrentId, deltaState.byId, visibleTorrents],
+  );
+
+  const approvedSaveRoots = useMemo(() => {
+    const fromSettings = settingsStore.committed.approvedSaveRoots;
+    if (
+      sessionCtx.approvedSaveRoots.length > 0 &&
+      sessionCtx.approvedSaveRoots[0] !== "/downloads" &&
+      fromSettings.length === DEFAULT_APP_SETTINGS.approvedSaveRoots.length &&
+      fromSettings[0] === DEFAULT_APP_SETTINGS.approvedSaveRoots[0]
+    ) {
+      return sessionCtx.approvedSaveRoots;
+    }
+    if (fromSettings.length > 0) return fromSettings;
+    return sessionCtx.approvedSaveRoots;
+  }, [settingsStore.committed.approvedSaveRoots, sessionCtx.approvedSaveRoots]);
+
+  const handleAuthenticated = useCallback(
+    (_cred: IssuedCredential | { bearerToken: string; scope: RbacScope }) => {
+      setSessionCtx(transport.getSessionContext());
+    },
+    [transport],
+  );
+
+  const handleSignOut = useCallback(() => {
+    void transport.logout?.().catch(() => undefined);
+    transport.clearCredentials();
+    setSessionCtx(transport.getSessionContext());
+    setStatusInfo(null);
+  }, [transport]);
+
+  const getTorrentLabel = useCallback(
+    (id: number): string => {
+      const t = deltaState.byId.get(id) ?? visibleTorrents.find((item) => item.id === id);
+      return t?.name ? revealAndEscapeBidi(t.name).safeDisplayName : `#${id}`;
+    },
+    [deltaState.byId, visibleTorrents],
+  );
+
+  const handlePause = useCallback(
+    async (id: number) => {
+      setActionError(null);
+      try {
+        await transport.pauseTorrent(id);
+        showToast(`Paused ${getTorrentLabel(id)}`, "info");
+        if (serverPaged) await refreshServerPage();
+      } catch (err) {
+        setActionError(err instanceof Error ? err.message : "Pause failed");
+      }
+    },
+    [transport, serverPaged, refreshServerPage, showToast, getTorrentLabel],
+  );
+
+  const handleResume = useCallback(
+    async (id: number) => {
+      setActionError(null);
+      try {
+        await transport.resumeTorrent(id);
+        showToast(`Resumed ${getTorrentLabel(id)}`, "success");
+        if (serverPaged) await refreshServerPage();
+      } catch (err) {
+        setActionError(err instanceof Error ? err.message : "Resume failed");
+      }
+    },
+    [transport, serverPaged, refreshServerPage, showToast, getTorrentLabel],
+  );
+
+  const handleRecheck = useCallback(
+    async (id: number) => {
+      setActionError(null);
+      try {
+        await transport.recheckTorrent(id);
+        showToast(`Verifying pieces for ${getTorrentLabel(id)}...`, "info");
+      } catch (err) {
+        setActionError(err instanceof Error ? err.message : "Recheck failed");
+      }
+    },
+    [transport, showToast, getTorrentLabel],
+  );
+
+  const handleRemove = useCallback(
+    async (id: number, deleteFiles: boolean) => {
+      setActionError(null);
+      const label = getTorrentLabel(id);
+      if (deleteFiles && capabilities.canInspectCluster && transport.getTorrentCluster) {
+        try {
+          const cluster = await transport.getTorrentCluster(id);
+          if (cluster.linked_siblings.length > 0) {
+            setClusterDeleteTarget({ torrentId: id, torrentName: label, initialCluster: cluster });
+            return;
+          }
+        } catch {
+          // Fall through to DELETE; reactive 409 linked_cluster_conflict still guards linked files.
+        }
+      }
+      try {
+        await transport.removeTorrent(id, deleteFiles);
+        if (selectedTorrentId === id) {
+          setSelectedTorrentId(null);
+        }
+        showToast(
+          deleteFiles ? `Removed ${label} and deleted files` : `Removed ${label}`,
+          "info",
+        );
+        if (serverPaged) await refreshServerPage();
+      } catch (err) {
+        if (deleteFiles && isLinkedClusterConflict(err)) {
+          setClusterDeleteTarget({ torrentId: id, torrentName: label, initialSiblings: err.siblings ?? [], fromConflict: true });
+          return;
+        }
+        setActionError(err instanceof Error ? err.message : "Remove failed");
+      }
+    },
+    [transport, capabilities.canInspectCluster, selectedTorrentId, serverPaged, refreshServerPage, showToast, getTorrentLabel],
+  );
+
+  const handleSelectTorrentFiles = useCallback(
+    async (id: number, selectedIndices: number[], resume: boolean) => {
+      if (!transport.selectTorrentFiles) return;
+      setActionError(null);
+      try {
+        await transport.selectTorrentFiles(id, { selected_indices: selectedIndices, resume });
+        showToast(`Started download for ${getTorrentLabel(id)}`, "success");
+        if (serverPaged) await refreshServerPage();
+      } catch (err) {
+        setActionError(err instanceof Error ? err.message : "File selection failed");
+      }
+    },
+    [transport, serverPaged, refreshServerPage, showToast, getTorrentLabel],
+  );
+
+  const handleReleaseQuarantine = useCallback(
+    async (id: number) => {
+      if (!transport.releaseTorrentQuarantine) return;
+      setActionError(null);
+      try {
+        await transport.releaseTorrentQuarantine(id);
+        showToast(`Released ${getTorrentLabel(id)} to library`, "success");
+        if (serverPaged) await refreshServerPage();
+      } catch (err) {
+        setActionError(err instanceof Error ? err.message : "Release quarantine failed");
+      }
+    },
+    [transport, serverPaged, refreshServerPage, showToast, getTorrentLabel],
+  );
+
+  const handleUpdateSettingField = useCallback(
+    <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => {
+      setSettingsStatusMsg(null);
+      setSettingsErrors([]);
+      setSettingsStore((prev) => updateSettingsDraft(prev, key, value));
+    },
+    [],
+  );
+
+  const handleCancelSettings = useCallback(() => {
+    setSettingsStatusMsg(null);
+    setSettingsErrors([]);
+    setSettingsStore((prev) => cancelSettingsDraft(prev));
+    showToast("Unsaved changes discarded", "info");
+  }, [showToast]);
+
+  const syncAfterRespawn = useCallback(async () => {
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      try {
+        const st = await transport.getStatus();
+        setStatusInfo(st);
+        if (!st.respawn_required) {
+          await refreshAdminNetwork();
+          return;
+        }
+      } catch {
+        // Engine may be briefly swapping during supervisor respawn.
+      }
+      await new Promise((resolve) => window.setTimeout(resolve, 150));
+    }
+    await refreshAdminNetwork();
+  }, [transport, refreshAdminNetwork]);
+
+  const handleApplySettings = useCallback(async () => {
+    setApplyingSettings(true);
+    setSettingsStatusMsg(null);
+    setSettingsErrors([]);
+    try {
+      const result = await commitSettingsDraft(
+        settingsStore,
+        transport,
+        capabilities.canManageAdminSettings,
+        capabilities.canUseCustomSavePath,
+      );
+      if (result.ok) {
+        setSettingsStore(result.nextState);
+        const msg =
+          result.respawnRequired && transport.mode === "ipc"
+            ? "Settings saved — reloading background service with your updated route."
+            : result.restartRequired
+              ? "Settings saved — restart the background service for network changes to take effect."
+              : "Settings saved.";
+        setSettingsStatusMsg(msg);
+        showToast(msg, "success");
+        if (result.respawnRequired) {
+          void syncAfterRespawn();
+        }
+      } else {
+        setSettingsErrors(result.errors);
+      }
+    } catch (err) {
+      setSettingsErrors([
+        err instanceof Error ? err.message : "Failed to apply settings to daemon",
+      ]);
+    } finally {
+      setApplyingSettings(false);
+    }
+  }, [
+    settingsStore,
+    transport,
+    capabilities.canManageAdminSettings,
+    capabilities.canUseCustomSavePath,
+    showToast,
+    syncAfterRespawn,
+  ]);
+
+  const handleWizardComplete = useCallback(
+    (nextSettings: AppSettings) => {
+      const clean = cloneSettings(nextSettings);
+      setSettingsStore(createSettingsStoreState(clean));
+      setWizardOpen(false);
+      try {
+        if (typeof window !== "undefined" && typeof window.localStorage !== "undefined") {
+          window.localStorage.setItem(WIZARD_DONE_KEY, "1");
+        }
+      } catch {
+        // Ignore storage quota errors
+      }
+      void syncAfterRespawn();
+    },
+    [syncAfterRespawn],
+  );
+
+  const handleWizardDismiss = useCallback(() => {
+    setWizardOpen(false);
+    try {
+      if (typeof window !== "undefined" && typeof window.localStorage !== "undefined") {
+        window.localStorage.setItem(WIZARD_DONE_KEY, "1");
+      }
+    } catch {
+      // Ignore
+    }
+  }, []);
+
+  const handleUpdateTheme = useCallback(
+    (theme: WorkspaceThemeId) => {
+      setUiPrefs((prev) => {
+        const next = { ...prev, theme };
+        saveUiPreferences(next);
+        return next;
+      });
+      const label = WORKSPACE_THEMES.find((t) => t.id === theme)?.label ?? theme;
+      showToast(`Theme set to ${label}`, "info");
+    },
+    [showToast],
+  );
+
+  const handleUpdateAccent = useCallback(
+    (accent: AccentPaletteId) => {
+      setUiPrefs((prev) => {
+        const next = { ...prev, accent };
+        saveUiPreferences(next);
+        return next;
+      });
+      const label = ACCENT_PALETTES.find((p) => p.id === accent)?.label ?? accent;
+      showToast(`Accent color set to ${label}`, "info");
+    },
+    [showToast],
+  );
+
+  const handleUpdateDensity = useCallback(
+    (density: UiDensity) => {
+      setUiPrefs((prev) => {
+        const next = { ...prev, density };
+        saveUiPreferences(next);
+        return next;
+      });
+      showToast(
+        `Switched to ${density === "compact" ? "Compact" : "Comfortable"} layout`,
+        "info",
+      );
+    },
+    [showToast],
+  );
+
+  const handleUpdateProgressDisplay = useCallback(
+    (progressDisplay: ProgressDisplayMode) => {
+      setUiPrefs((prev) => {
+        const next = { ...prev, progressDisplay };
+        saveUiPreferences(next);
+        return next;
+      });
+      showToast(
+        `Switched progress display to ${progressDisplay === "bar" ? "Progress Bar" : "Downloaded / Total"}`,
+        "info",
+      );
+    },
+    [showToast],
+  );
+
+  const handleUpdateColumnWidth = useCallback((col: CompactColumnId, widthPx: number) => {
+    setUiPrefs((prev) => {
+      const next: UiPreferences = {
+        ...prev,
+        compactColumnWidths: { ...prev.compactColumnWidths, [col]: widthPx },
+      };
+      saveUiPreferences(next);
+      return next;
+    });
+  }, []);
+
+  const handleToggleColumnVisibility = useCallback((col: CompactColumnId) => {
+    if (col === "name") return;
+    setUiPrefs((prev) => {
+      const current = prev.hiddenCompactColumns ?? DEFAULT_HIDDEN_COMPACT_COLUMNS;
+      const nextHidden = current.includes(col)
+        ? current.filter((c) => c !== col)
+        : [...current, col];
+      const next: UiPreferences = { ...prev, hiddenCompactColumns: nextHidden };
+      saveUiPreferences(next);
+      return next;
+    });
+  }, []);
+
+  const handleResetColumns = useCallback(() => {
+    setUiPrefs((prev) => {
+      const next: UiPreferences = {
+        theme: prev.theme,
+        accent: prev.accent,
+        density: prev.density,
+        progressDisplay: prev.progressDisplay,
+        closeToTray: prev.closeToTray,
+        notifyOnComplete: prev.notifyOnComplete,
+        maskNotificationTitles: prev.maskNotificationTitles,
+      };
+      saveUiPreferences(next);
+      return next;
+    });
+    showToast("Table columns reset to defaults", "info");
+  }, [showToast]);
+
+  const handleUpdateCloseToTray = useCallback(
+    (closeToTray: boolean) => {
+      setUiPrefs((prev) => {
+        const next = { ...prev, closeToTray };
+        saveUiPreferences(next);
+        return next;
+      });
+      showToast(
+        closeToTray
+          ? "Window will minimize to tray on close"
+          : "Closing window will exit Diskrete",
+        "info",
+      );
+    },
+    [showToast],
+  );
+
+  const handleUpdateNotifyOnComplete = useCallback(
+    (notifyOnComplete: boolean) => {
+      setUiPrefs((prev) => {
+        const next = { ...prev, notifyOnComplete };
+        saveUiPreferences(next);
+        return next;
+      });
+      if (notifyOnComplete) {
+        void requestOsNotificationPermission();
+        showToast("Completion notifications enabled", "info");
+      } else {
+        showToast("Completion notifications disabled", "info");
+      }
+    },
+    [showToast],
+  );
+
+  const handleUpdateMaskNotifications = useCallback(
+    (maskNotificationTitles: boolean) => {
+      setUiPrefs((prev) => {
+        const next = { ...prev, maskNotificationTitles };
+        saveUiPreferences(next);
+        return next;
+      });
+      showToast(
+        maskNotificationTitles
+          ? "Torrent titles hidden inside notifications"
+          : "Torrent titles shown inside notifications",
+        "info",
+      );
+    },
+    [showToast],
+  );
+
+  const handleSaveSchedule = useCallback(
+    async (patch: AutomationSchedulePatch) => {
+      if (!transport.updateAutomationSchedule) return;
+      try {
+        const updated = await transport.updateAutomationSchedule(patch);
+        setScheduleInfo(updated);
+        if (updated.normal_limits) {
+          setSettingsStore((prev) => {
+            const next = cloneSettings(prev.committed);
+            next.maxDownloadKiBps = updated.normal_limits.download_kib_s;
+            next.maxUploadKiBps = updated.normal_limits.upload_kib_s;
+            next.altSpeedScheduleEnabled = updated.enabled;
+            return createSettingsStoreState(next);
+          });
+        }
+        showToast(
+          updated.alt_active_now
+            ? `Alt-Speed active (${updated.effective_limits.download_kib_s} KB/s down)`
+            : "Bandwidth settings saved",
+          "success",
+        );
+      } catch (err) {
+        setActionError(err instanceof Error ? err.message : "Failed to update speed schedule");
+      }
+    },
+    [transport, showToast],
+  );
+
+  const handleToggleAltSpeed = useCallback(async () => {
+    await handleSaveSchedule({ toggle_manual_override: true });
+  }, [handleSaveSchedule]);
+
+  const handleBulkPauseOrResume = useCallback(
+    async (pause: boolean) => {
+      const targets = [...deltaState.byId.values()].filter((t) =>
+        pause ? !t.paused : t.paused,
+      );
+      if (targets.length === 0) {
+        showToast(pause ? "No active torrents to pause" : "No paused torrents to resume", "info");
+        return;
+      }
+      try {
+        await Promise.all(
+          targets.map((t) =>
+            pause ? transport.pauseTorrent(t.id) : transport.resumeTorrent(t.id),
+          ),
+        );
+        showToast(
+          pause
+            ? `Paused ${targets.length} torrent${targets.length === 1 ? "" : "s"}`
+            : `Resumed ${targets.length} torrent${targets.length === 1 ? "" : "s"}`,
+          "success",
+        );
+        if (serverPaged) await refreshServerPage();
+      } catch (err) {
+        setActionError(err instanceof Error ? err.message : "Bulk operation failed");
+      }
+    },
+    [deltaState.byId, transport, serverPaged, refreshServerPage, showToast],
+  );
+
+  const handleExportDiagnostics = useCallback(async () => {
+    if (!transport.getDiagnostics) return;
+    try {
+      const bundle = await transport.getDiagnostics();
+      const jsonText = JSON.stringify(bundle, null, 2);
+      if (
+        typeof window !== "undefined" &&
+        typeof document !== "undefined" &&
+        typeof URL !== "undefined" &&
+        typeof URL.createObjectURL === "function"
+      ) {
+        const blob = new Blob([jsonText], { type: "application/json" });
+        const href = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = href;
+        link.download = "diskrete-diagnostics-redacted.json";
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        URL.revokeObjectURL(href);
+      }
+      showToast("Redacted diagnostics exported", "success");
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Diagnostics export failed");
+    }
+  }, [transport, showToast]);
+
+  useEffect(() => {
+    if (!sessionCtx.authenticated || typeof window === "undefined") return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setCommandPaletteOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [sessionCtx.authenticated]);
+
+  const commandPaletteActions = useMemo<CommandPaletteAction[]>(() => {
+    const list: CommandPaletteAction[] = [
+      {
+        id: "nav-downloads",
+        label: "Go to Downloads",
+        description: "Switch to the main torrent queue view",
+        group: "Navigation",
+        onSelect: () => setActiveView("torrents"),
+      },
+      {
+        id: "nav-settings",
+        label: "Open Settings",
+        description: "Configure privacy, speed schedule, and appearance",
+        group: "Navigation",
+        onSelect: () => setActiveView("settings"),
+      },
+    ];
+    if (capabilities.canAddTorrent) {
+      list.push({
+        id: "add-torrent",
+        label: "Add Torrent or Magnet",
+        description: "Open the Add Torrent sheet",
+        group: "Actions",
+        onSelect: () => setAddSheetOpen(true),
+      });
+    }
+    if (capabilities.canCreateTorrent && transport.createTorrent) {
+      list.push({
+        id: "create-torrent",
+        label: "Create Torrent",
+        description: "Build a v1, v2, or hybrid .torrent file",
+        keywords: "create make publish torrent seed",
+        group: "Actions",
+        onSelect: () => setCreateModalOpen(true),
+      });
+    }
+    if (transport.getTrackerSummary || transport.batchEditTrackers) {
+      list.push({
+        id: "manage-trackers",
+        label: "Tracker & Passkey Manager",
+        description: "Inspect tracker domains, run dry-run batch edits, or configure per-domain caps",
+        keywords: "tracker passkey domain unregistered batch policy",
+        group: "Actions",
+        onSelect: () => setTrackerModalOpen(true),
+      });
+    }
+    if (
+      capabilities.canAddTorrent &&
+      capabilities.canManageAdminSettings &&
+      transport.pickImportSource &&
+      transport.previewMigration &&
+      transport.executeMigration
+    ) {
+      list.push({
+        id: "client-migration",
+        label: "Import from qBittorrent / Transmission",
+        description: "Zero-rehash migration wizard with dry-run preview and path remapping",
+        keywords: "migrate import qbittorrent transmission fastresume",
+        group: "Actions",
+        onSelect: () => setMigrationOpen(true),
+      });
+    }
+    if (capabilities.canManageLifecycle && transport.scanOrphans) {
+      list.push({
+        id: "orphan-sweeper",
+        label: "Orphan File Sweeper",
+        description: "Scan approved download folders and staging for unowned orphan files",
+        keywords: "orphan sweep quarantine cleanup disk space lifecycle",
+        group: "Actions",
+        onSelect: () => setOrphanModalOpen(true),
+      });
+    }
+    if (capabilities.canControlTorrents) {
+      list.push(
+        {
+          id: "pause-all",
+          label: "Pause All Active Downloads",
+          description: "Pause every running download and seed",
+          group: "Actions",
+          onSelect: () => void handleBulkPauseOrResume(true),
+        },
+        {
+          id: "resume-all",
+          label: "Resume All Paused Downloads",
+          description: "Start all currently paused torrents",
+          group: "Actions",
+          onSelect: () => void handleBulkPauseOrResume(false),
+        },
+      );
+    }
+    if (capabilities.canManageAdminSettings && transport.updateAutomationSchedule) {
+      list.push(
+        {
+          id: "toggle-alt-speed",
+          label: scheduleInfo?.alt_active_now ? "Turn Off Alt-Speed" : "Turn On Alt-Speed",
+          description: "Toggle quieter alternate bandwidth ceiling",
+          group: "Speed",
+          onSelect: () => void handleToggleAltSpeed(),
+        },
+        {
+          id: "speed-unlimited",
+          label: "Speed Preset: Unlimited",
+          description: "Remove download and upload bandwidth caps",
+          group: "Speed",
+          onSelect: () =>
+            void handleSaveSchedule({
+              manual_override: false,
+              normal_limits: { download_kib_s: 0, upload_kib_s: 0 },
+            }),
+        },
+        {
+          id: "speed-balanced",
+          label: "Speed Preset: Balanced (5 / 1 MiB/s)",
+          description: "Cap downloads at 5 MiB/s and uploads at 1 MiB/s",
+          group: "Speed",
+          onSelect: () =>
+            void handleSaveSchedule({
+              manual_override: false,
+              normal_limits: { download_kib_s: 5120, upload_kib_s: 1024 },
+            }),
+        },
+      );
+    }
+    if (capabilities.canReadStatus) {
+      list.push({
+        id: "leak-self-test",
+        label: "Run Leak Self-Test",
+        description: "Verify live VPN/proxy compartment, DNS, and sandbox confinement",
+        group: "Privacy & Diagnostics",
+        onSelect: () => setLeakModalOpen(true),
+      });
+    }
+    if (capabilities.canManageAdminSettings && transport.getDiagnostics) {
+      list.push({
+        id: "export-diagnostics",
+        label: "Export Redacted Diagnostics",
+        description: "Save redacted session and log diagnostics JSON locally",
+        group: "Privacy & Diagnostics",
+        onSelect: () => void handleExportDiagnostics(),
+      });
+    }
+    return list;
+  }, [
+    capabilities,
+    transport.updateAutomationSchedule,
+    transport.getDiagnostics,
+    transport.pickImportSource,
+    transport.previewMigration,
+    transport.executeMigration,
+    transport.scanOrphans,
+    scheduleInfo?.alt_active_now,
+    handleBulkPauseOrResume,
+    handleToggleAltSpeed,
+    handleSaveSchedule,
+    handleExportDiagnostics,
+  ]);
+
+  const handleShutdownDaemon = useCallback(async () => {
+    if (!capabilities.canShutdownDaemon) return;
+    await transport.shutdownDaemon();
+    setSettingsStatusMsg("Stopping background service...");
+  }, [transport, capabilities.canShutdownDaemon]);
+
+  const handleFilterChange = useCallback((nextFilter: typeof filter) => {
+    setFilter(nextFilter);
+    setOffset(0);
+  }, []);
+
+  const handleSearchChange = useCallback((nextSearch: string) => {
+    setSearch(nextSearch);
+    setOffset(0);
+  }, []);
+
+  const handleDescToggle = useCallback(() => {
+    setDesc((d) => !d);
+  }, []);
+
+  const handleServerPagedToggle = useCallback((en: boolean) => {
+    setServerPaged(en);
+    setOffset(0);
+  }, []);
+
+  const handlePauseAction = useCallback(
+    (id: number) => {
+      void handlePause(id);
+    },
+    [handlePause],
+  );
+
+  const handleResumeAction = useCallback(
+    (id: number) => {
+      void handleResume(id);
+    },
+    [handleResume],
+  );
+
+  const handleRecheckAction = useCallback(
+    (id: number) => {
+      void handleRecheck(id);
+    },
+    [handleRecheck],
+  );
+
+  const handleRemoveAction = useCallback(
+    (id: number, del: boolean) => {
+      void handleRemove(id, del);
+    },
+    [handleRemove],
+  );
+
+  const handleOpenAddTorrent = useCallback(() => {
+    setAddSheetOpen(true);
+  }, []);
+
+  const handleCloseInspector = useCallback(() => {
+    setSelectedTorrentId(null);
+  }, []);
+
+  if (!sessionCtx.authenticated) {
+    return (
+      <PairIntakeScreen
+        transport={transport}
+        initialLocationHref={initialLocationHref}
+        theme={uiPrefs.theme}
+        accent={uiPrefs.accent}
+        onAuthenticated={handleAuthenticated}
+      />
+    );
+  }
+
+  return (
+    <div
+      className={`app-shell ${isMobileLayout ? "is-mobile" : ""}`}
+      data-testid="app-shell"
+      data-theme={uiPrefs.theme}
+      data-accent={uiPrefs.accent}
+      data-density={uiPrefs.density}
+      data-progress-display={uiPrefs.progressDisplay}
+    >
+      <a href="#main-content" className="skip-link">
+        Skip to main content
+      </a>
+      {!isCompactSidebar ? (
+        <aside className="workspace-sidebar" aria-label="Workspace navigation">
+          <div className="sb-top-group">
+            <div className="sb-brand">
+              <button
+                type="button"
+                className="sb-brand-btn"
+                data-testid="brand-logo-btn"
+                aria-label="Diskrete"
+                onClick={() => setActiveView("torrents")}
+                onMouseEnter={triggerBrandAnimation}
+                onFocus={triggerBrandAnimation}
+              >
+                <BrandLogo tight animating={isBrandAnimating} />
+                <span className="brand-wordmark-tail" aria-hidden="true">
+                  iskrete
+                </span>
+              </button>
+            </div>
+
+            {capabilities.canAddTorrent && (
+              <button
+                type="button"
+                className="btn-primary sb-add-cta"
+                onClick={() => setAddSheetOpen(true)}
+                data-testid="open-add-torrent-btn"
+              >
+                + Add Torrent
+              </button>
+            )}
+            {capabilities.canCreateTorrent && transport.createTorrent && (
+              <button
+                type="button"
+                className="btn-compact sb-create-cta"
+                onClick={() => setCreateModalOpen(true)}
+                data-testid="open-create-torrent-btn"
+              >
+                Create Torrent
+              </button>
+            )}
+            {capabilities.canManageTrackers && (
+              <button
+                type="button"
+                className="btn-compact sb-create-cta"
+                onClick={() => setTrackerModalOpen(true)}
+                data-testid="open-tracker-manager-btn"
+              >
+                Manage Trackers
+              </button>
+            )}
+
+            <nav className="sb-queue-nav" aria-label="Queue filters">
+              <h2 className="sb-eyebrow">Queue</h2>
+              <div className="sb-filters">
+                {QUEUE_FILTERS.map((item) => {
+                  const isCurrent = activeView === "torrents" && filter === item.value;
+                  return (
+                    <button
+                      key={item.value}
+                      type="button"
+                      className={`sb-item ${isCurrent ? "is-active" : ""}`}
+                      data-testid={`sidebar-filter-${item.value}`}
+                      aria-pressed={isCurrent}
+                      aria-current={isCurrent ? "page" : undefined}
+                      onClick={() => {
+                        handleFilterChange(item.value);
+                        setActiveView("torrents");
+                      }}
+                    >
+                      <span>{item.label}</span>
+                      <span className="sb-count">{queueCounts[item.value]}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </nav>
+          </div>
+
+          <div className="sb-bottom-group">
+            <PrivacyStatusPill
+              layout="sidebar"
+              settings={settingsStore.committed}
+              wsState={wsState}
+              transportMode={transport.mode}
+              scope={sessionCtx.scope}
+              privacyHealth={statusInfo?.privacy_health ?? null}
+              privacyHealthStale={privacyHealthStale}
+              onOpenWizard={() => setWizardOpen(true)}
+            />
+
+            <div className="sb-footer-actions">
+              <button
+                type="button"
+                className={`sb-util-btn ${activeView === "settings" ? "is-active" : ""}`}
+                aria-label="Settings"
+                aria-current={activeView === "settings" ? "page" : undefined}
+                onClick={() => setActiveView("settings")}
+              >
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" aria-hidden="true">
+                  <path
+                    d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 0 0 2.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 0 0 1.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 0 0-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 0 0-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 0 0-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 0 0-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 0 0 1.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"
+                    stroke="currentColor"
+                    strokeWidth="1.75"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                  <circle cx="12" cy="12" r="2.8" stroke="currentColor" strokeWidth="1.75" />
+                </svg>
+                <span>Settings</span>
+                {settingsStore.dirtyKeys.length > 0 && (
+                  <span className="nav-dot" aria-label="Unsaved settings changes" />
+                )}
+              </button>
+
+              {transport.mode === "https" && (
+                <button
+                  type="button"
+                  className="sb-util-btn sb-signout-btn"
+                  aria-label="Sign Out"
+                  onClick={handleSignOut}
+                >
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" aria-hidden="true">
+                    <path
+                      d="M10 4.5H6.5a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2H10M15.5 16.5L20 12l-4.5-4.5M9.5 12h10"
+                      stroke="currentColor"
+                      strokeWidth="1.8"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+                  <span>Sign Out</span>
+                </button>
+              )}
+            </div>
+          </div>
+        </aside>
+      ) : (
+        <aside className="dock-rail" aria-label="Workspace navigation">
+          <div className="dock-brand">
+            <button
+              type="button"
+              className="dock-brand-pill"
+              data-testid="brand-logo-btn"
+              aria-label="Diskrete"
+              onClick={() => setActiveView("torrents")}
+              onMouseEnter={triggerBrandAnimation}
+              onFocus={triggerBrandAnimation}
+            >
+              <BrandLogo tight animating={isBrandAnimating} />
+              <span className="brand-wordmark-tail" aria-hidden="true">
+                iskrete
+              </span>
+            </button>
+          </div>
+
+          <nav className="dock-nav" aria-label="Primary views">
+            <button
+              type="button"
+              className={`dock-circle-btn ${activeView === "torrents" ? "is-active" : ""}`}
+              aria-label={`Torrents (${deltaState.stats.total_torrents})`}
+              title="Downloads"
+              aria-current={activeView === "torrents" ? "page" : undefined}
+              onClick={() => setActiveView("torrents")}
+            >
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" aria-hidden="true">
+                <path
+                  d="M12 4.5v10m0 0l-3.75-3.75M12 14.5l3.75-3.75"
+                  stroke="currentColor"
+                  strokeWidth="1.9"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+                <path
+                  d="M5 15.5v2.25A1.75 1.75 0 0 0 6.75 19.5h10.5A1.75 1.75 0 0 0 19 17.75V15.5"
+                  stroke="currentColor"
+                  strokeWidth="1.9"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+              <span className="dock-badge" aria-hidden="true">
+                {deltaState.stats.total_torrents}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              className={`dock-circle-btn ${activeView === "settings" ? "is-active" : ""}`}
+              aria-label="Settings"
+              title="Settings"
+              aria-current={activeView === "settings" ? "page" : undefined}
+              onClick={() => setActiveView("settings")}
+            >
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" aria-hidden="true">
+                <path
+                  d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 0 0 2.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 0 0 1.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 0 0-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 0 0-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 0 0-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 0 0-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 0 0 1.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"
+                  stroke="currentColor"
+                  strokeWidth="1.75"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+                <circle cx="12" cy="12" r="2.8" stroke="currentColor" strokeWidth="1.75" />
+              </svg>
+              {settingsStore.dirtyKeys.length > 0 && (
+                <span className="nav-dot" aria-label="Unsaved settings changes" />
+              )}
+            </button>
+          </nav>
+
+          {transport.mode === "https" && (
+            <div className="dock-bottom-actions">
+              <button
+                type="button"
+                className="dock-circle-btn dock-signout-btn"
+                aria-label="Sign Out"
+                title="Sign Out"
+                onClick={handleSignOut}
+              >
+                <svg viewBox="0 0 24 24" width="17" height="17" fill="none" aria-hidden="true">
+                  <path
+                    d="M10 4.5H6.5a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2H10M15.5 16.5L20 12l-4.5-4.5M9.5 12h10"
+                    stroke="currentColor"
+                    strokeWidth="1.8"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+              </button>
+            </div>
+          )}
+        </aside>
+      )}
+
+      <div className="workspace-main">
+        <header className="workspace-topbar" aria-label="Session telemetry">
+          <div className="topbar-left-cluster">
+            <div className="topbar-heading">
+              <h1>{activeView === "torrents" ? "Downloads" : "Settings"}</h1>
+            </div>
+
+            {!isCompactSidebar && activeView === "torrents" && (
+              <search className="topbar-search-wrap" aria-label="Filter and search downloads">
+                <input
+                  type="search"
+                  className="input-search topbar-search-input"
+                  aria-label="Search torrents by name or hash"
+                  placeholder="Search downloads..."
+                  value={search}
+                  onChange={(e) => handleSearchChange(e.target.value)}
+                />
+              </search>
+            )}
+
+            {!isCompactSidebar && activeView === "settings" && (
+              <search className="topbar-search-wrap" aria-label="Search settings">
+                <input
+                  type="search"
+                  className="input-search topbar-search-input"
+                  data-testid="settings-topbar-search"
+                  aria-label="Search All Settings"
+                  placeholder="Search settings..."
+                  value={settingsSearch}
+                  onChange={(e) => setSettingsSearch(e.target.value)}
+                />
+              </search>
+            )}
+          </div>
+
+          <div className="topbar-right-cluster">
+            {capabilities.canManageAdminSettings && transport.updateAutomationSchedule && (
+              <button
+                type="button"
+                className={`topbar-action-pill ${scheduleInfo?.alt_active_now ? "is-alt-active" : ""}`}
+                onClick={() => void handleToggleAltSpeed()}
+                data-testid="topbar-alt-speed-btn"
+                title="Toggle Alternate Speed limits"
+              >
+                {scheduleInfo?.alt_active_now ? "Alt-Speed On" : "Alt-Speed"}
+              </button>
+            )}
+
+            <button
+              type="button"
+              className="topbar-action-pill"
+              onClick={() => setCommandPaletteOpen(true)}
+              data-testid="open-command-palette-btn"
+              title="Open Command Palette (Ctrl+K)"
+            >
+              Commands <kbd className="topbar-kbd">Ctrl+K</kbd>
+            </button>
+
+            <div className="telemetry-pills">
+              <span className="telemetry-pill">
+                <span className="telemetry-label">Peers</span>{" "}
+                <span className="telemetry-val">{deltaState.stats.connected_peers}</span>
+              </span>
+              <span className="telemetry-pill">
+                <span className="telemetry-label">↓</span>{" "}
+                <span className="telemetry-val">{formatBytes(deltaState.stats.total_downloaded)}</span>
+              </span>
+              <span className="telemetry-pill">
+                <span className="telemetry-label">↑</span>{" "}
+                <span className="telemetry-val">{formatBytes(deltaState.stats.total_uploaded)}</span>
+              </span>
+            </div>
+
+            {isCompactSidebar && capabilities.canAddTorrent && (
+              <button
+                type="button"
+                className="btn-primary btn-add-hero"
+                onClick={() => setAddSheetOpen(true)}
+                data-testid="open-add-torrent-btn"
+              >
+                + Add Torrent
+              </button>
+            )}
+          </div>
+        </header>
+
+        {isCompactSidebar && (
+          <div className="privacy-deck-wrap">
+            <PrivacyStatusPill
+              layout="bar"
+              settings={settingsStore.committed}
+              wsState={wsState}
+              transportMode={transport.mode}
+              scope={sessionCtx.scope}
+              privacyHealth={statusInfo?.privacy_health ?? null}
+              privacyHealthStale={privacyHealthStale}
+              onOpenWizard={() => setWizardOpen(true)}
+            />
+          </div>
+        )}
+
+        <main
+          id="main-content"
+          tabIndex={-1}
+          className={`app-main ${activeView === "settings" ? "is-settings-view" : ""}`}
+        >
+          {activeView === "torrents" ? (
+            <div
+              className={`workspace-split ${selectedTorrent ? "has-inspector" : "no-inspector"}`}
+            >
+              <TorrentTable
+                torrents={visibleTorrents}
+                totalCount={deltaState.stats.total_torrents}
+                downloadRatesById={downloadRatesById}
+                uploadRatesById={uploadRatesById}
+                selectedTorrentId={selectedTorrentId}
+                filter={filter}
+                search={search}
+                sort={sort}
+                desc={desc}
+                serverPaged={serverPaged}
+                offset={offset}
+                limit={limit}
+                serverTotalMatching={serverPage?.total_matching}
+                capabilities={capabilities}
+                isMobileLayout={isMobileLayout}
+                hidePrimaryToolbar={!isCompactSidebar}
+                density={uiPrefs.density}
+                progressDisplay={uiPrefs.progressDisplay}
+                compactColumnWidths={uiPrefs.compactColumnWidths}
+                hiddenCompactColumns={uiPrefs.hiddenCompactColumns}
+                onUpdateColumnWidth={handleUpdateColumnWidth}
+                onToggleColumnVisibility={handleToggleColumnVisibility}
+                onResetColumns={handleResetColumns}
+                onFilterChange={handleFilterChange}
+                onSearchChange={handleSearchChange}
+                onSortChange={setSort}
+                onDescToggle={handleDescToggle}
+                onServerPagedToggle={handleServerPagedToggle}
+                onOffsetChange={setOffset}
+                onSelectTorrent={setSelectedTorrentId}
+                onPauseTorrent={handlePauseAction}
+                onResumeTorrent={handleResumeAction}
+                onRecheckTorrent={handleRecheckAction}
+                onRemoveTorrent={handleRemoveAction}
+                onNotify={showToast}
+                onOpenAddTorrent={handleOpenAddTorrent}
+              />
+
+              {selectedTorrent && (
+                <InspectorPanel
+                  torrent={selectedTorrent}
+                  downloadRateBps={downloadRatesById.get(selectedTorrent.id)}
+                  uploadRateBps={uploadRatesById.get(selectedTorrent.id)}
+                  transport={transport}
+                  capabilities={capabilities}
+                  localScannerName={localScanner?.engine_name ?? null}
+                  stagingDir={settingsStore.committed.stagingDir}
+                  approvedSaveRoots={approvedSaveRoots}
+                  onClusterRelocated={serverPaged ? () => void refreshServerPage() : undefined}
+                  onPause={handlePauseAction}
+                  onResume={handleResumeAction}
+                  onRecheck={handleRecheckAction}
+                  onRemove={handleRemoveAction}
+                  onSelectTorrentFiles={handleSelectTorrentFiles}
+                  onReleaseQuarantine={handleReleaseQuarantine}
+                  onNotify={showToast}
+                  onClose={handleCloseInspector}
+                />
+              )}
+            </div>
+          ) : (
+            <SettingsView
+              store={settingsStore}
+              transport={transport}
+              capabilities={capabilities}
+              detectedInterfaces={detectedInterfaces}
+              localScanner={localScanner}
+              lastLeakReport={lastLeakReport}
+              scheduleInfo={scheduleInfo}
+              uiPrefs={uiPrefs}
+              onUpdateTheme={handleUpdateTheme}
+              onUpdateAccent={handleUpdateAccent}
+              onUpdateDensity={handleUpdateDensity}
+              onUpdateProgressDisplay={handleUpdateProgressDisplay}
+              onUpdateCloseToTray={handleUpdateCloseToTray}
+              onUpdateNotifyOnComplete={handleUpdateNotifyOnComplete}
+              onUpdateMaskNotifications={handleUpdateMaskNotifications}
+              onSaveSchedule={handleSaveSchedule}
+              onExportDiagnostics={handleExportDiagnostics}
+              onRefreshInterfaces={refreshAdminNetwork}
+              onUpdateField={handleUpdateSettingField}
+              onCancel={handleCancelSettings}
+              onApply={handleApplySettings}
+              onOpenPhonePairing={() => setPairingModalOpen(true)}
+              onOpenLeakSelfTest={() => setLeakModalOpen(true)}
+              onOpenMigration={
+                capabilities.canAddTorrent &&
+                capabilities.canManageAdminSettings &&
+                transport.pickImportSource &&
+                transport.previewMigration &&
+                transport.executeMigration
+                  ? () => setMigrationOpen(true)
+                  : undefined
+              }
+              onOpenOrphanSweeper={
+                capabilities.canManageLifecycle && transport.scanOrphans
+                  ? () => setOrphanModalOpen(true)
+                  : undefined
+              }
+              onShutdownDaemon={handleShutdownDaemon}
+              onNotify={showToast}
+              applying={applyingSettings}
+              statusMessage={settingsStatusMsg}
+              errorMessages={settingsErrors}
+              externalSearchQuery={isCompactSidebar ? undefined : settingsSearch}
+              onExternalSearchChange={isCompactSidebar ? undefined : setSettingsSearch}
+            />
+          )}
+        </main>
+      </div>
+
+      <div className="floating-toast-stack" aria-live="polite" data-testid="floating-toast-region">
+        {toast && (
+          <div
+            key={toast.id}
+            role="status"
+            className={`toast-card toast-${toast.tone}`}
+            data-testid="app-toast"
+          >
+            <span className="toast-dot" aria-hidden="true" />
+            <span className="toast-message">{toast.message}</span>
+            <button
+              type="button"
+              className="btn-xs btn-ghost toast-dismiss"
+              onClick={() => setToast(null)}
+              aria-label="Dismiss feedback"
+            >
+              ✕
+            </button>
+          </div>
+        )}
+        {actionError && (
+          <div role="alert" className="toast-card toast-error" data-testid="floating-action-error">
+            <span className="toast-message">{actionError}</span>
+            <button
+              type="button"
+              className="btn-xs btn-ghost toast-dismiss"
+              onClick={() => setActionError(null)}
+              aria-label="Dismiss notification"
+            >
+              ✕
+            </button>
+          </div>
+        )}
+      </div>
+
+      <FirstRunWizard
+        open={wizardOpen}
+        initialSettings={settingsStore.committed}
+        transport={transport}
+        capabilities={capabilities}
+        detectedInterfaces={detectedInterfaces}
+        onRefreshInterfaces={() => void refreshAdminNetwork()}
+        onComplete={handleWizardComplete}
+        onRunLeakTest={async (draftCfg) => {
+          const rep = await runKillSwitchLeakSelfTest(draftCfg, transport, leakProbeOverride);
+          setLastLeakReport(rep);
+          return rep;
+        }}
+        onDismiss={handleWizardDismiss}
+      />
+
+      <LeakSelfTestModal
+        open={leakModalOpen}
+        settings={settingsStore.committed}
+        transport={transport}
+        probeOverride={leakProbeOverride}
+        onReportComplete={setLastLeakReport}
+        onClose={() => setLeakModalOpen(false)}
+      />
+
+      <PhonePairingModal
+        open={pairingModalOpen}
+        transport={transport}
+        capabilities={capabilities}
+        certSpkiSha256={statusInfo?.cert_spki_sha256}
+        onClose={() => setPairingModalOpen(false)}
+      />
+
+      <AddTorrentSheet
+        open={addSheetOpen}
+        transport={transport}
+        capabilities={capabilities}
+        approvedSaveRoots={approvedSaveRoots}
+        initialSearchQuery={initialSearchQuery}
+        onAdded={(newId) => {
+          setAddSheetOpen(false);
+          setSelectedTorrentId(newId);
+          if (serverPaged) void refreshServerPage();
+        }}
+        onClose={() => setAddSheetOpen(false)}
+      />
+
+      <CreateTorrentModal
+        open={createModalOpen}
+        transport={transport}
+        capabilities={capabilities}
+        approvedSaveRoots={approvedSaveRoots}
+        onCreatedSeed={(newId) => {
+          setSelectedTorrentId(newId);
+          if (serverPaged) void refreshServerPage();
+        }}
+        onNotify={showToast}
+        onClose={() => setCreateModalOpen(false)}
+      />
+
+      <TrackerManagerModal
+        open={trackerModalOpen}
+        transport={transport}
+        capabilities={capabilities}
+        onUpdated={() => {
+          if (serverPaged) void refreshServerPage();
+        }}
+        onNotify={showToast}
+        onClose={() => setTrackerModalOpen(false)}
+      />
+
+      <CommandPalette
+        open={commandPaletteOpen}
+        actions={commandPaletteActions}
+        torrents={[...deltaState.byId.values()]}
+        onSelectTorrent={(id) => {
+          setActiveView("torrents");
+          setSelectedTorrentId(id);
+        }}
+        onClose={() => setCommandPaletteOpen(false)}
+      />
+
+      <MigrationWizard
+        open={migrationOpen}
+        transport={transport}
+        onCompleted={async (rep) => {
+          await refreshAdminNetwork();
+          if (serverPaged) {
+            await refreshServerPage();
+          }
+          showToast(
+            `Imported ${rep.imported_count} torrent${rep.imported_count === 1 ? "" : "s"} without re-hashing`,
+            "success",
+          );
+        }}
+        onClose={() => setMigrationOpen(false)}
+      />
+
+      <OrphanSweeperModal
+        open={orphanModalOpen}
+        transport={transport}
+        capabilities={capabilities}
+        onNotify={showToast}
+        onClose={() => setOrphanModalOpen(false)}
+      />
+
+      <ClusterDeleteModal
+        target={clusterDeleteTarget}
+        transport={transport}
+        capabilities={capabilities}
+        onDeleted={(target, resp) => {
+          setClusterDeleteTarget(null);
+          if (selectedTorrentId !== null && (selectedTorrentId === target.torrentId || resp.removed_ids?.includes(selectedTorrentId))) {
+            setSelectedTorrentId(null);
+          }
+          showToast(formatClusterDeleteToast(target.torrentName, resp), "info");
+          if (serverPaged) void refreshServerPage();
+        }}
+        onClose={() => setClusterDeleteTarget(null)}
+      />
+    </div>
+  );
+};
+
+export default App;

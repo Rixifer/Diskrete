@@ -1,0 +1,18 @@
+[package]
+name = "bt-bencode"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Iterative flat-token Bencode decoder and canonical encoder for Diskrete"
+
+[dependencies]
+thiserror.workspace = true
+
+[dev-dependencies]
+bt-sim.workspace = true
+
+[lints]
+workspace = true

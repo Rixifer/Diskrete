@@ -1,0 +1,62 @@
+# Clean-room permissive SPDX dependency policy for third-party dependencies.
+# Zero GPL / AGPL / LGPL / MPL third-party dependencies permitted.
+# Supply-chain cooldown policy: third-party crate updates in `Cargo.lock` /
+# `src-tauri/Cargo.lock` are subject to a minimum 7-day release cooldown
+# (except zero-day security patches with explicit review) before merging.
+
+[graph]
+all-features = false
+no-default-features = false
+
+[output]
+feature-depth = 1
+
+[advisories]
+ignore = []
+
+[licenses]
+# Strict deny-by-default allowlist: any GPL-*, AGPL-*, LGPL-*, MPL-*, or
+# unlisted licence fails CI automatically.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "CC0-1.0",
+]
+confidence-threshold = 0.8
+exceptions = []
+
+[licenses.private]
+# Diskrete workspace crates are MPL-2.0 with `publish = false`;
+# third-party crates remain strictly checked against the permissive allowlist above.
+ignore = true
+registries = []
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+allow = []
+allow-workspace = false
+deny = [
+    { crate = "socket2", wrappers = ["bt-net", "tokio"], reason = "Raw socket creation via socket2 is restricted to bt-net (and tokio's internal runtime); all application crates must use bt-net." },
+]
+skip = []
+skip-tree = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
+
+[sources.allow-org]
+github = []
+gitlab = []
+bitbucket = []

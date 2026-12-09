@@ -1,0 +1,23 @@
+[package]
+name = "bt-dht"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Sans-I/O per-compartment Kademlia DHT engine (BEP 5, 42, 44, and 51)"
+
+[dependencies]
+bt-bencode.workspace = true
+bt-metainfo.workspace = true
+bt-net.workspace = true
+bt-sim.workspace = true
+bt-wire.workspace = true
+ed25519-dalek = "3"
+getrandom.workspace = true
+sha1.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,10 @@
+# `bt-net` is the ONLY crate permitted to construct OS sockets, while
+# ambient OS DNS resolution (`ToSocketAddrs`, `lookup_host`) remains forbidden
+# even inside `bt-net` so DNS must route through bound DoH/DoT resolvers.
+disallowed-types = [
+    { path = "std::net::ToSocketAddrs", reason = "Ambient OS DNS resolution forbidden even in bt-net; use bound hickory DoH/DoT" },
+]
+disallowed-methods = [
+    { path = "std::net::ToSocketAddrs::to_socket_addrs", reason = "Ambient OS DNS resolution forbidden even in bt-net; use bound hickory DoH/DoT" },
+    { path = "tokio::net::lookup_host", reason = "Ambient Tokio DNS resolution forbidden even in bt-net; use bound hickory DoH/DoT" },
+]

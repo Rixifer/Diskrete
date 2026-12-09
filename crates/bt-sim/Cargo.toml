@@ -1,0 +1,16 @@
+[package]
+name = "bt-sim"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Deterministic virtual clock, PRNG, network router, and fault-injecting disk simulator for Diskrete tests"
+
+[dependencies]
+thiserror.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true
