@@ -1987,7 +1987,7 @@ impl SessionHandle {
         }
     }
 
-    /// Executes staged graceful shutdown (`<= 3s` total budget: <= 2s concurrent stopped
+    /// Executes staged graceful shutdown (`<= 3s` total budget: <= 1.2s concurrent stopped
     /// announces, <= 500 ms uTP `ST_FIN` drain, SQLite WAL checkpoint, <= 1s NAT unmap,
     /// and shard teardown).
     pub async fn shutdown(&self) {
@@ -2017,7 +2017,7 @@ impl SessionHandle {
             }
         }
 
-        // Stage 1: concurrent `event=stopped` tracker announces capped at 2s.
+        // Stage 1: concurrent `event=stopped` tracker announces capped at 1.2s.
         if !all_stops.is_empty()
             && let Some(ref client) = self.inner.tracker_client
         {
@@ -2047,7 +2047,7 @@ impl SessionHandle {
                     let _ = c.announce_with_context(&job.url, job.req, ctx).await;
                 });
             }
-            let cap_ms = 2_000_u64.min(remaining_budget(&*self.inner.clock, wall_start));
+            let cap_ms = 1_200_u64.min(remaining_budget(&*self.inner.clock, wall_start));
             if cap_ms > 0 {
                 tokio::select! {
                     () = async { while set.join_next().await.is_some() {} } => {}
@@ -2136,17 +2136,16 @@ impl SessionHandle {
         for jh in joins {
             let _ = jh.await;
         }
-        let sup_tasks: Vec<tokio::task::JoinHandle<()>> =
-            self.inner.supervisor_tasks.lock().drain(..).collect();
-        for jh in sup_tasks {
-            let mut jh = jh;
-            let exited = tokio::select! {
-                _ = &mut jh => true,
-                () = tokio::time::sleep(std::time::Duration::from_millis(100)) => false,
-            };
-            if !exited {
-                jh.abort();
+        let mut sup_set = tokio::task::JoinSet::new();
+        for jh in self.inner.supervisor_tasks.lock().drain(..) {
+            sup_set.spawn(async move {
                 let _ = jh.await;
+            });
+        }
+        tokio::select! {
+            () = async { while sup_set.join_next().await.is_some() {} } => {}
+            () = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
+                sup_set.abort_all();
             }
         }
     }

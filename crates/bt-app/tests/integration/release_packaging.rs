@@ -225,7 +225,8 @@ fn ci_and_release_workflows_include_cross_platform_reproducibility_and_sbom_veri
         "--remap-path-prefix",
         "diskreted.exe",
         "diskrete-ctl.exe",
-        "nsis",
+        "diskrete.iss",
+        "ISCC_PATH",
         "x86_64-apple-darwin",
         "aarch64-apple-darwin",
         "lipo",
@@ -913,83 +914,87 @@ async fn check_release_hardening_covers_pinned_key_fallback_explicit_compartment
 }
 
 #[test]
-fn tauri_nsis_branding_assets_are_24bit_bmps_and_configured() {
+fn windows_inno_setup_script_and_branding_pngs_are_valid() {
     let raw_conf = read_repo_file("src-tauri/tauri.conf.json");
     let conf: serde_json::Value = must(serde_json::from_str(&raw_conf), "parse tauri.conf.json");
-    let nsis = conf
-        .get("bundle")
-        .and_then(|b| b.get("windows"))
-        .and_then(|w| w.get("nsis"))
-        .unwrap_or_else(|| panic!("missing bundle.windows.nsis in src-tauri/tauri.conf.json"));
+    assert!(
+        conf.get("bundle")
+            .and_then(|b| b.get("windows"))
+            .and_then(|w| w.get("nsis"))
+            .is_none(),
+        "stale bundle.windows.nsis block must not remain in src-tauri/tauri.conf.json"
+    );
+    assert!(
+        !raw_conf.contains("nsis-"),
+        "stale nsis bitmap reference must not remain in src-tauri/tauri.conf.json"
+    );
 
-    let tauri_dir = repo_root().join("src-tauri");
-    for key in [
-        "installerIcon",
-        "uninstallerIcon",
-        "headerImage",
-        "uninstallerHeaderImage",
-        "sidebarImage",
+    let iss = read_repo_file("packaging/windows/diskrete.iss");
+    for needle in [
+        "WizardStyle=modern dynamic",
+        "WizardImageFile=wizard-sidebar-light.png",
+        "WizardImageFileDynamicDark=wizard-sidebar-dark.png",
+        "WizardSmallImageFile=wizard-small.png",
+        "WizardSmallImageFileDynamicDark=wizard-small.png",
+        "SetupIconFile=",
+        "PrivilegesRequired=lowest",
+        "Flags: nowait postinstall skipifsilent",
+        "diskrete-desktop.exe",
+        "diskreted.exe",
+        "diskrete-ctl.exe",
+        ".torrent",
+        "magnet",
+        "OutputBaseFilename=Diskrete_{#MyAppVersion}_x64-setup",
     ] {
-        let rel = nsis
-            .get(key)
-            .and_then(|v| v.as_str())
-            .unwrap_or_else(|| panic!("missing nsis.{key}"));
-        let full = tauri_dir.join(rel);
         assert!(
-            full.is_file(),
-            "missing NSIS asset {}: {}",
-            key,
-            full.display()
+            iss.contains(needle),
+            "packaging/windows/diskrete.iss missing '{needle}'"
         );
     }
 
-    let check_24bit_bmp = |rel: &str, expected_w: i32, expected_h: i32| {
-        let path = tauri_dir.join(rel);
+    let check_rgba_png = |rel: &str, expected_w: u32, expected_h: u32| {
+        let path = repo_root().join(rel);
         let bytes = must(std::fs::read(&path), &format!("read {}", path.display()));
-        assert!(bytes.len() >= 54, "BMP too short: {}", path.display());
-        assert_eq!(bytes.get(0..2), Some(b"BM".as_slice()), "invalid BMP magic");
-        let dib_bytes: [u8; 4] = must(bytes.get(14..18).ok_or("dib"), "dib")
-            .try_into()
-            .unwrap_or([0; 4]);
-        let w_bytes: [u8; 4] = must(bytes.get(18..22).ok_or("w"), "w")
-            .try_into()
-            .unwrap_or([0; 4]);
-        let h_bytes: [u8; 4] = must(bytes.get(22..26).ok_or("h"), "h")
-            .try_into()
-            .unwrap_or([0; 4]);
-        let bpp_bytes: [u8; 2] = must(bytes.get(28..30).ok_or("bpp"), "bpp")
-            .try_into()
-            .unwrap_or([0; 2]);
-        let comp_bytes: [u8; 4] = must(bytes.get(30..34).ok_or("comp"), "comp")
-            .try_into()
-            .unwrap_or([0; 4]);
+        assert!(bytes.len() >= 33, "PNG too short: {}", path.display());
         assert_eq!(
-            u32::from_le_bytes(dib_bytes),
-            40,
-            "expected BITMAPINFOHEADER"
+            bytes.get(0..8),
+            Some([0x89_u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A].as_slice()),
+            "invalid PNG signature for {rel}"
         );
         assert_eq!(
-            i32::from_le_bytes(w_bytes),
+            bytes.get(12..16),
+            Some(b"IHDR".as_slice()),
+            "missing IHDR chunk for {rel}"
+        );
+        let w_bytes: [u8; 4] = must(bytes.get(16..20).ok_or("png w"), "png w")
+            .try_into()
+            .unwrap_or([0; 4]);
+        let h_bytes: [u8; 4] = must(bytes.get(20..24).ok_or("png h"), "png h")
+            .try_into()
+            .unwrap_or([0; 4]);
+        assert_eq!(
+            u32::from_be_bytes(w_bytes),
             expected_w,
             "width mismatch for {rel}"
         );
         assert_eq!(
-            i32::from_le_bytes(h_bytes),
+            u32::from_be_bytes(h_bytes),
             expected_h,
             "height mismatch for {rel}"
         );
         assert_eq!(
-            u16::from_le_bytes(bpp_bytes),
-            24,
-            "expected 24-bit RGB BMP for {rel}"
+            bytes.get(24).copied(),
+            Some(8),
+            "expected 8-bit PNG depth for {rel}"
         );
         assert_eq!(
-            u32::from_le_bytes(comp_bytes),
-            0,
-            "expected BI_RGB uncompressed BMP for {rel}"
+            bytes.get(25).copied(),
+            Some(6),
+            "expected RGBA PNG color type for {rel}"
         );
     };
 
-    check_24bit_bmp("icons/nsis-header.bmp", 150, 57);
-    check_24bit_bmp("icons/nsis-sidebar.bmp", 164, 314);
+    check_rgba_png("packaging/windows/wizard-sidebar-light.png", 328, 628);
+    check_rgba_png("packaging/windows/wizard-sidebar-dark.png", 328, 628);
+    check_rgba_png("packaging/windows/wizard-small.png", 110, 110);
 }

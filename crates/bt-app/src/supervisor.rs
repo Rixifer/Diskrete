@@ -114,7 +114,7 @@ impl ManagedEngine {
             match self.group.try_wait(&mut self.child) {
                 Ok(Some(_)) => return,
                 Ok(None) if deadline.elapsed() < CHILD_SHUTDOWN_BUDGET => {
-                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
                 _ => {
                     let _ = self.group.terminate(1);
@@ -182,12 +182,21 @@ enum EngineStartupState {
     ExitedEarly(Option<i32>),
 }
 
+fn startup_poll_delay(attempt: u32) -> Duration {
+    match attempt {
+        0..=19 => Duration::from_millis(10),
+        20..=39 => Duration::from_millis(25),
+        _ => Duration::from_millis(50),
+    }
+}
+
 async fn wait_for_engine_ready(
     engine: &mut ManagedEngine,
     admin_client: &ControlClient,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> EngineStartupState {
     let started = Instant::now();
+    let mut attempt = 0_u32;
     loop {
         if *shutdown_rx.borrow() {
             return EngineStartupState::ExitedEarly(None);
@@ -212,6 +221,8 @@ async fn wait_for_engine_ready(
             return EngineStartupState::ExitedEarly(None);
         }
 
+        let delay = startup_poll_delay(attempt);
+        attempt = attempt.saturating_add(1);
         tokio::select! {
             biased;
             res = shutdown_rx.changed() => {
@@ -219,7 +230,7 @@ async fn wait_for_engine_ready(
                     return EngineStartupState::ExitedEarly(None);
                 }
             }
-            () = tokio::time::sleep(Duration::from_millis(50)) => {}
+            () = tokio::time::sleep(delay) => {}
         }
     }
 }
@@ -554,7 +565,17 @@ pub async fn run_supervisor(mut cfg: SupervisorConfig) -> Result<ExitCode, AppEr
             }
         }
 
-        if let Some(status) = poll_engine_health(&admin_client).await
+        let health = tokio::select! {
+            biased;
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            status = poll_engine_health(&admin_client) => status,
+        };
+        if let Some(status) = health
             && status.respawn_required
         {
             if let Some(old_eng) = engine.take() {
@@ -673,6 +694,7 @@ impl SupervisorHandle {
         let stdin = child.stdin.take();
 
         let started = Instant::now();
+        let mut attempt = 0_u32;
         let desktop_token = loop {
             match group.try_wait(&mut child) {
                 Ok(Some(st)) if st.code() == Some(i32::from(ALREADY_RUNNING_EXIT_CODE)) => {
@@ -716,7 +738,9 @@ impl SupervisorHandle {
                     "timed out waiting for supervised diskreted engine readiness".to_owned(),
                 ));
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            let delay = startup_poll_delay(attempt);
+            attempt = attempt.saturating_add(1);
+            tokio::time::sleep(delay).await;
         };
 
         Ok(Self {
@@ -811,7 +835,7 @@ impl SupervisorHandle {
                 match self.group.try_wait(child) {
                     Ok(Some(_)) => break,
                     Ok(None) if wall_start.elapsed() < budget => {
-                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        tokio::time::sleep(Duration::from_millis(10)).await;
                     }
                     _ => {
                         let _ = self.group.terminate(1);

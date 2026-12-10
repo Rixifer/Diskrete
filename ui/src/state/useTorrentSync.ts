@@ -16,6 +16,8 @@ import {
   type DeltaSyncState,
 } from "./deltaStore";
 
+export const TELEMETRY_FLUSH_INTERVAL_MS = 1_000;
+
 export interface UseTorrentSyncOptions {
   transport: ControlTransport;
   enabled: boolean;
@@ -38,6 +40,69 @@ export interface UseTorrentSyncResult {
   serverQueryLoading: boolean;
   serverQueryError: string | null;
   refreshServerPage: () => Promise<void>;
+}
+
+function patchHasStructuralChange(prev: TorrentView | undefined, patch: TorrentPatch): boolean {
+  if (!prev) return true;
+  if (patch.name !== undefined && patch.name !== prev.name) return true;
+  if (patch.save_path !== undefined && patch.save_path !== prev.save_path) return true;
+  if (patch.ui_state !== undefined && patch.ui_state !== prev.ui_state) return true;
+  if (patch.paused !== undefined && patch.paused !== prev.paused) return true;
+  if (patch.metadata_known !== undefined && patch.metadata_known !== prev.metadata_known) {
+    return true;
+  }
+  if (patch.is_finished !== undefined && patch.is_finished !== prev.is_finished) return true;
+  if (patch.is_seeding !== undefined && patch.is_seeding !== prev.is_seeding) return true;
+  if (patch.total_size !== undefined && patch.total_size !== prev.total_size) return true;
+  if (patch.num_pieces !== undefined && patch.num_pieces !== prev.num_pieces) return true;
+  if (
+    patch.awaiting_file_selection !== undefined &&
+    patch.awaiting_file_selection !== prev.awaiting_file_selection
+  ) {
+    return true;
+  }
+  if (patch.quarantine_cleared && prev.quarantine_reason != null) return true;
+  if (patch.quarantine_reason !== undefined && patch.quarantine_reason !== prev.quarantine_reason) {
+    return true;
+  }
+  if (
+    patch.has_unregistered_tracker !== undefined &&
+    patch.has_unregistered_tracker !== prev.has_unregistered_tracker
+  ) {
+    return true;
+  }
+  if (patch.primary_tracker_domain_cleared && prev.primary_tracker_domain != null) return true;
+  if (
+    patch.primary_tracker_domain !== undefined &&
+    patch.primary_tracker_domain !== prev.primary_tracker_domain
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function packetRequiresImmediateFlush(
+  prev: DeltaSyncState,
+  next: DeltaSyncState,
+  packet: DeltaSyncPacket,
+): boolean {
+  if (packet.full_update) return true;
+  if ((packet.removed?.length ?? 0) > 0) return true;
+  if ((packet.torrents?.length ?? 0) > 0) return true;
+  if (
+    prev.stats.total_torrents !== next.stats.total_torrents ||
+    prev.stats.active_torrents !== next.stats.active_torrents ||
+    prev.stats.paused_torrents !== next.stats.paused_torrents ||
+    prev.stats.seeding_torrents !== next.stats.seeding_torrents
+  ) {
+    return true;
+  }
+  for (const patch of packet.patches ?? []) {
+    if (patchHasStructuralChange(prev.byId.get(patch.id), patch)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function patchAffectsFilterOrSort(
@@ -108,7 +173,7 @@ function computeNextFallbackRate(
     return prevRate;
   }
   const elapsedMs = now - prevSample.ts;
-  if (elapsedMs < 1_000) {
+  if (elapsedMs < TELEMETRY_FLUSH_INTERVAL_MS) {
     return prevRate;
   }
   const dtSec = Math.max(1, elapsedMs / 1000);
@@ -125,7 +190,7 @@ function computeNextFallbackRate(
 
 /**
  * Subscribes to delta-sync frames from the daemon or desktop bridge and maintains derived
- * filtered/sorted torrent rows, per-torrent rate estimates, and optional server-paged queries.
+ * filtered/sorted torrent rows, 1 Hz synchronized numeric telemetry, and server-paged queries.
  */
 export function useTorrentSync(options: UseTorrentSyncOptions): UseTorrentSyncResult {
   const { transport, enabled, filter, search, sort, desc, serverPaged, offset, limit } = options;
@@ -142,11 +207,12 @@ export function useTorrentSync(options: UseTorrentSyncOptions): UseTorrentSyncRe
   const [serverQueryLoading, setServerQueryLoading] = useState(false);
   const [serverQueryError, setServerQueryError] = useState<string | null>(null);
 
-  const deltaStateRef = useRef<DeltaSyncState>(deltaState);
-  deltaStateRef.current = deltaState;
-  const lastPacketRef = useRef<{ byId: ReadonlyMap<number, TorrentView>; packet: DeltaSyncPacket } | null>(
-    null,
-  );
+  const latestStateRef = useRef<DeltaSyncState>(deltaState);
+  const lastRenderBatchRef = useRef<{
+    byId: ReadonlyMap<number, TorrentView>;
+    hadStructuralChange: boolean;
+    patches: TorrentPatch[];
+  } | null>(null);
   const sortOrderCacheRef = useRef<{
     byId: ReadonlyMap<number, TorrentView>;
     filter: TorrentFilter;
@@ -173,109 +239,190 @@ export function useTorrentSync(options: UseTorrentSyncOptions): UseTorrentSyncRe
       return;
     }
 
+    let lastCommittedTs = 0;
+    let flushTimer: ReturnType<typeof setTimeout> | null = null;
+    let pendingFullUpdate = false;
+    let pendingStructural = false;
+    const pendingRemoved = new Set<number>();
+    const pendingTouched = new Set<number>();
+    let pendingPatches: TorrentPatch[] = [];
+
+    const clearFlushTimer = () => {
+      if (flushTimer !== null) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+    };
+
+    const updateRatesForTorrent = (
+      id: number,
+      t: TorrentView,
+      now: number,
+      sample: typeof sampleRef.current,
+    ): { dlChanged: boolean; ulChanged: boolean } => {
+      let dlChanged = false;
+      let ulChanged = false;
+
+      const prevDlRate = sample.dlRates.get(id) ?? 0;
+      let dlRate: number;
+      if (typeof t.download_rate_bps === "number") {
+        sample.prevDl.set(id, { ts: now, bytes: t.downloaded_delta });
+        dlRate = t.paused || t.is_finished ? 0 : Math.max(0, t.download_rate_bps);
+      } else {
+        dlRate = computeNextFallbackRate(
+          sample.prevDl.get(id),
+          prevDlRate,
+          t.downloaded_delta,
+          now,
+          t.paused || t.is_finished,
+          sample.prevDl,
+          id,
+        );
+      }
+      if (dlRate > 0) {
+        if (prevDlRate !== dlRate) {
+          sample.dlRates.set(id, dlRate);
+          dlChanged = true;
+        }
+      } else if (sample.dlRates.delete(id)) {
+        dlChanged = true;
+      }
+
+      const prevUlRate = sample.ulRates.get(id) ?? 0;
+      let ulRate: number;
+      if (typeof t.upload_rate_bps === "number") {
+        sample.prevUl.set(id, { ts: now, bytes: t.uploaded_delta });
+        ulRate = t.paused ? 0 : Math.max(0, t.upload_rate_bps);
+      } else {
+        ulRate = computeNextFallbackRate(
+          sample.prevUl.get(id),
+          prevUlRate,
+          t.uploaded_delta,
+          now,
+          t.paused,
+          sample.prevUl,
+          id,
+        );
+      }
+      if (ulRate > 0) {
+        if (prevUlRate !== ulRate) {
+          sample.ulRates.set(id, ulRate);
+          ulChanged = true;
+        }
+      } else if (sample.ulRates.delete(id)) {
+        ulChanged = true;
+      }
+
+      return { dlChanged, ulChanged };
+    };
+
+    const commitVisibleState = (now: number) => {
+      clearFlushTimer();
+      const next = latestStateRef.current;
+      const sample = sampleRef.current;
+      let dlChanged = false;
+      let ulChanged = false;
+
+      if (pendingFullUpdate) {
+        sample.prevDl.clear();
+        sample.prevUl.clear();
+        const prevDlSize = sample.dlRates.size;
+        const prevUlSize = sample.ulRates.size;
+        sample.dlRates.clear();
+        sample.ulRates.clear();
+        for (const [id, t] of next.byId) {
+          const delta = updateRatesForTorrent(id, t, now, sample);
+          if (delta.dlChanged) dlChanged = true;
+          if (delta.ulChanged) ulChanged = true;
+        }
+        if (prevDlSize > 0 && sample.dlRates.size === 0) dlChanged = true;
+        if (prevUlSize > 0 && sample.ulRates.size === 0) ulChanged = true;
+      } else {
+        for (const id of pendingRemoved) {
+          sample.prevDl.delete(id);
+          sample.prevUl.delete(id);
+          if (sample.dlRates.delete(id)) dlChanged = true;
+          if (sample.ulRates.delete(id)) ulChanged = true;
+        }
+        for (const id of pendingTouched) {
+          const latest = next.byId.get(id);
+          if (latest) {
+            const delta = updateRatesForTorrent(id, latest, now, sample);
+            if (delta.dlChanged) dlChanged = true;
+            if (delta.ulChanged) ulChanged = true;
+          }
+        }
+      }
+
+      lastRenderBatchRef.current = {
+        byId: next.byId,
+        hadStructuralChange: pendingStructural,
+        patches: pendingPatches,
+      };
+      pendingFullUpdate = false;
+      pendingStructural = false;
+      pendingRemoved.clear();
+      pendingTouched.clear();
+      pendingPatches = [];
+      lastCommittedTs = now;
+
+      setDeltaState(next);
+      if (dlChanged) setDownloadRatesById(new Map(sample.dlRates));
+      if (ulChanged) setUploadRatesById(new Map(sample.ulRates));
+    };
+
     const unsubscribe = transport.subscribeDeltaSync(
       // Not `.rid`: mid chunk-series that revision is only partly applied.
-      deltaStateResumeRid(deltaStateRef.current),
+      deltaStateResumeRid(latestStateRef.current),
       (packet) => {
-        const prev = deltaStateRef.current;
+        const prev = latestStateRef.current;
         const next = applyDeltaPacket(prev, packet);
-        deltaStateRef.current = next;
-        lastPacketRef.current = { byId: next.byId, packet };
-        setDeltaState(next);
+        latestStateRef.current = next;
 
-        const now = Date.now();
-        const sample = sampleRef.current;
-        let dlChanged = false;
-        let ulChanged = false;
-
-        const updateRatesForTorrent = (id: number, t: TorrentView) => {
-          const prevDlRate = sample.dlRates.get(id) ?? 0;
-          let dlRate: number;
-          if (typeof t.download_rate_bps === "number") {
-            sample.prevDl.set(id, { ts: now, bytes: t.downloaded_delta });
-            dlRate = t.paused || t.is_finished ? 0 : Math.max(0, t.download_rate_bps);
-          } else {
-            dlRate = computeNextFallbackRate(
-              sample.prevDl.get(id),
-              prevDlRate,
-              t.downloaded_delta,
-              now,
-              t.paused || t.is_finished,
-              sample.prevDl,
-              id,
-            );
-          }
-          if (dlRate > 0) {
-            if (prevDlRate !== dlRate) {
-              sample.dlRates.set(id, dlRate);
-              dlChanged = true;
-            }
-          } else if (sample.dlRates.delete(id)) {
-            dlChanged = true;
-          }
-
-          const prevUlRate = sample.ulRates.get(id) ?? 0;
-          let ulRate: number;
-          if (typeof t.upload_rate_bps === "number") {
-            sample.prevUl.set(id, { ts: now, bytes: t.uploaded_delta });
-            ulRate = t.paused ? 0 : Math.max(0, t.upload_rate_bps);
-          } else {
-            ulRate = computeNextFallbackRate(
-              sample.prevUl.get(id),
-              prevUlRate,
-              t.uploaded_delta,
-              now,
-              t.paused,
-              sample.prevUl,
-              id,
-            );
-          }
-          if (ulRate > 0) {
-            if (prevUlRate !== ulRate) {
-              sample.ulRates.set(id, ulRate);
-              ulChanged = true;
-            }
-          } else if (sample.ulRates.delete(id)) {
-            ulChanged = true;
-          }
-        };
-
+        const immediate = packetRequiresImmediateFlush(prev, next, packet);
         if (packet.full_update) {
-          sample.prevDl.clear();
-          sample.prevUl.clear();
-          const prevDlSize = sample.dlRates.size;
-          const prevUlSize = sample.ulRates.size;
-          sample.dlRates.clear();
-          sample.ulRates.clear();
-          for (const [id, t] of next.byId) {
-            updateRatesForTorrent(id, t);
-          }
-          if (prevDlSize > 0 && sample.dlRates.size === 0) dlChanged = true;
-          if (prevUlSize > 0 && sample.ulRates.size === 0) ulChanged = true;
+          pendingFullUpdate = true;
+          pendingStructural = true;
+          pendingRemoved.clear();
+          pendingTouched.clear();
+          pendingPatches = [];
         } else {
+          if (immediate) {
+            pendingStructural = true;
+          }
           for (const id of packet.removed ?? []) {
-            sample.prevDl.delete(id);
-            sample.prevUl.delete(id);
-            if (sample.dlRates.delete(id)) dlChanged = true;
-            if (sample.ulRates.delete(id)) ulChanged = true;
+            pendingRemoved.add(id);
+            pendingTouched.delete(id);
           }
           for (const item of packet.torrents ?? []) {
-            const latest = next.byId.get(item.id);
-            if (latest) updateRatesForTorrent(item.id, latest);
+            pendingTouched.add(item.id);
           }
           for (const patch of packet.patches ?? []) {
-            const latest = next.byId.get(patch.id);
-            if (latest) updateRatesForTorrent(patch.id, latest);
+            pendingTouched.add(patch.id);
+            if (pendingPatches.length < 2_000) {
+              pendingPatches.push(patch);
+            } else {
+              pendingStructural = true;
+            }
           }
         }
 
-        if (dlChanged) setDownloadRatesById(new Map(sample.dlRates));
-        if (ulChanged) setUploadRatesById(new Map(sample.ulRates));
+        const now = Date.now();
+        const elapsedMs = now - lastCommittedTs;
+        if (immediate || lastCommittedTs === 0 || elapsedMs >= TELEMETRY_FLUSH_INTERVAL_MS) {
+          commitVisibleState(now);
+        } else if (flushTimer === null) {
+          const waitMs = Math.max(1, TELEMETRY_FLUSH_INTERVAL_MS - elapsedMs);
+          flushTimer = setTimeout(() => {
+            commitVisibleState(Date.now());
+          }, waitMs);
+        }
       },
       setWsState,
     );
 
     return () => {
+      clearFlushTimer();
       unsubscribe();
     };
   }, [transport, enabled]);
@@ -309,19 +456,17 @@ export function useTorrentSync(options: UseTorrentSyncOptions): UseTorrentSyncRe
 
   const liveFilteredTorrents = useMemo(() => {
     const cached = sortOrderCacheRef.current;
-    const pktEntry = lastPacketRef.current;
+    const batch = lastRenderBatchRef.current;
     if (
       cached &&
-      pktEntry &&
-      pktEntry.byId === deltaState.byId &&
-      !pktEntry.packet.full_update &&
-      (pktEntry.packet.removed?.length ?? 0) === 0 &&
-      (pktEntry.packet.torrents?.length ?? 0) === 0 &&
+      batch &&
+      batch.byId === deltaState.byId &&
+      !batch.hadStructuralChange &&
       cached.filter === filter &&
       cached.search === search &&
       cached.sort === sort &&
       cached.desc === desc &&
-      !patchAffectsFilterOrSort(pktEntry.packet.patches ?? [], filter, search, sort)
+      !patchAffectsFilterOrSort(batch.patches, filter, search, sort)
     ) {
       const fastList: TorrentView[] = [];
       for (const id of cached.orderedResultIds) {

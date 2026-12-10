@@ -382,37 +382,28 @@ impl DaemonInstance {
             .as_ref()
             .map(crate::debug_log::DebugLogger::as_core_hook);
 
-        let engine_workers = if apply_engine_sandbox && cfg.role == DiskretedRole::Engine {
+        let (parser_worker, pw_warm_join, el_warm_join, wfp_probe_join) = if apply_engine_sandbox
+            && cfg.role == DiskretedRole::Engine
+        {
             let worker_exe = std::env::current_exe()?;
             let parser_worker =
                 Arc::new(bt_core::OutOfProcessParserWorker::new(worker_exe.clone()));
             let exec_launcher = Arc::new(bt_core::OutOfProcessExecLauncher::new(worker_exe));
             let pw_warm = Arc::clone(&parser_worker);
             let el_warm = Arc::clone(&exec_launcher);
-            let (pw_res, el_res) =
-                tokio::task::spawn_blocking(move || (pw_warm.warmup(), el_warm.warmup()))
-                    .await
-                    .map_err(|e| AppError::InvalidArgs(format!("worker warmup join error: {e}")))?;
-
-            let pw_status = match pw_res {
-                Ok(report) => role_sandbox_status_from_report(&report),
-                Err(err) => {
-                    eprintln!("diskreted warning: parser-worker warmup fallback: {err}");
-                    degraded_role_sandbox_status(format!("parser-worker warmup fallback: {err}"))
-                }
-            };
-            let el_status = match el_res {
-                Ok(report) => role_sandbox_status_from_report(&report),
-                Err(err) => {
-                    eprintln!("diskreted warning: exec-launcher warmup fallback: {err}");
-                    degraded_role_sandbox_status(format!("exec-launcher warmup fallback: {err}"))
-                }
-            };
             session_opts.parser_backend =
                 Some(Arc::clone(&parser_worker) as Arc<dyn bt_core::ParserBackend>);
-            Some((parser_worker, exec_launcher, pw_status, el_status))
+            let pw_join = tokio::task::spawn_blocking(move || pw_warm.warmup());
+            let el_join = tokio::task::spawn_blocking(move || (exec_launcher, el_warm.warmup()));
+            let wfp_join = tokio::spawn(probe_optional_wfp_helper_status());
+            (
+                Some(parser_worker),
+                Some(pw_join),
+                Some(el_join),
+                Some(wfp_join),
+            )
         } else {
-            None
+            (None, None, None, None)
         };
 
         let session = SessionSupervisor::start(
@@ -423,6 +414,21 @@ impl DaemonInstance {
             Arc::clone(&state),
         )
         .await?;
+
+        let pw_status = if let Some(pw_join) = pw_warm_join {
+            let pw_res = pw_join.await.map_err(|e| {
+                AppError::InvalidArgs(format!("parser-worker warmup join error: {e}"))
+            })?;
+            Some(match pw_res {
+                Ok(report) => role_sandbox_status_from_report(&report),
+                Err(err) => {
+                    eprintln!("diskreted warning: parser-worker warmup fallback: {err}");
+                    degraded_role_sandbox_status(format!("parser-worker warmup fallback: {err}"))
+                }
+            })
+        } else {
+            None
+        };
 
         let restored_meta = restore_persisted_torrents(&session, &*state, logger.as_ref()).await;
 
@@ -566,10 +572,29 @@ impl DaemonInstance {
         let updater_state = Arc::clone(&state);
         let updater_data_dir = cfg.data_dir.clone();
         let updater_initial_cfg = initial_updates.clone();
-        let initial_wfp_helper = if apply_engine_sandbox && cfg.role == DiskretedRole::Engine {
-            probe_optional_wfp_helper_status().await
+        let (exec_launcher, el_status) = if let Some(el_join) = el_warm_join {
+            let (launcher, el_res) = el_join.await.map_err(|e| {
+                AppError::InvalidArgs(format!("exec-launcher warmup join error: {e}"))
+            })?;
+            let status = match el_res {
+                Ok(report) => role_sandbox_status_from_report(&report),
+                Err(err) => {
+                    eprintln!("diskreted warning: exec-launcher warmup fallback: {err}");
+                    degraded_role_sandbox_status(format!("exec-launcher warmup fallback: {err}"))
+                }
+            };
+            (Some(launcher), Some(status))
+        } else {
+            (None, None)
+        };
+        let initial_wfp_helper = if let Some(wfp_join) = wfp_probe_join {
+            wfp_join.await.unwrap_or(None)
         } else {
             None
+        };
+        let engine_workers = match (parser_worker, exec_launcher, pw_status, el_status) {
+            (Some(pw), Some(el), Some(pw_s), Some(el_s)) => Some((pw, el, pw_s, el_s)),
+            _ => None,
         };
 
         let control = ControlPlaneServer::start_with_setup(
@@ -984,7 +1009,14 @@ impl DaemonInstance {
             wfp_refresh.abort();
         }
         if let Some(hb) = heartbeat_join {
-            let _ = tokio::time::timeout(Duration::from_millis(250), hb).await;
+            let mut hb = hb;
+            if tokio::time::timeout(Duration::from_millis(50), &mut hb)
+                .await
+                .is_err()
+            {
+                hb.abort();
+                let _ = hb.await;
+            }
         }
         let remaining =
             Duration::from_millis(MAX_GRACEFUL_SHUTDOWN_MS).saturating_sub(wall_start.elapsed());

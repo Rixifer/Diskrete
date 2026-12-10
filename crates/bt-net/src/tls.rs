@@ -36,6 +36,11 @@ impl std::fmt::Debug for StrictTlsConfig {
 impl StrictTlsConfig {
     /// Builds a strict TLS configuration using the OS native certificate store.
     pub fn system_roots() -> Result<Self, NetError> {
+        static CACHED_SYSTEM_ROOTS: std::sync::OnceLock<StrictTlsConfig> =
+            std::sync::OnceLock::new();
+        if let Some(cached) = CACHED_SYSTEM_ROOTS.get() {
+            return Ok(cached.clone());
+        }
         let cert_result = rustls_native_certs::load_native_certs();
         let mut roots = RootCertStore::empty();
         for cert in cert_result.certs {
@@ -47,7 +52,9 @@ impl StrictTlsConfig {
                 cert_result.errors
             )));
         }
-        Self::with_root_store(roots)
+        let cfg = Self::with_root_store(roots)?;
+        let _ = CACHED_SYSTEM_ROOTS.set(cfg.clone());
+        Ok(cfg)
     }
 
     /// Builds a strict TLS configuration pinned to an explicit [`RootCertStore`].

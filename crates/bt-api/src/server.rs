@@ -381,8 +381,10 @@ impl ControlPlaneServer {
     /// Stops listener accept loops and background sync task cleanly.
     pub async fn shutdown(self) {
         let _ = self.shutdown_tx.send(true);
-        for task in self.tasks {
+        for task in &self.tasks {
             task.abort();
+        }
+        for task in self.tasks {
             let _ = task.await;
         }
     }

@@ -11,76 +11,83 @@ import { makeSyntheticTorrent, MockControlTransport } from "./mockTransport";
 
 describe("Group 1: 10,000-Torrent Virtualized Scroll & rid Delta-Patch DOM Stability", () => {
   it("renders bounded DOM rows for 10,000 torrents, scrolls smoothly, and preserves DOM node identity on patch", () => {
-    const torrents = Array.from({ length: 10_000 }, (_, i) => makeSyntheticTorrent(i + 1));
-    const transport = new MockControlTransport({
-      scope: "Admin",
-      authenticated: true,
-      torrents,
-    });
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+    try {
+      const torrents = Array.from({ length: 10_000 }, (_, i) => makeSyntheticTorrent(i + 1));
+      const transport = new MockControlTransport({
+        scope: "Admin",
+        authenticated: true,
+        torrents,
+      });
 
-    render(<App transport={transport} initialWizardOpen={false} />);
+      render(<App transport={transport} initialWizardOpen={false} />);
 
-    // Verify total count is 10,000 while DOM rows are tightly bounded (<= 40).
-    expect(screen.getByTestId("sidebar-filter-all")).toHaveTextContent(/All\s*10000/);
-    expect(screen.getByRole("grid")).toHaveAttribute("aria-rowcount", "10000");
-    const initialRows = screen.getAllByTestId(/^torrent-row-/);
-    expect(initialRows.length).toBeGreaterThan(5);
-    expect(initialRows.length).toBeLessThanOrEqual(MAX_RENDERED_ROWS);
+      // Verify total count is 10,000 while DOM rows are tightly bounded (<= 40).
+      expect(screen.getByTestId("sidebar-filter-all")).toHaveTextContent(/All\s*10000/);
+      expect(screen.getByRole("grid")).toHaveAttribute("aria-rowcount", "10000");
+      const initialRows = screen.getAllByTestId(/^torrent-row-/);
+      expect(initialRows.length).toBeGreaterThan(5);
+      expect(initialRows.length).toBeLessThanOrEqual(MAX_RENDERED_ROWS);
 
-    // Capture exact DOM references for sibling rows 1, 2, 4 and patched row 3.
-    const row1Before = screen.getByTestId("torrent-row-1");
-    const row2Before = screen.getByTestId("torrent-row-2");
-    const row3Before = screen.getByTestId("torrent-row-3");
-    const row4Before = screen.getByTestId("torrent-row-4");
+      // Capture exact DOM references for sibling rows 1, 2, 4 and patched row 3.
+      const row1Before = screen.getByTestId("torrent-row-1");
+      const row2Before = screen.getByTestId("torrent-row-2");
+      const row3Before = screen.getByTestId("torrent-row-3");
+      const row4Before = screen.getByTestId("torrent-row-4");
 
-    // Push incremental rid=2 patch updating ONLY torrent #3.
-    const patchPacket: DeltaSyncPacket = {
-      rid: 2,
-      full_update: false,
-      removed: [],
-      patches: [
-        {
-          id: 3,
-          progress_ppm: 985_000,
-          num_have: 985,
-          connected_peers: 42,
-        },
-      ],
-      server_stats: {
+      // Push incremental rid=2 patch updating ONLY torrent #3.
+      const patchPacket: DeltaSyncPacket = {
         rid: 2,
-        total_torrents: 10_000,
-        active_torrents: 10_000,
-        paused_torrents: 0,
-        seeding_torrents: 2000,
-        connected_peers: 500,
-        total_uploaded: 99_999,
-        total_downloaded: 888_888,
-      },
-    };
+        full_update: false,
+        removed: [],
+        patches: [
+          {
+            id: 3,
+            progress_ppm: 985_000,
+            num_have: 985,
+            connected_peers: 42,
+          },
+        ],
+        server_stats: {
+          rid: 2,
+          total_torrents: 10_000,
+          active_torrents: 10_000,
+          paused_torrents: 0,
+          seeding_torrents: 2000,
+          connected_peers: 500,
+          total_uploaded: 99_999,
+          total_downloaded: 888_888,
+        },
+      };
 
-    act(() => {
-      transport.emitDeltaPacket(patchPacket);
-    });
+      act(() => {
+        transport.emitDeltaPacket(patchPacket);
+        vi.advanceTimersByTime(1_000);
+      });
 
-    // Patched row reflects updated progress & peers.
-    const row3After = screen.getByTestId("torrent-row-3");
-    expect(row3After).toHaveTextContent("98.5%");
-    expect(row3After).toHaveTextContent("42/40");
+      // Patched row reflects updated progress & peers.
+      const row3After = screen.getByTestId("torrent-row-3");
+      expect(row3After).toHaveTextContent("98.5%");
+      expect(row3After).toHaveTextContent("42/40");
 
-    // Untouched sibling rows retain exact DOM node references (zero unmount/remount thrash).
-    expect(screen.getByTestId("torrent-row-1")).toBe(row1Before);
-    expect(screen.getByTestId("torrent-row-2")).toBe(row2Before);
-    expect(screen.getByTestId("torrent-row-4")).toBe(row4Before);
-    expect(row3After).toBe(row3Before);
+      // Untouched sibling rows retain exact DOM node references (zero unmount/remount thrash).
+      expect(screen.getByTestId("torrent-row-1")).toBe(row1Before);
+      expect(screen.getByTestId("torrent-row-2")).toBe(row2Before);
+      expect(screen.getByTestId("torrent-row-4")).toBe(row4Before);
+      expect(row3After).toBe(row3Before);
 
-    // Virtual scroll down to row ~5000 out of 10,000.
-    const viewport = screen.getByTestId("torrent-virtual-viewport");
-    fireEvent.scroll(viewport, { target: { scrollTop: 5000 * COMPACT_ROW_HEIGHT } });
+      // Virtual scroll down to row ~5000 out of 10,000.
+      const viewport = screen.getByTestId("torrent-virtual-viewport");
+      fireEvent.scroll(viewport, { target: { scrollTop: 5000 * COMPACT_ROW_HEIGHT } });
 
-    const scrolledRows = screen.getAllByTestId(/^torrent-row-/);
-    expect(scrolledRows.length).toBeLessThanOrEqual(MAX_RENDERED_ROWS);
-    expect(screen.getByTestId("torrent-row-5001")).toHaveTextContent("Linux-Distro-5001.iso");
-    expect(screen.queryByTestId("torrent-row-1")).not.toBeInTheDocument();
+      const scrolledRows = screen.getAllByTestId(/^torrent-row-/);
+      expect(scrolledRows.length).toBeLessThanOrEqual(MAX_RENDERED_ROWS);
+      expect(screen.getByTestId("torrent-row-5001")).toHaveTextContent("Linux-Distro-5001.iso");
+      expect(screen.queryByTestId("torrent-row-1")).not.toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("ignores stale out-of-order rid packets and handles removals cleanly", () => {

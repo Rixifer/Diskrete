@@ -11,8 +11,9 @@
 //! tray, and `.torrent`/`magnet:` deep-link intake behavior to [`bt_app::desktop`].
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use bt_app::{
     AppError, BridgeWsState, DEFAULT_DESKTOP_CSP, DaemonConfig, DeepLinkIntake,
@@ -21,23 +22,81 @@ use bt_app::{
     MAX_DEEP_LINK_TORRENT_BYTES, ThemePreference, TrayMenuAction, preload_bridge_script,
     validate_strict_csp,
 };
-use bt_sys::LocalIpcEndpoint;
+use bt_sys::lock::{AdvisoryFileLock, is_lock_contention_error};
+use bt_sys::{AdvisoryLockMode, LocalIpcEndpoint};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{Emitter, Manager, State, WebviewWindowBuilder};
 use tauri_plugin_dialog::{DialogExt as _, FilePath};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, watch};
 
 const MAX_ACTIVE_SUBSCRIPTIONS: usize = 8;
 
+#[derive(Clone)]
+enum BackendStatus {
+    Starting,
+    Ready(DesktopBridgeHandler),
+    AlreadyRunning,
+    Failed(String),
+}
+
+struct BackendSlot {
+    status_tx: watch::Sender<BackendStatus>,
+    status_rx: watch::Receiver<BackendStatus>,
+    close_to_tray: AtomicBool,
+    shutdown_requested: AtomicBool,
+    exiting: AtomicBool,
+    app_handle: OnceLock<tauri::AppHandle>,
+}
+
+impl BackendSlot {
+    fn new() -> Arc<Self> {
+        let (status_tx, status_rx) = watch::channel(BackendStatus::Starting);
+        Arc::new(Self {
+            status_tx,
+            status_rx,
+            close_to_tray: AtomicBool::new(false),
+            shutdown_requested: AtomicBool::new(false),
+            exiting: AtomicBool::new(false),
+            app_handle: OnceLock::new(),
+        })
+    }
+
+    fn try_ready(&self) -> Option<DesktopBridgeHandler> {
+        match &*self.status_rx.borrow() {
+            BackendStatus::Ready(h) => Some(h.clone()),
+            _ => None,
+        }
+    }
+
+    async fn wait_ready(&self) -> Result<DesktopBridgeHandler, String> {
+        let mut rx = self.status_rx.clone();
+        let status = rx
+            .wait_for(|s| !matches!(s, BackendStatus::Starting))
+            .await
+            .map_err(|_| "desktop backend channel closed".to_owned())?;
+        match &*status {
+            BackendStatus::Ready(h) => Ok(h.clone()),
+            BackendStatus::AlreadyRunning => {
+                Err("another Diskrete instance is already running".to_owned())
+            }
+            BackendStatus::Failed(msg) => Err(msg.clone()),
+            BackendStatus::Starting => Err("desktop backend unavailable".to_owned()),
+        }
+    }
+}
+
 struct DesktopAppState {
-    handler: DesktopBridgeHandler,
+    backend: Arc<BackendSlot>,
     subscriptions: Arc<AsyncMutex<BTreeMap<String, DeltaSyncSubscription>>>,
 }
 
 #[tauri::command]
-fn desktop_get_environment(state: State<'_, DesktopAppState>) -> DesktopBridgeEnvironment {
-    state.handler.get_environment()
+async fn desktop_get_environment(
+    state: State<'_, DesktopAppState>,
+) -> Result<DesktopBridgeEnvironment, String> {
+    let handler = state.backend.wait_ready().await?;
+    Ok(handler.get_environment())
 }
 
 #[tauri::command]
@@ -45,7 +104,8 @@ async fn desktop_bridge_request(
     state: State<'_, DesktopAppState>,
     req: DesktopBridgeRequest,
 ) -> Result<DesktopBridgeResponse, String> {
-    state.handler.request(&req).await.map_err(|e| e.to_string())
+    let handler = state.backend.wait_ready().await?;
+    handler.request(&req).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -58,6 +118,7 @@ async fn desktop_subscribe_delta_sync(
     if subscription_id.trim().is_empty() || subscription_id.len() > 64 {
         return Err("invalid delta-sync subscriptionId".to_owned());
     }
+    let handler = state.backend.wait_ready().await?;
     {
         let guard = state.subscriptions.lock().await;
         if guard.len() >= MAX_ACTIVE_SUBSCRIPTIONS && !guard.contains_key(&subscription_id) {
@@ -72,8 +133,7 @@ async fn desktop_subscribe_delta_sync(
     let sub_id_for_pkt = subscription_id.clone();
     let sub_id_for_state = subscription_id.clone();
 
-    let sub = state
-        .handler
+    let sub = handler
         .subscribe_delta_sync(
             since_rid,
             move |packet| {
@@ -121,14 +181,14 @@ async fn desktop_unsubscribe_delta_sync(
 }
 
 #[tauri::command]
-fn desktop_resolve_stream_url(
+async fn desktop_resolve_stream_url(
     state: State<'_, DesktopAppState>,
     torrent_id: u64,
     file_index: u32,
     raw_stream_url: String,
 ) -> Result<String, String> {
-    state
-        .handler
+    let handler = state.backend.wait_ready().await?;
+    handler
         .resolve_stream_url(torrent_id, file_index, &raw_stream_url)
         .map_err(|e| e.to_string())
 }
@@ -138,6 +198,7 @@ async fn desktop_pick_directory(
     app: tauri::AppHandle,
     state: State<'_, DesktopAppState>,
 ) -> Result<Option<String>, String> {
+    let handler = state.backend.wait_ready().await?;
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.dialog().file().pick_folder(move |folder| {
         let _ = tx.send(folder);
@@ -145,8 +206,7 @@ async fn desktop_pick_directory(
     let Ok(Some(FilePath::Path(path))) = rx.await else {
         return Ok(None);
     };
-    state
-        .handler
+    handler
         .authorize_approved_save_root(&path)
         .await
         .map(Some)
@@ -158,8 +218,8 @@ async fn desktop_reveal_path(
     state: State<'_, DesktopAppState>,
     path: String,
 ) -> Result<(), String> {
-    state
-        .handler
+    let handler = state.backend.wait_ready().await?;
+    handler
         .reveal_approved_path(&path)
         .await
         .map(|_| ())
@@ -171,8 +231,8 @@ async fn desktop_run_leak_self_test(
     state: State<'_, DesktopAppState>,
     settings: serde_json::Value,
 ) -> Result<LeakSelfTestReport, String> {
-    state
-        .handler
+    let handler = state.backend.wait_ready().await?;
+    handler
         .run_leak_self_test(&settings)
         .await
         .map_err(|e| e.to_string())
@@ -180,7 +240,13 @@ async fn desktop_run_leak_self_test(
 
 #[tauri::command]
 fn desktop_set_close_to_tray(state: State<'_, DesktopAppState>, enabled: bool) {
-    state.handler.set_close_to_tray(enabled);
+    state
+        .backend
+        .close_to_tray
+        .store(enabled, Ordering::Release);
+    if let Some(handler) = state.backend.try_ready() {
+        handler.set_close_to_tray(enabled);
+    }
 }
 
 fn parse_migration_source_kind(raw: &str) -> bt_core::MigrationSourceKind {
@@ -197,6 +263,7 @@ async fn desktop_pick_import_source(
     state: State<'_, DesktopAppState>,
     source_kind: String,
 ) -> Result<Option<String>, String> {
+    let handler = state.backend.wait_ready().await?;
     let kind = parse_migration_source_kind(&source_kind);
     let (tx, rx) = tokio::sync::oneshot::channel();
     let mut picker = app.dialog().file();
@@ -212,8 +279,7 @@ async fn desktop_pick_import_source(
     let Ok(Some(FilePath::Path(path))) = rx.await else {
         return Ok(None);
     };
-    state
-        .handler
+    handler
         .authorize_import_source_dir(&path)
         .map(Some)
         .map_err(|e| e.to_string())
@@ -225,8 +291,8 @@ async fn desktop_preview_migration(
     source_dir: String,
     options: bt_core::MigrationScanOptions,
 ) -> Result<bt_core::MigrationPlanSummary, String> {
-    state
-        .handler
+    let handler = state.backend.wait_ready().await?;
+    handler
         .preview_client_migration(std::path::Path::new(&source_dir), &options)
         .await
         .map_err(|e| e.to_string())
@@ -239,8 +305,8 @@ async fn desktop_execute_migration(
     options: bt_core::MigrationScanOptions,
     authorize_roots: bool,
 ) -> Result<bt_core::MigrationExecutionReport, String> {
-    state
-        .handler
+    let handler = state.backend.wait_ready().await?;
+    handler
         .execute_client_migration(std::path::Path::new(&source_dir), &options, authorize_roots)
         .await
         .map_err(|e| e.to_string())
@@ -458,6 +524,50 @@ fn collect_deep_links() -> Vec<String> {
         .collect()
 }
 
+async fn forward_links_to_running_instance(data_dir: &Path, pending_links: &[String]) {
+    let ipc = LocalIpcEndpoint::from_data_dir(data_dir);
+    let token = bt_app::read_desktop_ui_token(data_dir).ok().flatten();
+    for raw in pending_links {
+        if let Ok(payload) = DeepLinkIntake::read_raw_arg(raw, MAX_DEEP_LINK_TORRENT_BYTES) {
+            let _ = DeepLinkIntake::dispatch_to_ipc_authenticated(
+                &ipc,
+                token.as_deref(),
+                &payload,
+                None,
+                true,
+            )
+            .await;
+        }
+    }
+}
+
+fn trigger_clean_exit(
+    app_handle: tauri::AppHandle,
+    backend: Arc<BackendSlot>,
+    subscriptions: Arc<AsyncMutex<BTreeMap<String, DeltaSyncSubscription>>>,
+) {
+    if let Some(win) = app_handle.get_webview_window("main") {
+        let _ = win.hide();
+    }
+    if backend.exiting.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    backend.shutdown_requested.store(true, Ordering::Release);
+    tauri::async_runtime::spawn(async move {
+        let subs: Vec<DeltaSyncSubscription> = {
+            let mut guard = subscriptions.lock().await;
+            std::mem::take(&mut *guard).into_values().collect()
+        };
+        for sub in subs {
+            sub.unsubscribe().await;
+        }
+        if let Ok(handler) = backend.wait_ready().await {
+            let _ = handler.handle_tray_action(TrayMenuAction::Quit).await;
+        }
+        app_handle.exit(0);
+    });
+}
+
 fn main() {
     if let Err(err) = bt_sys::hygiene::harden_process_memory_and_dumps() {
         eprintln!("Diskrete warning: process memory/dump hardening incomplete: {err}");
@@ -479,47 +589,82 @@ fn main() {
     }
 
     let is_remote = matches!(shell_cfg.mode, DesktopShellMode::RemoteThinClientTls { .. });
-    let handler = match tauri::async_runtime::block_on(DesktopBridgeHandler::start(shell_cfg)) {
-        Ok(h) => h,
-        Err(AppError::AlreadyRunning(_)) if !is_remote => {
-            // Single-instance forwarding over owner-only Local IPC (`0600` UDS / Named Pipe).
-            let ipc = LocalIpcEndpoint::from_data_dir(&data_dir);
-            let token = bt_app::read_desktop_ui_token(&data_dir).ok().flatten();
-            for raw in &pending_links {
-                if let Ok(payload) = DeepLinkIntake::read_raw_arg(raw, MAX_DEEP_LINK_TORRENT_BYTES)
-                {
-                    let _ = tauri::async_runtime::block_on(
-                        DeepLinkIntake::dispatch_to_ipc_authenticated(
-                            &ipc,
-                            token.as_deref(),
-                            &payload,
-                            None,
-                            true,
-                        ),
-                    );
+    if !is_remote {
+        let lock_path = data_dir.join("diskreted.lock");
+        if lock_path.exists() {
+            match AdvisoryFileLock::try_open_and_lock(&lock_path, AdvisoryLockMode::Exclusive) {
+                Ok(probe) => drop(probe),
+                Err(err) if is_lock_contention_error(&err) => {
+                    tauri::async_runtime::block_on(forward_links_to_running_instance(
+                        &data_dir,
+                        &pending_links,
+                    ));
+                    return;
                 }
+                Err(_) => {}
             }
-            return;
         }
-        Err(err) => {
-            eprintln!("Diskrete failed to initialize desktop backend: {err}");
-            std::process::exit(1);
-        }
-    };
-
-    for raw in &pending_links {
-        let h_clone = handler.clone();
-        let arg = raw.clone();
-        tauri::async_runtime::spawn(async move {
-            let _ = h_clone.intake_deep_link(&arg, None, true).await;
-        });
     }
 
-    let event_handler = handler.clone();
-    let stream_handler = handler.clone();
+    let backend = BackendSlot::new();
+    let subscriptions: Arc<AsyncMutex<BTreeMap<String, DeltaSyncSubscription>>> =
+        Arc::new(AsyncMutex::new(BTreeMap::new()));
+
+    {
+        let slot = Arc::clone(&backend);
+        let links = pending_links.clone();
+        let data_dir_for_boot = data_dir.clone();
+        let _ = std::thread::Builder::new()
+            .name("diskrete-boot".to_owned())
+            .spawn(move || {
+                tauri::async_runtime::block_on(async move {
+                    match DesktopBridgeHandler::start(shell_cfg).await {
+                        Ok(handler) => {
+                            handler.set_close_to_tray(slot.close_to_tray.load(Ordering::Acquire));
+                            if slot.shutdown_requested.load(Ordering::Acquire) {
+                                let _ = handler.handle_tray_action(TrayMenuAction::Quit).await;
+                                let _ = slot
+                                    .status_tx
+                                    .send(BackendStatus::Failed("shutting down".to_owned()));
+                                if let Some(app) = slot.app_handle.get() {
+                                    app.exit(0);
+                                }
+                                return;
+                            }
+                            let _ = slot.status_tx.send(BackendStatus::Ready(handler.clone()));
+                            for raw in links {
+                                let h_clone = handler.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    let _ = h_clone.intake_deep_link(&raw, None, true).await;
+                                });
+                            }
+                        }
+                        Err(AppError::AlreadyRunning(_)) if !is_remote => {
+                            forward_links_to_running_instance(&data_dir_for_boot, &links).await;
+                            let _ = slot.status_tx.send(BackendStatus::AlreadyRunning);
+                            if let Some(app) = slot.app_handle.get() {
+                                app.exit(0);
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("Diskrete failed to initialize desktop backend: {err}");
+                            let _ = slot.status_tx.send(BackendStatus::Failed(err.to_string()));
+                            if let Some(app) = slot.app_handle.get() {
+                                app.exit(1);
+                            }
+                        }
+                    }
+                });
+            });
+    }
+
+    let event_backend = Arc::clone(&backend);
+    let stream_backend = Arc::clone(&backend);
+    let setup_backend = Arc::clone(&backend);
+    let setup_subs = Arc::clone(&subscriptions);
     let state = DesktopAppState {
-        handler: handler.clone(),
-        subscriptions: Arc::new(AsyncMutex::new(BTreeMap::new())),
+        backend,
+        subscriptions,
     };
 
     let build_res = tauri::Builder::default()
@@ -527,7 +672,7 @@ fn main() {
         .register_asynchronous_uri_scheme_protocol(
             bt_app::DESKTOP_STREAM_URI_SCHEME,
             move |_ctx, request, responder| {
-                let h = stream_handler.clone();
+                let backend = Arc::clone(&stream_backend);
                 let method = request.method().as_str().to_owned();
                 let raw_path = request.uri().path().to_owned();
                 let range_hdr = request
@@ -541,6 +686,12 @@ fn main() {
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_owned);
                 tauri::async_runtime::spawn(async move {
+                    let Ok(h) = backend.wait_ready().await else {
+                        let mut unavail = tauri::http::Response::new(Vec::new());
+                        *unavail.status_mut() = tauri::http::StatusCode::SERVICE_UNAVAILABLE;
+                        responder.respond(unavail);
+                        return;
+                    };
                     let out = h
                         .serve_desktop_stream_request(
                             &method,
@@ -585,28 +736,42 @@ fn main() {
             desktop_execute_migration,
         ])
         .setup(move |app| {
+            let _ = setup_backend.app_handle.set(app.handle().clone());
+            match &*setup_backend.status_rx.borrow() {
+                BackendStatus::AlreadyRunning => {
+                    app.handle().exit(0);
+                    return Ok(());
+                }
+                BackendStatus::Failed(_) => {
+                    app.handle().exit(1);
+                    return Ok(());
+                }
+                _ => {}
+            }
+
             if let Some(win_cfg) = app.config().app.windows.first().cloned() {
                 let main_win = WebviewWindowBuilder::from_config(app.handle(), &win_cfg)?
                     .initialization_script(preload_bridge_script())
                     .build()?;
                 let win_for_close = main_win.clone();
-                let close_handler = handler.clone();
+                let close_backend = Arc::clone(&setup_backend);
+                let close_subs = Arc::clone(&setup_subs);
                 let app_for_close = app.handle().clone();
-                let exiting = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 main_win.on_window_event(move |event| {
                     if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                        if close_handler.close_to_tray() {
+                        if close_backend.close_to_tray.load(Ordering::Acquire) {
                             api.prevent_close();
-                            close_handler.set_window_visible(false);
+                            if let Some(h) = close_backend.try_ready() {
+                                h.set_window_visible(false);
+                            }
                             let _ = win_for_close.hide();
-                        } else if !exiting.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                        } else {
                             api.prevent_close();
-                            let h = close_handler.clone();
-                            let app_c = app_for_close.clone();
-                            tauri::async_runtime::spawn(async move {
-                                let _ = h.handle_tray_action(TrayMenuAction::Quit).await;
-                                app_c.exit(0);
-                            });
+                            trigger_clean_exit(
+                                app_for_close.clone(),
+                                Arc::clone(&close_backend),
+                                Arc::clone(&close_subs),
+                            );
                         }
                     }
                 });
@@ -647,18 +812,20 @@ fn main() {
                 ],
             )?;
 
-            let tray_handler = handler.clone();
+            let tray_backend = Arc::clone(&setup_backend);
+            let tray_subs = Arc::clone(&setup_subs);
             let mut tray_builder = TrayIconBuilder::new()
                 .menu(&tray_menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(move |app_handle, event| {
-                    let h = tray_handler.clone();
+                    let b = Arc::clone(&tray_backend);
                     let app_cloned = app_handle.clone();
                     match event.id().as_ref() {
                         "show_hide" => {
                             tauri::async_runtime::spawn(async move {
-                                if let Ok(outcome) =
-                                    h.handle_tray_action(TrayMenuAction::ShowHide).await
+                                if let Ok(h) = b.wait_ready().await
+                                    && let Ok(outcome) =
+                                        h.handle_tray_action(TrayMenuAction::ShowHide).await
                                     && let Some(win) = app_cloned.get_webview_window("main")
                                 {
                                     if outcome.window_visible {
@@ -672,34 +839,44 @@ fn main() {
                         }
                         "pause_all" => {
                             tauri::async_runtime::spawn(async move {
-                                let _ = h.handle_tray_action(TrayMenuAction::PauseAll).await;
+                                if let Ok(h) = b.wait_ready().await {
+                                    let _ = h.handle_tray_action(TrayMenuAction::PauseAll).await;
+                                }
                             });
                         }
                         "resume_all" => {
                             tauri::async_runtime::spawn(async move {
-                                let _ = h.handle_tray_action(TrayMenuAction::ResumeAll).await;
+                                if let Ok(h) = b.wait_ready().await {
+                                    let _ = h.handle_tray_action(TrayMenuAction::ResumeAll).await;
+                                }
                             });
                         }
                         "toggle_alt" => {
                             tauri::async_runtime::spawn(async move {
-                                let _ = h.handle_tray_action(TrayMenuAction::ToggleAltSpeed).await;
+                                if let Ok(h) = b.wait_ready().await {
+                                    let _ =
+                                        h.handle_tray_action(TrayMenuAction::ToggleAltSpeed).await;
+                                }
                             });
                         }
                         "speed_unlimited" => {
                             tauri::async_runtime::spawn(async move {
-                                let _ = h.handle_tray_action(TrayMenuAction::SpeedUnlimited).await;
+                                if let Ok(h) = b.wait_ready().await {
+                                    let _ =
+                                        h.handle_tray_action(TrayMenuAction::SpeedUnlimited).await;
+                                }
                             });
                         }
                         "speed_balanced" => {
                             tauri::async_runtime::spawn(async move {
-                                let _ = h.handle_tray_action(TrayMenuAction::SpeedBalanced).await;
+                                if let Ok(h) = b.wait_ready().await {
+                                    let _ =
+                                        h.handle_tray_action(TrayMenuAction::SpeedBalanced).await;
+                                }
                             });
                         }
                         "quit" => {
-                            tauri::async_runtime::spawn(async move {
-                                let _ = h.handle_tray_action(TrayMenuAction::Quit).await;
-                                app_cloned.exit(0);
-                            });
+                            trigger_clean_exit(app_cloned, b, Arc::clone(&tray_subs));
                         }
                         _ => {}
                     }
@@ -727,14 +904,16 @@ fn main() {
             for url in urls {
                 let raw = url.as_str().to_owned();
                 if DeepLinkIntake::is_safe_deep_link_arg(&raw) {
-                    let h = event_handler.clone();
+                    let b = Arc::clone(&event_backend);
                     tauri::async_runtime::spawn(async move {
-                        let _ = h.intake_deep_link(&raw, None, true).await;
+                        if let Ok(h) = b.wait_ready().await {
+                            let _ = h.intake_deep_link(&raw, None, true).await;
+                        }
                     });
                 }
             }
         }
         #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-        let _ = (&event_handler, &event);
+        let _ = (&event_backend, &event);
     });
 }
