@@ -2,7 +2,16 @@
 
 Diskrete is a fast, easy-to-use BitTorrent client that protects your privacy by default without getting in your way. Pick your VPN or proxy once, and Diskrete keeps your downloads, trackers, and DNS traffic locked to it automatically. If your VPN drops, transfers stop instead of falling back to your regular connection.
 
-It is built to work cleanly out of the box for everyday desktop use on Windows, macOS, and Linux, while still giving power users, private-tracker members, and homelab runners the automation, compatibility, and fine-grained controls they expect.
+It is actively tested for everyday desktop use on Windows and headless server deployments on Linux (with experimental preview desktop builds for Linux and macOS), while still giving power users, private-tracker members, and homelab runners the automation, compatibility, and fine-grained controls they expect.
+
+## Platform Support
+
+| Target | Status | Notes |
+| --- | --- | --- |
+| Windows Desktop (`.exe` installer) | Supported | Tested live on Windows and in CI (unsigned; click **More info** -> **Run anyway** on SmartScreen). |
+| Linux Headless / Server (`diskreted`, `diskrete-ctl`, Docker, `systemd`) | Supported | Verified in Linux CI with `ip netns` zero-leak proof, Miri checks, and reproducible builds. |
+| Linux Desktop (`.deb`, `.rpm`, `.AppImage`) | Experimental preview | Packages smoke-tested in CI; desktop GUI not yet verified across distros and Wayland setups. |
+| macOS Desktop (Universal `.dmg`) | Experimental preview | Unsigned; Rust core and packaged CLI smoke-tested on Apple Silicon CI, not yet tested on a real Mac desktop. |
 
 ---
 

@@ -994,7 +994,7 @@ mod tests {
         assert!(leak_err.contains("eth0"));
     }
 
-    #[cfg(all(not(miri), any(windows, target_os = "linux")))]
+    #[cfg(all(not(miri), any(windows, target_os = "linux", target_os = "macos")))]
     #[test]
     fn verify_socket_bound_to_interface_enforces_kernel_getsockopt_and_rejects_ip_only() {
         let ifaces = list_network_interfaces()
@@ -1115,7 +1115,7 @@ mod tests {
             assert_eq!(verified_tcp.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             struct OwnedFd(RawFd);
             impl Drop for OwnedFd {
@@ -1165,5 +1165,91 @@ mod tests {
             verify_socket_bound_to_interface(&bound_tcp, &lo_iface)
                 .unwrap_or_else(|e| panic!("linux bound tcp verify: {e}"));
         }
+    }
+
+    #[cfg(all(not(miri), target_os = "macos"))]
+    #[test]
+    fn macos_interface_lookup_ipv6_bound_if_and_watcher_lifecycle() {
+        struct OwnedFd(RawFd);
+        impl Drop for OwnedFd {
+            fn drop(&mut self) {
+                if self.0 >= 0 {
+                    // SAFETY: `self.0` is an exclusively owned valid file descriptor.
+                    unsafe {
+                        let _ = libc::close(self.0);
+                    }
+                }
+            }
+        }
+        impl AsRawFd for OwnedFd {
+            fn as_raw_fd(&self) -> RawFd {
+                self.0
+            }
+        }
+
+        let ifaces = list_network_interfaces()
+            .unwrap_or_else(|e| panic!("list_network_interfaces failed: {e}"));
+        let lo_iface = ifaces
+            .iter()
+            .find(|i| i.name == "lo0" && i.is_up && i.ipv4_addrs.contains(&Ipv4Addr::LOCALHOST))
+            .cloned()
+            .unwrap_or_else(|| panic!("active macOS lo0 interface with 127.0.0.1 missing"));
+
+        let lo_idx = platform::if_nametoindex("lo0")
+            .unwrap_or_else(|e| panic!("if_nametoindex(\"lo0\") failed: {e}"));
+        assert_eq!(lo_idx, lo_iface.index);
+
+        let missing_err = platform::if_nametoindex("diskrete_nonexistent_if99")
+            .err()
+            .unwrap_or_else(|| panic!("missing interface must fail"));
+        assert_eq!(missing_err.kind(), io::ErrorKind::NotFound);
+
+        let invalid_err = platform::if_nametoindex("bad name!")
+            .err()
+            .unwrap_or_else(|| panic!("invalid interface name must fail"));
+        assert_eq!(invalid_err.kind(), io::ErrorKind::InvalidInput);
+
+        if lo_iface.ipv6_addrs.contains(&Ipv6Addr::LOCALHOST) {
+            // Negative control: IPv6 loopback bind without `IPV6_BOUND_IF` must fail verification.
+            // SAFETY: Allocates an AF_INET6 UDP socket closed deterministically on drop.
+            let ip_only_v6 = OwnedFd(unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM, 0) });
+            assert!(ip_only_v6.0 >= 0);
+            bind_fd_sockaddr(
+                ip_only_v6.as_raw_fd(),
+                SocketAddr::from((Ipv6Addr::LOCALHOST, 0)),
+            )
+            .unwrap_or_else(|e| panic!("macOS ip-only ipv6 udp bind: {e}"));
+            let Err(v6_err) = verify_socket_bound_to_interface(&ip_only_v6, &lo_iface) else {
+                panic!("IP-only macOS IPv6 UDP socket must fail IPV6_BOUND_IF verification");
+            };
+            assert_eq!(v6_err.kind(), io::ErrorKind::PermissionDenied);
+
+            // Positive control (IPv6 UDP + TCP bound via `IPV6_BOUND_IF`).
+            // SAFETY: Allocates an AF_INET6 UDP socket closed deterministically on drop.
+            let bound_v6_udp =
+                OwnedFd(unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM, 0) });
+            assert!(bound_v6_udp.0 >= 0);
+            bind_socket_to_interface_source(&bound_v6_udp, &lo_iface, SocketFamily::Ipv6, 0)
+                .unwrap_or_else(|e| panic!("macOS bind ipv6 udp: {e}"));
+            verify_socket_bound_to_interface(&bound_v6_udp, &lo_iface)
+                .unwrap_or_else(|e| panic!("macOS bound ipv6 udp verify: {e}"));
+
+            // SAFETY: Allocates an AF_INET6 TCP socket closed deterministically on drop.
+            let bound_v6_tcp =
+                OwnedFd(unsafe { libc::socket(libc::AF_INET6, libc::SOCK_STREAM, 0) });
+            assert!(bound_v6_tcp.0 >= 0);
+            bind_socket_to_interface_source(&bound_v6_tcp, &lo_iface, SocketFamily::Ipv6, 0)
+                .unwrap_or_else(|e| panic!("macOS bind ipv6 tcp: {e}"));
+            verify_socket_bound_to_interface(&bound_v6_tcp, &lo_iface)
+                .unwrap_or_else(|e| panic!("macOS bound ipv6 tcp verify: {e}"));
+        }
+
+        let watcher = InterfaceWatcher::spawn()
+            .unwrap_or_else(|e| panic!("macOS InterfaceWatcher::spawn failed: {e}"));
+        let snap = watcher
+            .snapshot()
+            .unwrap_or_else(|e| panic!("macOS InterfaceWatcher::snapshot failed: {e}"));
+        assert!(snap.iter().any(|i| i.name == "lo0"));
+        drop(watcher);
     }
 }

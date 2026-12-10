@@ -137,7 +137,7 @@ mod platform {
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE,
-        FILE_GENERIC_READ, FILE_GENERIC_WRITE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+        FILE_GENERIC_READ, FILE_GENERIC_WRITE, FlushFileBuffers, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
     };
     use windows_sys::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
@@ -336,6 +336,7 @@ mod platform {
             }
 
             let mut should_exit = false;
+            let mut flush_before_disconnect = false;
             let mut line_buf = Vec::with_capacity(512);
             let mut byte = [0_u8; 1];
             loop {
@@ -379,6 +380,7 @@ mod platform {
                         };
                     }
                     if should_exit {
+                        flush_before_disconnect = true;
                         break;
                     }
                 } else if line_buf.len() < MAX_IPC_MESSAGE_BYTES {
@@ -401,7 +403,16 @@ mod platform {
                             )
                         };
                     }
+                    flush_before_disconnect = true;
                     break;
+                }
+            }
+
+            if flush_before_disconnect {
+                // SAFETY: `pipe.0` is an open server Named Pipe handle; drain unread reply bytes
+                // before disconnecting so the client does not see ERROR_PIPE_NOT_CONNECTED (233).
+                unsafe {
+                    let _ = FlushFileBuffers(pipe.0);
                 }
             }
 

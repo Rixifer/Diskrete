@@ -328,6 +328,101 @@ jobs:
             Write-Error "Expected Inno Setup installer missing or empty: $expectedInstaller"
             exit 1
           }
+      - name: Smoke-test packaged Windows Inno Setup installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = "${{ needs.prep-metadata.outputs.version }}"
+          $installer = Join-Path $env:GITHUB_WORKSPACE "dist-win\Diskrete_${version}_x64-setup.exe"
+          $smokeInstall = Join-Path $env:RUNNER_TEMP 'diskrete-smoke-install'
+          $smokeData = Join-Path $env:RUNNER_TEMP 'diskrete-smoke-data'
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $smokeInstall, $smokeData
+          New-Item -ItemType Directory -Force -Path $smokeInstall, $smokeData | Out-Null
+
+          $prevUnprotected = $env:DISKRETE_ALLOW_UNPROTECTED_VAULT
+          $daemonProc = $null
+          try {
+            $instArgs = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER /TASKS=`"`" /DIR=`"$smokeInstall`""
+            $instProc = Start-Process -FilePath $installer -ArgumentList $instArgs -Wait -PassThru
+            if ($instProc.ExitCode -ne 0) {
+              throw "Inno Setup silent install failed with exit code $($instProc.ExitCode)"
+            }
+
+            foreach ($bin in @('diskrete-desktop.exe', 'diskreted.exe', 'diskrete-ctl.exe')) {
+              $binPath = Join-Path $smokeInstall $bin
+              if (-not (Test-Path $binPath) -or (Get-Item $binPath).Length -eq 0) {
+                throw "Installed binary missing or empty: $binPath"
+              }
+            }
+
+            $daemonExe = Join-Path $smokeInstall 'diskreted.exe'
+            $ctlExe = Join-Path $smokeInstall 'diskrete-ctl.exe'
+            $stdoutLog = Join-Path $smokeData 'daemon.stdout.log'
+            $stderrLog = Join-Path $smokeData 'daemon.stderr.log'
+
+            $env:DISKRETE_ALLOW_UNPROTECTED_VAULT = '1'
+            $daemonArgs = @(
+              '--data-dir', "`"$smokeData`"",
+              '--compartment-mode', 'clearnet',
+              '--dns-policy', 'interface_dns_only',
+              '--no-dht',
+              '--no-utp',
+              '--no-tcp-listener'
+            ) -join ' '
+            $daemonProc = Start-Process -FilePath $daemonExe -ArgumentList $daemonArgs `
+              -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog `
+              -PassThru -WindowStyle Hidden
+            $null = $daemonProc.Handle
+
+            $statusOk = $false
+            for ($i = 0; $i -lt 30; $i++) {
+              if ($daemonProc.HasExited) {
+                break
+              }
+              $out = & $ctlExe --data-dir $smokeData --json status 2>$null | Out-String
+              if ($LASTEXITCODE -eq 0 -and $out.Trim()) {
+                try {
+                  $parsed = $out | ConvertFrom-Json
+                  if ($null -ne $parsed.stats) {
+                    $statusOk = $true
+                    break
+                  }
+                } catch {
+                }
+              }
+              Start-Sleep -Milliseconds 500
+            }
+
+            if (-not $statusOk) {
+              Write-Host "=== Windows smoke daemon stdout ==="
+              Get-Content -Path $stdoutLog -ErrorAction SilentlyContinue | Write-Host
+              Write-Host "=== Windows smoke daemon stderr ==="
+              Get-Content -Path $stderrLog -ErrorAction SilentlyContinue | Write-Host
+              throw "Packaged diskreted.exe failed health/status smoke check"
+            }
+
+            & $ctlExe --data-dir $smokeData shutdown | Write-Host
+            if ($LASTEXITCODE -ne 0) {
+              throw "Packaged diskrete-ctl.exe shutdown exited with code $LASTEXITCODE"
+            }
+            if (-not $daemonProc.WaitForExit(15000)) {
+              throw "Packaged diskreted.exe did not exit within 15s of shutdown"
+            }
+            if ($daemonProc.ExitCode -ne 0) {
+              throw "Packaged diskreted.exe exited with code $($daemonProc.ExitCode)"
+            }
+            Write-Host "Windows packaged installer smoke check passed."
+          } finally {
+            $env:DISKRETE_ALLOW_UNPROTECTED_VAULT = $prevUnprotected
+            if ($daemonProc -and -not $daemonProc.HasExited) {
+              Stop-Process -Id $daemonProc.Id -Force -ErrorAction SilentlyContinue
+            }
+            $uninst = Join-Path $smokeInstall 'unins000.exe'
+            if (Test-Path $uninst) {
+              Start-Process -FilePath $uninst -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait -ErrorAction SilentlyContinue | Out-Null
+            }
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $smokeData, $smokeInstall
+          }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-windows
@@ -416,6 +511,77 @@ jobs:
             echo "ERROR: no macOS .dmg bundle was produced" >&2
             exit 1
           fi
+      - name: Smoke-test packaged macOS Universal DMG
+        run: |
+          set -euo pipefail
+          DMG_PATH="$(find dist-macos -maxdepth 1 -name '*.dmg' -type f | head -n 1)"
+          test -n "${DMG_PATH}" && test -s "${DMG_PATH}"
+          MOUNT_DIR="$(mktemp -d /tmp/dk-dmg-XXXXXX)"
+          SMOKE_DATA="$(mktemp -d /tmp/dk-smoke-XXXXXX)"
+          DAEMON_PID=""
+          cleanup() {
+            if [ -n "${DAEMON_PID}" ] && kill -0 "${DAEMON_PID}" 2>/dev/null; then
+              kill -TERM "${DAEMON_PID}" 2>/dev/null || true
+              wait "${DAEMON_PID}" 2>/dev/null || true
+            fi
+            hdiutil detach "${MOUNT_DIR}" -force >/dev/null 2>&1 || true
+            rm -rf "${MOUNT_DIR}" "${SMOKE_DATA}"
+          }
+          trap cleanup EXIT
+
+          hdiutil attach "${DMG_PATH}" -nobrowse -readonly -mountpoint "${MOUNT_DIR}"
+          APP_DIR="$(find "${MOUNT_DIR}" -maxdepth 1 -name '*.app' -type d | head -n 1)"
+          if [ -z "${APP_DIR}" ]; then
+            echo "ERROR: no .app bundle found inside mounted DMG" >&2
+            exit 1
+          fi
+          plutil -lint "${APP_DIR}/Contents/Info.plist"
+
+          for bin in diskrete-desktop diskreted diskrete-ctl; do
+            BIN_PATH="${APP_DIR}/Contents/MacOS/${bin}"
+            test -x "${BIN_PATH}"
+            ARCHS="$(lipo -archs "${BIN_PATH}")"
+            echo "macOS packaged binary ${bin}: ${ARCHS}"
+            if [[ "${ARCHS}" != *"x86_64"* ]] || [[ "${ARCHS}" != *"arm64"* ]]; then
+              echo "ERROR: ${bin} is missing x86_64 or arm64 slice (${ARCHS})" >&2
+              exit 1
+            fi
+          done
+          codesign -dv --verbose=2 "${APP_DIR}" 2>&1 || true
+
+          DISKRETE_ALLOW_UNPROTECTED_VAULT=1 "${APP_DIR}/Contents/MacOS/diskreted" \
+            --data-dir "${SMOKE_DATA}" \
+            --compartment-mode clearnet \
+            --dns-policy interface_dns_only \
+            --no-dht \
+            --no-utp \
+            --no-tcp-listener >"${SMOKE_DATA}/daemon.log" 2>&1 &
+          DAEMON_PID=$!
+
+          STATUS_OK=0
+          for _ in $(seq 1 30); do
+            if ! kill -0 "${DAEMON_PID}" 2>/dev/null; then
+              break
+            fi
+            if OUT="$("${APP_DIR}/Contents/MacOS/diskrete-ctl" --data-dir "${SMOKE_DATA}" --json status 2>/dev/null)"; then
+              if printf '%s' "${OUT}" | node -e "const fs=require('node:fs'); const j=JSON.parse(fs.readFileSync(0,'utf8')); if (!j || !j.stats) process.exit(1);"; then
+                STATUS_OK=1
+                break
+              fi
+            fi
+            sleep 0.5
+          done
+
+          if [ "${STATUS_OK}" -ne 1 ]; then
+            cat "${SMOKE_DATA}/daemon.log" || true
+            echo "ERROR: macOS packaged diskreted failed health/status smoke check" >&2
+            exit 1
+          fi
+
+          "${APP_DIR}/Contents/MacOS/diskrete-ctl" --data-dir "${SMOKE_DATA}" shutdown
+          wait "${DAEMON_PID}"
+          DAEMON_PID=""
+          echo "macOS packaged Universal DMG smoke check passed."
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-macos
@@ -544,6 +710,94 @@ jobs:
           test "$(find dist-linux -maxdepth 1 -type f -name '*.deb' | wc -l)" -ge 1
           test "$(find dist-linux -maxdepth 1 -type f -name '*.rpm' | wc -l)" -ge 1
           test "$(find dist-linux -maxdepth 1 -type f -name 'Diskrete*.AppImage' | wc -l)" -ge 1
+      - name: Smoke-test packaged Linux .deb, .rpm, and .AppImage
+        if: matrix.arch == 'x86_64'
+        run: |
+          set -euo pipefail
+          smoke_daemon_pair() {
+            local daemon_bin="$1"
+            local ctl_bin="$2"
+            local smoke_data
+            smoke_data="$(mktemp -d /tmp/dk-smoke-XXXXXX)"
+            local daemon_pid=""
+            DISKRETE_ALLOW_UNPROTECTED_VAULT=1 "${daemon_bin}" \
+              --data-dir "${smoke_data}" \
+              --compartment-mode clearnet \
+              --dns-policy interface_dns_only \
+              --no-dht \
+              --no-utp \
+              --no-tcp-listener >"${smoke_data}/daemon.log" 2>&1 &
+            daemon_pid=$!
+
+            local status_ok=0
+            for _ in $(seq 1 30); do
+              if ! kill -0 "${daemon_pid}" 2>/dev/null; then
+                break
+              fi
+              if OUT="$("${ctl_bin}" --data-dir "${smoke_data}" --json status 2>/dev/null)"; then
+                if printf '%s' "${OUT}" | node -e "const fs=require('node:fs'); const j=JSON.parse(fs.readFileSync(0,'utf8')); if (!j || !j.stats) process.exit(1);"; then
+                  status_ok=1
+                  break
+                fi
+              fi
+              sleep 0.5
+            done
+
+            if [ "${status_ok}" -ne 1 ]; then
+              cat "${smoke_data}/daemon.log" || true
+              kill -TERM "${daemon_pid}" 2>/dev/null || true
+              wait "${daemon_pid}" 2>/dev/null || true
+              rm -rf "${smoke_data}"
+              echo "ERROR: packaged ${daemon_bin} failed health/status smoke check" >&2
+              exit 1
+            fi
+
+            "${ctl_bin}" --data-dir "${smoke_data}" shutdown
+            wait "${daemon_pid}"
+            rm -rf "${smoke_data}"
+          }
+
+          DEB_PATH="$(find dist-linux -maxdepth 1 -name '*.deb' -type f | head -n 1)"
+          RPM_PATH="$(find dist-linux -maxdepth 1 -name '*.rpm' -type f | head -n 1)"
+          APPIMAGE_PATH="$(find dist-linux -maxdepth 1 -name 'Diskrete*.AppImage' -type f | head -n 1)"
+
+          DEB_LIST="$(dpkg-deb --contents "${DEB_PATH}")"
+          for bin in diskrete-desktop diskreted diskrete-ctl; do
+            printf '%s\n' "${DEB_LIST}" | grep -q "/usr/bin/${bin}"
+          done
+          sudo apt-get install -y "./${DEB_PATH}"
+          DEB_PKG="$(dpkg-deb -f "${DEB_PATH}" Package)"
+          test -x /usr/bin/diskrete-desktop
+          test -x /usr/bin/diskreted
+          test -x /usr/bin/diskrete-ctl
+          if ldd /usr/bin/diskrete-desktop | grep -q "not found"; then
+            ldd /usr/bin/diskrete-desktop
+            sudo dpkg -r "${DEB_PKG}" || true
+            echo "ERROR: /usr/bin/diskrete-desktop has missing shared libraries" >&2
+            exit 1
+          fi
+          smoke_daemon_pair /usr/bin/diskreted /usr/bin/diskrete-ctl
+          sudo dpkg -r "${DEB_PKG}"
+
+          RPM_LIST="$(rpm -qlp "${RPM_PATH}")"
+          for bin in diskrete-desktop diskreted diskrete-ctl; do
+            printf '%s\n' "${RPM_LIST}" | grep -qx "/usr/bin/${bin}"
+          done
+
+          APP_DIR="$(mktemp -d /tmp/dk-appimage-XXXXXX)"
+          cp "${APPIMAGE_PATH}" "${APP_DIR}/app.AppImage"
+          chmod +x "${APP_DIR}/app.AppImage"
+          (
+            cd "${APP_DIR}"
+            APPIMAGE_EXTRACT_AND_RUN=1 ./app.AppImage --appimage-extract >/dev/null
+          )
+          test -x "${APP_DIR}/squashfs-root/AppRun"
+          test -x "${APP_DIR}/squashfs-root/usr/bin/diskrete-desktop"
+          test -x "${APP_DIR}/squashfs-root/usr/bin/diskreted"
+          test -x "${APP_DIR}/squashfs-root/usr/bin/diskrete-ctl"
+          smoke_daemon_pair "${APP_DIR}/squashfs-root/usr/bin/diskreted" "${APP_DIR}/squashfs-root/usr/bin/diskrete-ctl"
+          rm -rf "${APP_DIR}"
+          echo "Linux packaged .deb, .rpm, and .AppImage smoke checks passed."
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-linux-${{ matrix.arch }}

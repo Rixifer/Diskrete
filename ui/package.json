@@ -12,6 +12,7 @@
     "preview:demo": "node scripts/demo-preview-server.mjs",
     "audit:ui": "node scripts/audit-ui.mjs",
     "audit:live": "node scripts/audit-live-daemon.mjs",
+    "smoke:webkit": "node scripts/webkit-smoke.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "lint": "oxlint src public/sw.js && node scripts/verify-policy.mjs",

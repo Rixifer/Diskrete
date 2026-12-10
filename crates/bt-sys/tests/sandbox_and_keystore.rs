@@ -280,3 +280,165 @@ mod linux_tests {
         );
     }
 }
+
+#[cfg(all(not(miri), target_os = "macos"))]
+mod macos_tests {
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+
+    use bt_sys::sandbox::{
+        SandboxPolicy, SandboxRole, SandboxTier, apply_current_process_sandbox,
+        spawn_confined_child,
+    };
+
+    const CHILD_ENV: &str = "DISKRETE_MACOS_SANDBOX_CHILD";
+    const CHILD_ALLOWED_DIR_ENV: &str = "DISKRETE_MACOS_SANDBOX_RW_DIR";
+    const CHILD_DENIED_FILE_ENV: &str = "DISKRETE_MACOS_SANDBOX_DENIED_FILE";
+
+    fn spawn_self_ignored(test_name: &str, envs: &[(&str, &str)]) -> std::process::Output {
+        let exe = std::env::current_exe().unwrap_or_else(|e| panic!("current_exe failed: {e}"));
+        let mut cmd = Command::new(&exe);
+        cmd.args(["--ignored", "--exact", test_name, "--nocapture"])
+            .env(CHILD_ENV, "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        let policy = SandboxPolicy::for_exec_launcher(vec![], vec![], false);
+        let confined = spawn_confined_child(&mut cmd, &policy)
+            .unwrap_or_else(|e| panic!("spawn_confined_child failed: {e}"));
+        confined
+            .child
+            .wait_with_output()
+            .unwrap_or_else(|e| panic!("wait_with_output failed: {e}"))
+    }
+
+    #[test]
+    #[ignore]
+    fn macos_child_parser_worker_blocks_socket_fs_and_exec() {
+        if std::env::var_os(CHILD_ENV).is_none() {
+            return;
+        }
+        let policy = SandboxPolicy::for_parser_worker(true);
+        let report = apply_current_process_sandbox(&policy)
+            .unwrap_or_else(|e| panic!("ParserWorker Seatbelt sandbox failed: {e}"));
+        assert_eq!(report.role, SandboxRole::ParserWorker);
+        assert!(report.seatbelt_applied);
+        assert_eq!(report.tier, SandboxTier::Enforced);
+
+        let mut buf = vec![0_u8; 64];
+        getrandom::fill(&mut buf).unwrap_or_else(|e| panic!("getrandom failed: {e}"));
+        println!("parser_worker_ok:{}", buf.len());
+
+        // SAFETY: Intentionally invokes `socket` under Seatbelt `(deny network*)` to verify failure.
+        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+        if fd >= 0 {
+            // SAFETY: Close unexpected socket before failing test.
+            unsafe {
+                let _ = libc::close(fd);
+            }
+            panic!("Seatbelt ParserWorker must block socket()");
+        }
+        let sock_err = std::io::Error::last_os_error();
+        assert!(
+            matches!(sock_err.raw_os_error(), Some(libc::EPERM | libc::EACCES)),
+            "expected EPERM/EACCES from blocked socket(), got {sock_err}"
+        );
+
+        let passwd_err = std::fs::read("/etc/passwd")
+            .err()
+            .unwrap_or_else(|| panic!("Seatbelt ParserWorker must block /etc/passwd read"));
+        assert_eq!(passwd_err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        let exec_err = Command::new("/usr/bin/true")
+            .spawn()
+            .err()
+            .unwrap_or_else(|| panic!("Seatbelt ParserWorker must block process-exec"));
+        assert_eq!(exec_err.kind(), std::io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    #[ignore]
+    fn macos_child_engine_seatbelt_confines_fs_and_blocks_exec() {
+        if std::env::var_os(CHILD_ENV).is_none() {
+            return;
+        }
+        let rw_dir = PathBuf::from(
+            std::env::var_os(CHILD_ALLOWED_DIR_ENV).unwrap_or_else(|| panic!("missing rw dir env")),
+        );
+        let denied_file = PathBuf::from(
+            std::env::var_os(CHILD_DENIED_FILE_ENV)
+                .unwrap_or_else(|| panic!("missing denied file env")),
+        );
+        let policy = SandboxPolicy::for_engine(Vec::new(), vec![rw_dir.clone()], true);
+        let report = apply_current_process_sandbox(&policy)
+            .unwrap_or_else(|e| panic!("Engine Seatbelt sandbox failed: {e}"));
+        assert_eq!(report.role, SandboxRole::Engine);
+        assert!(report.seatbelt_applied);
+        assert_eq!(report.tier, SandboxTier::Enforced);
+
+        let ok_path = rw_dir.join("ok.txt");
+        std::fs::write(&ok_path, b"ok")
+            .unwrap_or_else(|e| panic!("writing inside allowed rw_dir failed: {e}"));
+        let read_back = std::fs::read_to_string(&ok_path)
+            .unwrap_or_else(|e| panic!("reading inside allowed rw_dir failed: {e}"));
+        assert_eq!(read_back, "ok");
+
+        let denied_err = std::fs::read(&denied_file)
+            .err()
+            .unwrap_or_else(|| panic!("Seatbelt Engine must block read outside rw_dir"));
+        assert_eq!(denied_err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        let exec_err = Command::new("/usr/bin/true")
+            .spawn()
+            .err()
+            .unwrap_or_else(|| panic!("Seatbelt Engine must block process-exec"));
+        assert_eq!(exec_err.kind(), std::io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn macos_parser_worker_and_engine_sandboxes_in_subprocesses() {
+        let ok_out = spawn_self_ignored(
+            "macos_tests::macos_child_parser_worker_blocks_socket_fs_and_exec",
+            &[],
+        );
+        assert!(
+            ok_out.status.success(),
+            "ParserWorker Seatbelt child failed: status={:?} stdout={} stderr={}",
+            ok_out.status,
+            String::from_utf8_lossy(&ok_out.stdout),
+            String::from_utf8_lossy(&ok_out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&ok_out.stdout).contains("parser_worker_ok:64"));
+
+        let uniq = format!("bt_sys_sb_{}", std::process::id());
+        let base = std::env::temp_dir().join(uniq);
+        let rw_dir = base.join("allowed_rw");
+        let denied_file = base.join("secret_outside.txt");
+        std::fs::create_dir_all(&rw_dir).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(&denied_file, b"top-secret").unwrap_or_else(|e| panic!("{e}"));
+
+        // Canonicalize paths so `/var/...` resolves to `/private/var/...` for Seatbelt `(subpath ...)`.
+        let rw_canon = std::fs::canonicalize(&rw_dir).unwrap_or_else(|e| panic!("{e}"));
+        let denied_canon = std::fs::canonicalize(&denied_file).unwrap_or_else(|e| panic!("{e}"));
+        let rw_str = rw_canon.to_string_lossy().into_owned();
+        let denied_str = denied_canon.to_string_lossy().into_owned();
+        let eng_out = spawn_self_ignored(
+            "macos_tests::macos_child_engine_seatbelt_confines_fs_and_blocks_exec",
+            &[
+                (CHILD_ALLOWED_DIR_ENV, &rw_str),
+                (CHILD_DENIED_FILE_ENV, &denied_str),
+            ],
+        );
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(
+            eng_out.status.success(),
+            "Engine Seatbelt child failed: status={:?} stdout={} stderr={}",
+            eng_out.status,
+            String::from_utf8_lossy(&eng_out.stdout),
+            String::from_utf8_lossy(&eng_out.stderr)
+        );
+    }
+}

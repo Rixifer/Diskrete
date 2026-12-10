@@ -185,22 +185,22 @@ function classifyArtifacts(files) {
     },
     {
       platform: "macOS (Apple Silicon & Intel)",
-      notes: "Universal app bundle",
+      notes: "Experimental preview (universal app bundle, not yet hardware-tested)",
       match: (f) => f.filename.toLowerCase().endsWith(".dmg"),
     },
     {
       platform: "Linux (Ubuntu / Debian)",
-      notes: "APT / dpkg package (x86_64)",
+      notes: "Experimental preview (APT / dpkg package, x86_64)",
       match: (f) => f.filename.toLowerCase().endsWith(".deb"),
     },
     {
       platform: "Linux (Fedora / RHEL / openSUSE)",
-      notes: "RPM package (x86_64)",
+      notes: "Experimental preview (RPM package, x86_64)",
       match: (f) => f.filename.toLowerCase().endsWith(".rpm"),
     },
     {
       platform: "Linux (Portable)",
-      notes: "Run on most x86_64 distros",
+      notes: "Experimental preview (AppImage, x86_64)",
       match: (f) => f.filename.toLowerCase().endsWith(".appimage"),
     },
   ];
@@ -272,7 +272,7 @@ function buildReleaseNotes(opts) {
   lines.push("");
 
   lines.push(
-    "> **First-time install note (Windows & macOS):** Diskrete is an independent open-source project and does not yet use a paid commercial signing certificate, so your OS may warn on first launch. On **Windows**, click **More info** -> **Run anyway**. On **macOS**, right-click `Diskrete.app` -> **Open** (or allow it under **System Settings > Privacy & Security**)."
+    "> **First-time install note (Windows & macOS):** Diskrete is an independent open-source project and does not yet use a paid commercial signing certificate, so your OS may warn on first launch. On **Windows**, click **More info** -> **Run anyway**. On **macOS**, right-click `Diskrete.app` -> **Open** (or allow it under **System Settings > Privacy & Security**; if macOS reports an unsigned app as damaged, run `xattr -cr /Applications/Diskrete.app`)."
   );
   lines.push("");
 
@@ -293,6 +293,10 @@ function buildReleaseNotes(opts) {
   lines.push("");
   if (serverBundles.length > 0) {
     lines.push("### Headless Server / CLI (`diskreted` + `diskrete-ctl` + `systemd` unit)");
+    lines.push("");
+    lines.push(
+      "Linux headless server bundles are tested in Linux CI with `ip netns` leak verification and reproducible builds."
+    );
     lines.push("");
     for (const srv of serverBundles) {
       const url = downloadUrl(opts.repo, opts.tag, srv.filename);

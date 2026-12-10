@@ -276,10 +276,43 @@ jobs:
             src-tauri
       - run: pnpm --dir ui install --frozen-lockfile
       - run: pnpm --dir ui check
+      - name: Install Playwright WebKit for UI smoke test
+        if: needs.changes.outputs.ui == 'true'
+        run: pnpm --dir ui exec playwright-core install --with-deps webkit
+      - name: Run Playwright WebKit UI smoke test
+        if: needs.changes.outputs.ui == 'true'
+        run: pnpm --dir ui smoke:webkit
       - name: Fetch locked crates for offline Tauri check
         if: needs.changes.outputs.tauri == 'true'
         run: cargo fetch --manifest-path src-tauri/Cargo.toml --locked
       - if: needs.changes.outputs.tauri == 'true'
+        run: cargo check --manifest-path src-tauri/Cargo.toml --locked --offline
+
+  tauri-cross-os:
+    name: Tauri v2 Compile Check (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.tauri == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Create placeholder ui/dist for Tauri compile check
+        shell: bash
+        run: |
+          mkdir -p ui/dist
+          printf '<!doctype html>\n' > ui/dist/index.html
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: |
+            .
+            src-tauri
+      - name: Fetch locked crates for offline Tauri check
+        run: cargo fetch --manifest-path src-tauri/Cargo.toml --locked
+      - name: Compile-check src-tauri on ${{ matrix.os }}
         run: cargo check --manifest-path src-tauri/Cargo.toml --locked --offline
 
   wfp-helper:
