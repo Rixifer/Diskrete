@@ -2887,11 +2887,11 @@ async fn scoped_peer_ids_independent_dht_id_bep10_version_and_passkey_warning() 
     assert_ne!(s1.local_peer_id, s3.local_peer_id);
     assert_ne!(s2.local_peer_id, s3.local_peer_id);
 
-    // Private torrents hard-disable stealth prefix randomization and keep `-DK0302-`.
-    assert_eq!(s1.local_peer_id.0.get(..8), Some(b"-DK0302-".as_slice()));
-    assert_eq!(s2.local_peer_id.0.get(..8), Some(b"-DK0302-".as_slice()));
+    // Private torrents hard-disable stealth prefix randomization and keep `-DK0303-`.
+    assert_eq!(s1.local_peer_id.0.get(..8), Some(b"-DK0303-".as_slice()));
+    assert_eq!(s2.local_peer_id.0.get(..8), Some(b"-DK0303-".as_slice()));
     // Public torrent in stealth mode randomizes all 20 bytes.
-    assert_ne!(s3.local_peer_id.0.get(..8), Some(b"-DK0302-".as_slice()));
+    assert_ne!(s3.local_peer_id.0.get(..8), Some(b"-DK0303-".as_slice()));
 
     // DHT node ID is generated independently of peer_id.
     let dht_id = handle
@@ -2916,7 +2916,7 @@ async fn scoped_peer_ids_independent_dht_id_bep10_version_and_passkey_warning() 
 
     // Verify wire PeerHandshake + tracker announce peer_id agreement and BEP 10 `v`.
     let priv_meta = build_test_v1_metainfo_with_trackers("priv_wire", true, &[passkey_url]);
-    let priv_pid = PeerId(*b"-DK0302-AABBCCDDEEFF");
+    let priv_pid = PeerId(*b"-DK0303-AABBCCDDEEFF");
     let mut cfg = SwarmInitConfig::default();
     cfg.session.stealth_mode = true;
     cfg.listen_endpoints = vec![bt_tracker::ListenEndpoint::local(
@@ -2970,7 +2970,7 @@ async fn scoped_peer_ids_independent_dht_id_bep10_version_and_passkey_warning() 
         );
     assert_eq!(jobs.first().map(|j| j.req.peer_id), Some(priv_pid));
 
-    // BEP 10 `v` = "Diskrete 0.3.2" on private even in stealth mode, omitted on public stealth.
+    // BEP 10 `v` = "Diskrete 0.3.3" on private even in stealth mode, omitted on public stealth.
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 51_413);
     let pk = priv_swarm
         .peer_table
@@ -2996,7 +2996,7 @@ async fn scoped_peer_ids_independent_dht_id_bep10_version_and_passkey_warning() 
         }
         _ => None,
     });
-    assert_eq!(priv_v, Some(Some("Diskrete 0.3.2".to_owned())));
+    assert_eq!(priv_v, Some(Some("Diskrete 0.3.3".to_owned())));
 
     let mut pub_swarm = magnet_swarm(MsePolicy::Required);
     let pk_pub = pub_swarm
@@ -3023,7 +3023,7 @@ async fn scoped_peer_ids_independent_dht_id_bep10_version_and_passkey_warning() 
         }
         _ => None,
     });
-    assert_eq!(pub_v, Some(Some("Diskrete 0.3.2".to_owned())));
+    assert_eq!(pub_v, Some(Some("Diskrete 0.3.3".to_owned())));
 
     let mut stealth_pub_cfg = SwarmInitConfig::default();
     stealth_pub_cfg.session.stealth_mode = true;
@@ -4059,7 +4059,7 @@ fn bep10_extended_handshake_proxy_omits_port_and_private_keeps_port_in_stealth()
         SwarmIdentity {
             id: TorrentId(209),
             generation: 1,
-            local_peer_id: PeerId(*b"-DK0302-090909090909"),
+            local_peer_id: PeerId(*b"-DK0303-090909090909"),
             save_path: "/dl/209".to_owned(),
         },
         pub_magnet.clone(),
@@ -4069,7 +4069,7 @@ fn bep10_extended_handshake_proxy_omits_port_and_private_keeps_port_in_stealth()
     );
     assert_eq!(
         check_ext_hs(&mut pub_proxy_swarm, &proxy_policy),
-        (None, Some("Diskrete 0.3.2".to_owned()))
+        (None, Some("Diskrete 0.3.3".to_owned()))
     );
 
     // 2. Proxy + stealth mode + private=1: p must still be None while private v is preserved.
@@ -4078,7 +4078,7 @@ fn bep10_extended_handshake_proxy_omits_port_and_private_keeps_port_in_stealth()
         SwarmIdentity {
             id: TorrentId(210),
             generation: 1,
-            local_peer_id: PeerId(*b"-DK0302-111111111111"),
+            local_peer_id: PeerId(*b"-DK0303-111111111111"),
             save_path: "/dl/210".to_owned(),
         },
         build_private_metainfo(0x21),
@@ -4091,7 +4091,7 @@ fn bep10_extended_handshake_proxy_omits_port_and_private_keeps_port_in_stealth()
     .unwrap_or_else(|e| panic!("from_metainfo: {e}"));
     assert_eq!(
         check_ext_hs(&mut priv_proxy_stealth, &proxy_policy),
-        (None, Some("Diskrete 0.3.2".to_owned()))
+        (None, Some("Diskrete 0.3.3".to_owned()))
     );
 
     // 3. VPN + stealth mode + private=1: real listen_port and client_version are preserved.
@@ -4104,7 +4104,7 @@ fn bep10_extended_handshake_proxy_omits_port_and_private_keeps_port_in_stealth()
         SwarmIdentity {
             id: TorrentId(211),
             generation: 1,
-            local_peer_id: PeerId(*b"-DK0302-222222222222"),
+            local_peer_id: PeerId(*b"-DK0303-222222222222"),
             save_path: "/dl/211".to_owned(),
         },
         build_private_metainfo(0x22),
@@ -4117,7 +4117,7 @@ fn bep10_extended_handshake_proxy_omits_port_and_private_keeps_port_in_stealth()
     .unwrap_or_else(|e| panic!("from_metainfo: {e}"));
     assert_eq!(
         check_ext_hs(&mut priv_vpn_stealth, &vpn_policy),
-        (Some(51_413), Some("Diskrete 0.3.2".to_owned()))
+        (Some(51_413), Some("Diskrete 0.3.3".to_owned()))
     );
 
     // 4. Public + stealth mode: scrubbed to (None, None).
@@ -4175,7 +4175,7 @@ fn private_torrent_disables_auto_sequential_including_magnet_resolution() {
         SwarmIdentity {
             id: TorrentId(301),
             generation: 1,
-            local_peer_id: PeerId(*b"-DK0302-301301301301"),
+            local_peer_id: PeerId(*b"-DK0303-301301301301"),
             save_path: "/dl/301".to_owned(),
         },
         priv_meta,
@@ -4198,7 +4198,7 @@ fn private_torrent_disables_auto_sequential_including_magnet_resolution() {
         SwarmIdentity {
             id: TorrentId(302),
             generation: 1,
-            local_peer_id: PeerId(*b"-DK0302-302302302302"),
+            local_peer_id: PeerId(*b"-DK0303-302302302302"),
             save_path: "/dl/302".to_owned(),
         },
         pub_meta,
@@ -4231,7 +4231,7 @@ fn private_torrent_disables_auto_sequential_including_magnet_resolution() {
         SwarmIdentity {
             id: TorrentId(303),
             generation: 1,
-            local_peer_id: PeerId(*b"-DK0302-303303303303"),
+            local_peer_id: PeerId(*b"-DK0303-303303303303"),
             save_path: "/dl/303".to_owned(),
         },
         magnet,

@@ -6,14 +6,14 @@ use bt_sim::DeterministicRng;
 
 use crate::{CompartmentPolicy, DnsError, DnsResolver};
 
-/// Canonical BEP 20 Azureus-style peer ID prefix for Diskrete (`0302` = `0.3.2`).
-pub const DISKRETE_PEER_ID_PREFIX: [u8; 8] = *b"-DK0302-";
+/// Canonical BEP 20 Azureus-style peer ID prefix for Diskrete (`0303` = `0.3.3`).
+pub const DISKRETE_PEER_ID_PREFIX: [u8; 8] = *b"-DK0303-";
 
 /// Canonical HTTP `User-Agent` advertised in standard and private-tracker modes.
-pub const DISKRETE_USER_AGENT: &str = "Diskrete/0.3.2";
+pub const DISKRETE_USER_AGENT: &str = "Diskrete/0.3.3";
 
 /// Canonical BEP 10 extended handshake `v` string advertised in standard and private-tracker modes.
-pub const DISKRETE_BEP10_CLIENT_VERSION: &str = "Diskrete 0.3.2";
+pub const DISKRETE_BEP10_CLIENT_VERSION: &str = "Diskrete 0.3.3";
 
 /// Canonical 4-byte DHT KRPC `v` client version advertised in standard mode.
 pub const DISKRETE_DHT_VERSION: [u8; 4] = *b"DK03";
@@ -188,7 +188,7 @@ pub fn build_tracker_announce_privacy_with_iface(
 /// Generates a 20-byte BitTorrent `peer_id` for a specific torrent from `rng`.
 ///
 /// For `private=1` torrents (`is_private == true`), stealth identity overrides are
-/// hard-disabled and `privacy.client_peer_id_prefix` (`-DK0302-`) is always preserved.
+/// hard-disabled and `privacy.client_peer_id_prefix` (`-DK0303-`) is always preserved.
 /// For public torrents in `stealth_mode`, all 20 bytes are randomized with no client prefix.
 #[must_use]
 pub fn generate_peer_id_for_torrent(
@@ -218,7 +218,7 @@ pub fn generate_peer_id(rng: &mut dyn DeterministicRng, privacy: &PrivacyPolicy)
 /// failing closed on entropy error.
 ///
 /// For `private=1` torrents (`is_private == true`), stealth identity overrides are
-/// hard-disabled and `privacy.client_peer_id_prefix` (`-DK0302-`) is always preserved.
+/// hard-disabled and `privacy.client_peer_id_prefix` (`-DK0303-`) is always preserved.
 pub fn try_generate_peer_id_os(
     privacy: &PrivacyPolicy,
     is_private: bool,

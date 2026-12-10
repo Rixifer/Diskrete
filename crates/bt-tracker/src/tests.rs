@@ -443,7 +443,7 @@ fn configured_announce_ip_is_suppressed_under_proxy_and_i2p() {
         ] {
             let req = AnnounceRequest {
                 info_hash: InfoHashV1([0x42_u8; 20]),
-                peer_id: PeerId(*b"-DK0302-123456789012"),
+                peer_id: PeerId(*b"-DK0303-123456789012"),
                 port: 51413,
                 uploaded: 0,
                 downloaded: 0,

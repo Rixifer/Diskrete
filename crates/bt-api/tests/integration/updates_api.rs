@@ -84,7 +84,7 @@ impl StubUpdateService {
             .clone();
         let effective = cfg.effective_manifest_url().to_owned();
         UpdateStatusSnapshot {
-            current_version: "0.3.2".to_owned(),
+            current_version: "0.3.3".to_owned(),
             target_triple: "x86_64-unknown-linux-gnu".to_owned(),
             install_method: "standalone".to_owned(),
             package_manager_hint: None,

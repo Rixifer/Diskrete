@@ -223,7 +223,7 @@ function generateRustSpdx(repoRoot, createdTimestamp) {
     }
   }
 
-  const workspaceVersion = sortedPackages.find((p) => p.name === "bt-app")?.version || "0.3.2";
+  const workspaceVersion = sortedPackages.find((p) => p.name === "bt-app")?.version || "0.3.3";
 
   return {
     spdxVersion: "SPDX-2.3",
@@ -248,7 +248,7 @@ function generateUiSpdx(repoRoot, createdTimestamp) {
   const licenseMap = JSON.parse(rawLicenses);
 
   const rootName = String(pkgJson.name || "diskrete-ui");
-  const rootVer = String(pkgJson.version || "0.3.2");
+  const rootVer = String(pkgJson.version || "0.3.3");
   const rootLicense = normalizeSpdxLicense(pkgJson.license || "MPL-2.0");
   const rootSpdxId = `SPDXRef-npm-${sanitizeSpdxId(rootName)}-${sanitizeSpdxId(rootVer)}`;
 

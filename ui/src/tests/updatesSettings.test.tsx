@@ -20,7 +20,7 @@ const INSECURE_MANIFEST_URL = `${HTTP_PREFIX}mirror.example/diskrete/release-man
 
 function makeCandidateSnapshot(overrides: Partial<UpdateStatusSnapshot> = {}): UpdateStatusSnapshot {
   return {
-    current_version: "0.3.2",
+    current_version: "0.3.3",
     target_triple: "x86_64-pc-windows-msvc",
     install_method: "standalone",
     package_manager_hint: null,
@@ -82,7 +82,7 @@ describe("Verified Updater Settings UI", () => {
       expect(transport.getUpdateStatusSpy).toHaveBeenCalledTimes(1);
     });
 
-    expect(screen.getByTestId("updates-current-version")).toHaveTextContent("0.3.2");
+    expect(screen.getByTestId("updates-current-version")).toHaveTextContent("0.3.3");
     expect(screen.getByTestId("updates-target-triple")).toHaveTextContent(
       "x86_64-pc-windows-msvc",
     );
@@ -128,8 +128,8 @@ describe("Verified Updater Settings UI", () => {
     const user = userEvent.setup();
     const upToDateSnap = makeCandidateSnapshot({
       candidate: {
-        version: "0.3.2",
-        tag: "v0.3.2",
+        version: "0.3.3",
+        tag: "v0.3.3",
         published_at: "2026-12-01T00:00:00Z",
         seq: 3,
         expires_at: null,

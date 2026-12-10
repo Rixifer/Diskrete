@@ -46,6 +46,16 @@
   </categories>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.3.3" date="2026-12-10">
+      <description>
+        <p>
+          Maintenance release fixing slow startup connection and network
+          detection, adding a neutral connecting status indicator while the
+          engine starts, and fixing download pipeline starvation and slow-peer
+          dial stalls so transfers maintain full speed.
+        </p>
+      </description>
+    </release>
     <release version="0.3.2" date="2026-12-10">
       <description>
         <p>

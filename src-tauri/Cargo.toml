@@ -1,6 +1,6 @@
 [package]
 name = "diskrete-desktop"
-version = "0.3.2"
+version = "0.3.3"
 edition = "2024"
 rust-version = "1.100"
 license = "MPL-2.0"
@@ -16,11 +16,11 @@ description = "Desktop app for the Diskrete BitTorrent client"
 tauri-build = { version = ">=2.6.3, <3", features = [] }
 
 [dependencies]
-bt-api = { version = "0.3.2", path = "../crates/bt-api" }
-bt-app = { version = "0.3.2", path = "../crates/bt-app" }
-bt-core = { version = "0.3.2", path = "../crates/bt-core" }
-bt-net = { version = "0.3.2", path = "../crates/bt-net" }
-bt-sys = { version = "0.3.2", path = "../crates/bt-sys" }
+bt-api = { version = "0.3.3", path = "../crates/bt-api" }
+bt-app = { version = "0.3.3", path = "../crates/bt-app" }
+bt-core = { version = "0.3.3", path = "../crates/bt-core" }
+bt-net = { version = "0.3.3", path = "../crates/bt-net" }
+bt-sys = { version = "0.3.3", path = "../crates/bt-sys" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tauri = { version = ">=2.11.6, <3", features = ["tray-icon"] }

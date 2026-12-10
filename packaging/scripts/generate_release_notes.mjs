@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // Zero-dependency Markdown release notes generator for Diskrete GitHub Releases.
 //
-// Builds a clear download table, first-run SmartScreen/Gatekeeper guidance,
-// verification commands, and the matching CHANGELOG section.
+// Puts concise user-facing highlights and desktop downloads first, with
+// technical changelog details, headless server bundles, and verification
+// commands tucked into collapsible sections below.
 
 import fs from "node:fs";
 import path from "node:path";
@@ -79,6 +80,17 @@ function escapeRegExp(str) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+function trimEmptyEdgeLines(lines) {
+  const out = [...lines];
+  while (out.length > 0 && out[0].trim() === "") {
+    out.shift();
+  }
+  while (out.length > 0 && out[out.length - 1].trim() === "") {
+    out.pop();
+  }
+  return out;
+}
+
 function extractChangelogSection(changelogPath, version) {
   if (!fs.existsSync(changelogPath)) {
     throw new Error(`Missing CHANGELOG file: ${changelogPath}`);
@@ -87,6 +99,7 @@ function extractChangelogSection(changelogPath, version) {
   const lines = raw.split(/\r?\n/);
   const headingRe = new RegExp(`^## \\[${escapeRegExp(version)}\\](?:\\s|$)`);
   const nextHeadingRe = /^## \[/;
+  const technicalRe = /^###\s+Technical Details\s*$/i;
 
   let startIdx = -1;
   for (let i = 0; i < lines.length; i += 1) {
@@ -107,17 +120,29 @@ function extractChangelogSection(changelogPath, version) {
     }
   }
 
-  const section = lines.slice(startIdx, endIdx);
-  while (section.length > 0 && section[0].trim() === "") {
-    section.shift();
-  }
-  while (section.length > 0 && section[section.length - 1].trim() === "") {
-    section.pop();
-  }
+  const section = trimEmptyEdgeLines(lines.slice(startIdx, endIdx));
   if (section.length === 0) {
     throw new Error(`Section '## [${version}]' in ${changelogPath} is empty`);
   }
-  return section.join("\n");
+
+  const techIdx = section.findIndex((line) => technicalRe.test(line));
+  if (techIdx === -1) {
+    return {
+      summary: section.join("\n"),
+      technical: null,
+    };
+  }
+
+  const summaryLines = trimEmptyEdgeLines(section.slice(0, techIdx));
+  const technicalLines = trimEmptyEdgeLines(section.slice(techIdx + 1));
+  if (summaryLines.length === 0) {
+    throw new Error(`Section '## [${version}]' in ${changelogPath} is missing summary content before Technical Details`);
+  }
+
+  return {
+    summary: summaryLines.join("\n"),
+    technical: technicalLines.length > 0 ? technicalLines.join("\n") : null,
+  };
 }
 
 function collectArtifacts(artifactsDir) {
@@ -223,12 +248,18 @@ function buildReleaseNotes(opts) {
     throw new Error(`No desktop installers found in ${opts.artifactsDir}`);
   }
 
-  const changelogBody = extractChangelogSection(opts.changelog, opts.version);
+  const { summary, technical } = extractChangelogSection(opts.changelog, opts.version);
   const exampleVerifyFile = installers[0].filename;
   const repoOwner = opts.repo.split("/")[0] || "Rixifer";
+  const changelogTagUrl = `https://github.com/${opts.repo}/blob/${encodeURIComponent(opts.tag)}/CHANGELOG.md`;
 
   const lines = [];
-  lines.push("## Desktop Installers");
+  lines.push("## What's New");
+  lines.push("");
+  lines.push(summary);
+  lines.push("");
+
+  lines.push("## Download");
   lines.push("");
   lines.push("| Platform | Download | Size | Notes |");
   lines.push("| --- | --- | --- | --- |");
@@ -240,8 +271,28 @@ function buildReleaseNotes(opts) {
   }
   lines.push("");
 
+  lines.push(
+    "> **First-time install note (Windows & macOS):** Diskrete is an independent open-source project and does not yet use a paid commercial signing certificate, so your OS may warn on first launch. On **Windows**, click **More info** -> **Run anyway**. On **macOS**, right-click `Diskrete.app` -> **Open** (or allow it under **System Settings > Privacy & Security**)."
+  );
+  lines.push("");
+
+  lines.push("<details>");
+  lines.push("<summary>Technical details</summary>");
+  lines.push("");
+  if (technical) {
+    lines.push(technical);
+    lines.push("");
+  }
+  lines.push(`Full changelog: [CHANGELOG.md](${changelogTagUrl})`);
+  lines.push("");
+  lines.push("</details>");
+  lines.push("");
+
+  lines.push("<details>");
+  lines.push("<summary>Headless server packages &amp; download verification</summary>");
+  lines.push("");
   if (serverBundles.length > 0) {
-    lines.push("## Headless Server / CLI (`diskreted` + `diskrete-ctl` + `systemd` unit)");
+    lines.push("### Headless Server / CLI (`diskreted` + `diskrete-ctl` + `systemd` unit)");
     lines.push("");
     for (const srv of serverBundles) {
       const url = downloadUrl(opts.repo, opts.tag, srv.filename);
@@ -249,19 +300,9 @@ function buildReleaseNotes(opts) {
     }
     lines.push("");
   }
-
-  lines.push("## First-Run Security Notice (Windows & macOS)");
-  lines.push("");
   lines.push(
-    "Diskrete is an independent open-source project and does not yet use a paid commercial Authenticode EV or Apple Developer certificate. On first launch, Windows SmartScreen (\"Windows protected your PC\" / \"Unknown publisher\") or macOS Gatekeeper may show a warning before opening the app."
+    "Verify your download using `SHA256SUMS`, the signed `release-manifest.json` (`release-manifest.json.sig`), or GitHub build provenance attestations (`sbom-rust.spdx.json` and `sbom-ui.spdx.json` are attached as workflow artifacts on the release run):"
   );
-  lines.push("");
-  lines.push("- **Windows:** Click **More info**, then click **Run anyway**.");
-  lines.push(
-    "- **macOS:** Right-click `Diskrete.app` and click **Open**, or go to **System Settings -> Privacy & Security** and click **Open Anyway**."
-  );
-  lines.push("");
-  lines.push("You can verify your download against the signed manifest, checksums, and build attestation before running it:");
   lines.push("");
   lines.push("```bash");
   lines.push("sha256sum -c SHA256SUMS");
@@ -269,15 +310,7 @@ function buildReleaseNotes(opts) {
   lines.push(`gh attestation verify ${exampleVerifyFile} --owner ${repoOwner}`);
   lines.push("```");
   lines.push("");
-  lines.push("## What's Changed");
-  lines.push("");
-  lines.push(changelogBody);
-  lines.push("");
-  lines.push("## Verification & SBOMs");
-  lines.push("");
-  lines.push(
-    "`SHA256SUMS`, `release-manifest.json`, and its Ed25519 signature `release-manifest.json.sig` are attached to this release. Reproducible SPDX 2.3 SBOMs (`sbom-rust.spdx.json` and `sbom-ui.spdx.json`) are attached as workflow artifacts on the release run in GitHub Actions."
-  );
+  lines.push("</details>");
   lines.push("");
 
   return `${lines.join("\n")}`;

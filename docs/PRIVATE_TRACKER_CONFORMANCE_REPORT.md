@@ -1,4 +1,4 @@
-# Diskrete Private-Tracker Conformance Report (v0.3.2)
+# Diskrete Private-Tracker Conformance Report (v0.3.3)
 
 Audience: private-tracker staff and allowlist maintainers reviewing Diskrete (`diskreted`, `diskrete-ctl`, and `Diskrete Desktop`).
 
@@ -8,13 +8,13 @@ Methodology: behaviors, symbols, wire fields, and counts below come from source 
 
 ## 1. Client Identity, Peer ID & User-Agent Specification
 
-### 1.1 Peer ID Format (`-DK0302-<12 CSPRNG bytes>`) & Scoped Identifiers
+### 1.1 Peer ID Format (`-DK0303-<12 CSPRNG bytes>`) & Scoped Identifiers
 
 - Session seeds, per-torrent `peer_id`s, the HMAC tracker-key secret, and the independent DHT node ID all draw entropy directly from OS `getrandom::fill` with no fallback to constant or zero seeds (`crates/bt-core/src/supervisor.rs`, `crates/bt-core/src/shard.rs`, `crates/bt-dht/src/engine.rs`).
 - Each `(compartment, torrent)` pair receives a fresh 20-byte BEP 3 `peer_id` via `bt_net::generate_peer_id_for_torrent` / `try_generate_peer_id_os` (`crates/bt-net/src/privacy.rs`), held per swarm in `SwarmShard` (`crates/bt-core/src/shard.rs`). No process-wide `peer_id` spans multiple torrents.
-  - Bytes `0..8`: 8-byte Azureus-style client prefix (`PrivacyPolicy::client_peer_id_prefix`), unified everywhere to `-DK0302-` (`DISKRETE_PEER_ID_PREFIX`).
-  - Bytes `8..20`: 12 bytes of per-`(compartment, torrent)` CSPRNG entropy. On `private=1` torrents, `-DK0302-` is always preserved and stealth overrides are disabled so wire handshakes and multi-tracker announces always match.
-- Workspace defaults align on `-DK0302-` (`PEER_ID`), `Diskrete/0.3.2` (`User-Agent`), `"Diskrete 0.3.2"` (BEP 10 extended handshake `v`), and `DK03` (`DEFAULT_CLIENT_VERSION` in `crates/bt-dht/src/engine.rs`). `StandardDhtEngine::new_at` generates an independent OS-CSPRNG DHT node ID uncorrelated with any torrent `peer_id`.
+  - Bytes `0..8`: 8-byte Azureus-style client prefix (`PrivacyPolicy::client_peer_id_prefix`), unified everywhere to `-DK0303-` (`DISKRETE_PEER_ID_PREFIX`).
+  - Bytes `8..20`: 12 bytes of per-`(compartment, torrent)` CSPRNG entropy. On `private=1` torrents, `-DK0303-` is always preserved and stealth overrides are disabled so wire handshakes and multi-tracker announces always match.
+- Workspace defaults align on `-DK0303-` (`PEER_ID`), `Diskrete/0.3.3` (`User-Agent`), `"Diskrete 0.3.3"` (BEP 10 extended handshake `v`), and `DK03` (`DEFAULT_CLIENT_VERSION` in `crates/bt-dht/src/engine.rs`). `StandardDhtEngine::new_at` generates an independent OS-CSPRNG DHT node ID uncorrelated with any torrent `peer_id`.
 - `info_hash` and `peer_id` are RFC 3986 percent-encoded over raw 20-byte octets by `build_http_announce_path_and_query` (`crates/bt-tracker/src/url.rs`).
 
 ### 1.2 HTTP `User-Agent`, Canonical Request Profile & Uniform Stealth Mode
@@ -23,8 +23,8 @@ Methodology: behaviors, symbols, wire fields, and counts below come from source 
 
 | Mode | `private=1` Torrent | `private=0` (Public) Torrent | Reported `port` & IP Params (`&ipv4=`/`&ipv6=`) | BEP 10 `v` / `p` / `ipv4` / `ipv6` & DHT `v` |
 |---|---|---|---|---|
-| Standard (`stealth_mode = false`) | `Diskrete/0.3.2` (`default_user_agent`) | `Diskrete/0.3.2` (`default_user_agent`) | Real listen port (or `1` under `Proxy`/`I2pSam`); `&ipv4=`/`&ipv6=` only on `private=1` and never on `event=stopped` | Present (`v = "Diskrete 0.3.2"`, `p` if non-proxied; DHT `v = DK03`) |
-| Stealth (`stealth_mode = true`) | Preserves `-DK0302-`, `Diskrete/0.3.2`, real listen port (unless `Proxy`/`I2pSam`), and BEP 10 `v`/`p` for private-tracker allowlist and connectability compliance | Omits `User-Agent` completely (`stealth_public_user_agent = ""`, no third-party mimicry over rustls) | Public torrents: `port=1`, `&ipv4=`/`&ipv6=`/`&ip=` omitted, all 20 `peer_id` bytes CSPRNG-randomized; `private=1`: preserves real port and IP rules (still suppressed under `Proxy`/`I2pSam`) | Public torrents: uniformly scrubbed (`v=None`, `p=None`, `ipv4=None`, `ipv6=None`; DHT `v` omitted); `private=1`: keeps `v` and non-proxied `p` |
+| Standard (`stealth_mode = false`) | `Diskrete/0.3.3` (`default_user_agent`) | `Diskrete/0.3.3` (`default_user_agent`) | Real listen port (or `1` under `Proxy`/`I2pSam`); `&ipv4=`/`&ipv6=` only on `private=1` and never on `event=stopped` | Present (`v = "Diskrete 0.3.3"`, `p` if non-proxied; DHT `v = DK03`) |
+| Stealth (`stealth_mode = true`) | Preserves `-DK0303-`, `Diskrete/0.3.3`, real listen port (unless `Proxy`/`I2pSam`), and BEP 10 `v`/`p` for private-tracker allowlist and connectability compliance | Omits `User-Agent` completely (`stealth_public_user_agent = ""`, no third-party mimicry over rustls) | Public torrents: `port=1`, `&ipv4=`/`&ipv6=`/`&ip=` omitted, all 20 `peer_id` bytes CSPRNG-randomized; `private=1`: preserves real port and IP rules (still suppressed under `Proxy`/`I2pSam`) | Public torrents: uniformly scrubbed (`v=None`, `p=None`, `ipv4=None`, `ipv6=None`; DHT `v` omitted); `private=1`: keeps `v` and non-proxied `p` |
 
 Canonical HTTP/1.1 tracker header order (`format_canonical_tracker_http_get` in `crates/bt-tracker/src/client.rs`) enforces the exact header sequence `Host`, optional `User-Agent` (omitted when empty), `Accept: */*`, `Accept-Encoding: identity`, `Connection: close`, and optional same-origin `Authorization` (stripped on cross-origin redirects). Golden-transcript conformance tests lock the request line, query-parameter order, header set and order, BEP 10 `v`, and DHT `DK03`.
 
@@ -82,16 +82,16 @@ Command: `cargo run -p bt-tracker --example private_tracker_report`
 
 ```text
 === Diskrete Private-Tracker Conformance Evidence ===
-[IDENTITY] peer_id_prefix=-DK0302- ua=Diskrete/0.3.2 bep10_v="Diskrete 0.3.2" dht_v=DK03 | stealth_priv_keeps_prefix=true stealth_pub_prefix_randomized=true stealth_pub_ua=<omitted>
+[IDENTITY] peer_id_prefix=-DK0303- ua=Diskrete/0.3.3 bep10_v="Diskrete 0.3.3" dht_v=DK03 | stealth_priv_keeps_prefix=true stealth_pub_prefix_randomized=true stealth_pub_ua=<omitted>
 [TRANSCRIPT TRK-01/04/05 HTTPS] captured=7 requests (interval clamped 10s->30s, min_interval 5s->30s, canonical_headers=[Host, User-Agent?, Accept, Accept-Encoding, Connection])
-  #1: GET /announce?passkey=<REDACTED>&info_hash=ZZZZZZZZZZZZZZZZZZZZ&peer_id=-DK0302-%B8q%A7%0DV%0D%BF%93%C7%D2%CA%DF&port=51413&uploaded=0&downloaded=0&left=65536&compact=1&numwant=50&event=started&key=099E6970&ipv4=10.60.0.2 (User-Agent: Diskrete/0.3.2)
-  #2: GET /announce?passkey=<REDACTED>&info_hash=ZZZZZZZZZZZZZZZZZZZZ&peer_id=-DK0302-%B8q%A7%0DV%0D%BF%93%C7%D2%CA%DF&port=51413&uploaded=16384&downloaded=32768&left=32768&compact=1&numwant=50&key=099E6970&trackerid=pt-sess-01&ipv4=10.60.0.2 (User-Agent: Diskrete/0.3.2)
-  #3: GET /announce?passkey=<REDACTED>&info_hash=ZZZZZZZZZZZZZZZZZZZZ&peer_id=-DK0302-%B8q%A7%0DV%0D%BF%93%C7%D2%CA%DF&port=51413&uploaded=16384&downloaded=65536&left=0&compact=1&numwant=50&event=completed&key=099E6970&trackerid=pt-sess-01&ipv4=10.60.0.2 (User-Agent: Diskrete/0.3.2)
-  #4: GET /announce?passkey=<REDACTED>&info_hash=ZZZZZZZZZZZZZZZZZZZZ&peer_id=-DK0302-%B8q%A7%0DV%0D%BF%93%C7%D2%CA%DF&port=51413&uploaded=16384&downloaded=65536&left=0&compact=1&numwant=50&key=099E6970&trackerid=pt-sess-01&ipv4=10.60.0.2 (User-Agent: Diskrete/0.3.2)
-  #5: GET /announce?passkey=<REDACTED>&info_hash=ZZZZZZZZZZZZZZZZZZZZ&peer_id=-DK0302-%B8q%A7%0DV%0D%BF%93%C7%D2%CA%DF&port=51413&uploaded=16384&downloaded=65536&left=0&compact=1&numwant=0&event=stopped&key=099E6970&trackerid=pt-sess-01 (User-Agent: Diskrete/0.3.2)
-  #6: GET /announce?passkey=<REDACTED>&info_hash=%5B%5B%5B%5B%5B%5B%5B%5B%5B%5B%5B%5B%5B%5B%5B%5B%5B%5B%5B%5B&peer_id=-DK0302-p%90l%A3%0D%90%90%3E%07%27%0B%5E&port=51413&uploaded=0&downloaded=0&left=1024&compact=1&numwant=50&event=started (User-Agent: Diskrete/0.3.2)
+  #1: GET /announce?passkey=<REDACTED>&info_hash=ZZZZZZZZZZZZZZZZZZZZ&peer_id=-DK0303-%B8q%A7%0DV%0D%BF%93%C7%D2%CA%DF&port=51413&uploaded=0&downloaded=0&left=65536&compact=1&numwant=50&event=started&key=D76456C4&ipv4=10.60.0.2 (User-Agent: Diskrete/0.3.3)
+  #2: GET /announce?passkey=<REDACTED>&info_hash=ZZZZZZZZZZZZZZZZZZZZ&peer_id=-DK0303-%B8q%A7%0DV%0D%BF%93%C7%D2%CA%DF&port=51413&uploaded=16384&downloaded=32768&left=32768&compact=1&numwant=50&key=D76456C4&trackerid=pt-sess-01&ipv4=10.60.0.2 (User-Agent: Diskrete/0.3.3)
+  #3: GET /announce?passkey=<REDACTED>&info_hash=ZZZZZZZZZZZZZZZZZZZZ&peer_id=-DK0303-%B8q%A7%0DV%0D%BF%93%C7%D2%CA%DF&port=51413&uploaded=16384&downloaded=65536&left=0&compact=1&numwant=50&event=completed&key=D76456C4&trackerid=pt-sess-01&ipv4=10.60.0.2 (User-Agent: Diskrete/0.3.3)
+  #4: GET /announce?passkey=<REDACTED>&info_hash=ZZZZZZZZZZZZZZZZZZZZ&peer_id=-DK0303-%B8q%A7%0DV%0D%BF%93%C7%D2%CA%DF&port=51413&uploaded=16384&downloaded=65536&left=0&compact=1&numwant=50&key=D76456C4&trackerid=pt-sess-01&ipv4=10.60.0.2 (User-Agent: Diskrete/0.3.3)
+  #5: GET /announce?passkey=<REDACTED>&info_hash=ZZZZZZZZZZZZZZZZZZZZ&peer_id=-DK0303-%B8q%A7%0DV%0D%BF%93%C7%D2%CA%DF&port=51413&uploaded=16384&downloaded=65536&left=0&compact=1&numwant=0&event=stopped&key=D76456C4&trackerid=pt-sess-01 (User-Agent: Diskrete/0.3.3)
+  #6: GET /announce?passkey=<REDACTED>&info_hash=%5B%5B%5B%5B%5B%5B%5B%5B%5B%5B%5B%5B%5B%5B%5B%5B%5B%5B%5B%5B&peer_id=-DK0303-p%90l%A3%0D%90%90%3E%07%27%0B%5E&port=51413&uploaded=0&downloaded=0&left=1024&compact=1&numwant=50&event=started (User-Agent: Diskrete/0.3.3)
   #7: GET /announce?info_hash=%5B%5B%5B%5B%5B%5B%5B%5B%5B%5B%5B%5B%5B%5B%5B%5B%5B%5B%5B%5B&peer_id=%B6%B2%B4%E4e%9F%BA%D6%0E%B9%DC%0F%F5%F0O%95%40%94%B5%98&port=1&uploaded=0&downloaded=0&left=1024&compact=1&numwant=50&event=started (User-Agent: <omitted>)
-[TRANSCRIPT TRK-02/03] skipped_150_bad_tiers=true hybrid_recovered_fails=0 session_key=EA1B6BED
+[TRANSCRIPT TRK-02/03] skipped_150_bad_tiers=true hybrid_recovered_fails=0 session_key=FCB33A6E
 [TRANSCRIPT TRK-04 SSRF/REDIRECT] lo_rx_pkts=0 meta_rx_pkts=0 hop1_auth=true hop2_cross_origin_auth_stripped=true
 [TRANSCRIPT TRK-05 UDP BEP15+BEP41] connect_attempts=3 (0s, +15s, +30s) conn_id=0xCAFEBABE12345678 port=51413 event=Started url_data=/announce?passkey=<REDACTED>
 === ALL PRIVATE-TRACKER TRANSCRIPTS VERIFIED (TRK-01..05 PASS) ===

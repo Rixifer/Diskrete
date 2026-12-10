@@ -297,15 +297,28 @@ fn ci_and_release_workflows_include_cross_platform_reproducibility_and_sbom_veri
     ] {
         assert!(sbom_js.contains(needle), "SBOM script missing '{needle}'");
     }
+
+    let notes_js = read_repo_file("packaging/scripts/generate_release_notes.mjs");
+    for needle in [
+        "Technical Details",
+        "<details>",
+        "<summary>Technical details</summary>",
+        "<summary>Headless server packages &amp; download verification</summary>",
+    ] {
+        assert!(
+            notes_js.contains(needle),
+            "release notes script missing '{needle}'"
+        );
+    }
 }
 
 #[test]
 fn private_tracker_conformance_report_covers_all_required_sections_and_evidence() {
     let report = read_repo_file("docs/PRIVATE_TRACKER_CONFORMANCE_REPORT.md");
     for needle in [
-        "-DK0302-",
-        "Diskrete/0.3.2",
-        "Diskrete 0.3.2",
+        "-DK0303-",
+        "Diskrete/0.3.3",
+        "Diskrete 0.3.3",
         "DK03",
         "HMAC",
         "obfuscation",

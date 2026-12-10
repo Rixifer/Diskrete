@@ -501,7 +501,7 @@ async fn run_identity_and_https_fsm(
             .is_ok()
     );
 
-    // (e) Stealth mode check on private=1 (retains -DK0302- + Diskrete/0.3.2) vs private=0 (randomized + UA omitted)
+    // (e) Stealth mode check on private=1 (retains -DK0303- + Diskrete/0.3.3) vs private=0 (randomized + UA omitted)
     let stealth_client = CompartmentTrackerClient::new(
         Arc::clone(cli_tr) as Arc<dyn NetTransport>,
         client_tls,
@@ -580,7 +580,7 @@ async fn run_identity_and_https_fsm(
                     extract_raw_20byte_param(q, "peer_id"),
                     Some(stealth_priv_pid.0)
                 );
-                assert_eq!(ua, "Diskrete/0.3.2");
+                assert_eq!(ua, "Diskrete/0.3.3");
                 assert!(req.path_and_query.contains("port=51413"));
                 assert_eq!(
                     hdr_names,
