@@ -35,8 +35,8 @@
   "bundle": {
     "active": true,
     "targets": "all",
-    "shortDescription": "BitTorrent client with fail-closed VPN and SOCKS5 compartments",
-    "longDescription": "Diskrete is a BitTorrent client with a desktop app, headless daemon, and CLI built around fail-closed network compartments, compartment-bound DNS, handle-pinned file confinement, private-tracker compliance, and opt-in authenticated remote access.",
+    "shortDescription": "Easy-to-use BitTorrent client with automatic VPN leak protection",
+    "longDescription": "Diskrete is an easy-to-use BitTorrent client that protects your privacy by default. Bind it to your VPN or proxy once to stop leaks automatically, with no telemetry or surprise background traffic, while still offering full private-tracker support, *arr automation, hardlink-safe file management, headless daemon mode, and optional remote web access for power users.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

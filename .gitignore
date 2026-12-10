@@ -23,6 +23,7 @@ dist/
 *.tsbuildinfo
 src-tauri/target/
 src-tauri/gen/
+src-tauri/bin/
 
 # SQLite / Runtime state / Test artifacts
 *.db

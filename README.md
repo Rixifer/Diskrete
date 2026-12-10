@@ -1,61 +1,40 @@
 # Diskrete
 
-Diskrete is a BitTorrent client written in Rust. It ships a Tauri v2 desktop app, a headless daemon (`diskreted`), a CLI (`diskrete-ctl`), and an opt-in LAN HTTPS web interface and Phone Remote PWA, built around fail-closed network compartments, compartment-bound DNS, and confined file I/O.
+Diskrete is a fast, easy-to-use BitTorrent client that protects your privacy by default without getting in your way. Pick your VPN or proxy once, and Diskrete keeps your downloads, trackers, and DNS traffic locked to it automatically. If your VPN drops, transfers stop instead of falling back to your regular connection.
+
+It is built to work cleanly out of the box for everyday desktop use on Windows, macOS, and Linux, while still giving power users, private-tracker members, and homelab runners the automation, compatibility, and fine-grained controls they expect.
 
 ---
 
-## Network Isolation
+## Safe and Simple by Default
 
-Diskrete pins peer connections, tracker announces, DNS queries, WebSeeds, RSS fetches, webhook deliveries, and release update checks to the active `NetworkCompartment` (`vpn_interface`, `socks5_proxy`, or explicit `clearnet`). If a VPN interface or proxy route drops, sockets tear down instead of silently falling back to clearnet. `i2p_sam` is a fail-closed placeholder in `0.3.x` and refuses all connections.
-
-Hostname resolution uses compartment-bound DNS (`interface_dns_only`, `proxy_remote_only`, `bound_doh`, or `bound_dot`) with no fallback to OS stub resolvers. Workspace `clippy.toml` lints forbid `std::net` and `tokio::net` sockets and DNS lookups outside `crates/bt-net/`.
-
-The desktop app includes a built-in leak self-test and reports explicit compartment assurance tiers (`enforced`, `best_effort`, `degraded`). On Linux, `enforced` applies inside an isolated `ip netns` containing only `lo` and the VPN interface; on Windows, `tools/diskrete-wfp-helper` installs persistent WFP App-ID block filters tied to the active VPN LUID and engine executable.
-
-Startup makes zero telemetry, analytics, or update requests. Control between `diskrete-desktop`, `diskrete-ctl`, and `diskreted` uses owner-only local IPC (`0600` Unix domain sockets or owner-ACL Windows Named Pipes) with no localhost TCP ports open by default.
+- **Automatic VPN and proxy leak protection:** Bind Diskrete to your VPN interface or SOCKS5 proxy once. Peer traffic, tracker announces, DNS lookups, RSS feeds, webhooks, and update checks all stay inside that route and pause immediately if it drops. A built-in leak self-test lets you verify your setup right from the app. Clearnet mode is available if you choose it explicitly.
+- **No tracking or surprise background traffic:** Diskrete sends zero telemetry or analytics, never checks for updates unless you turn updates on, and opens no local network ports by default.
+- **Safe downloads and file handling:** Blocks path traversal, symlink escapes, and sketchy double-extension filenames, and applies standard OS download markers (Windows Mark-of-the-Web `ZoneId=3` and macOS quarantine) without recording source URLs.
+- **Desktop app with tray and streaming:** Native desktop app (`diskrete-desktop`) with system tray controls, magnet and `.torrent` file associations, a clean settings UI, and built-in sequential playback so you can watch or listen while files finish.
+- **Opt-in verified updates:** Update checks start turned off (`auto_check_enabled = false`). When enabled (configurable from `6` to `168` hours, or run manually), Diskrete fetches signed releases over HTTPS through your active VPN or proxy, verifies the Ed25519 signature (`DISKRETE_PINNED_RELEASE_PUBKEY_HEX`), SHA-256 digest, and anti-rollback sequence number, and saves the verified installer under `<state_dir>/updates/<version>/` without auto-running it. Package-managed installs (Flatpak, Snap, Homebrew, Nix, Windows Store, and system packages) show the right update command instead.
 
 ---
 
-## Protocol & Private Trackers
+## Built for Power Users, Private Trackers, and Homelabs
 
-- Supports BitTorrent v1, v2 (BEP 52 Merkle trees), and hybrid swarms over TCP, uTP (BEP 29 LEDBAT), and MSE/PE stream obfuscation. MSE/PE is legacy signature obfuscation only; confidentiality comes from the VPN or proxy tunnel.
-- Enforces BEP 27 `private=1` lockdown: disables DHT, PEX, LSD, and global public trackers, and cancels in-flight DHT lookups immediately.
-- Announces as `-DK0300-` / `Diskrete/0.3.0` on standard and private swarms, with an opt-in Stealth Mode for public swarms that strips `User-Agent` and randomizes public metadata. Details and mock transcripts are in [docs/PRIVATE_TRACKER_CONFORMANCE_REPORT.md](docs/PRIVATE_TRACKER_CONFORMANCE_REPORT.md).
-
----
-
-## Storage, Lifecycle & Updates
-
-File operations use handle-pinned no-follow confinement to block path traversal, symlink or NTFS reparse-point escapes, and write-mode hardlinks (`nlink > 1`). Downloads receive URL-free OS origin markers (Windows Mark-of-the-Web `ZoneId=3` and macOS quarantine) and pass through a filename safety classifier.
-
-Lifecycle automation provides free-space low-watermark pause/resume hysteresis and unregistered-tracker quarantine grace auto-tagging without auto-deleting torrent data. Orphan cleanup runs as a confined dry-run scan followed by a two-step sweep bound to a deterministic SHA-256 confirmation token (`move_to_quarantine` by default; see [ADR 0001](docs/adr/0001-orphan-sweep-confirmation-token.md)).
-
-Hardlink cluster safety (`diskrete-ctl cluster {inspect, relocate}`) tracks local OS file identities to preserve hardlinks on same-volume moves, stream SHA-256-verified copies on cross-volume moves, and enforce a fail-closed `409 Conflict` sibling-safe delete guard (`unlink_torrent_only` vs `DesktopUi`/`Admin`-only `delete_entire_cluster`; see [ADR 0002](docs/adr/0002-cross-os-hardlink-cluster-safety.md)).
-
-The verified release updater (`[updates]` in `diskrete.toml`) defaults to `auto_check_enabled = false`. When enabled from desktop Settings or the control API (configurable from `6` to `168` hours, or triggered manually), it fetches `release-manifest.json`, its detached `.sig`, and matching release artifacts strictly over HTTPS through the active network compartment with zero telemetry headers. Signatures are verified with Ed25519 against the compile-time pinned root key (`DISKRETE_PINNED_RELEASE_PUBKEY_HEX`) alongside SHA-256 digests and persisted monotonic `min_seq` anti-rollback checks. Verified installers stream into `<state_dir>/updates/<version>/` without auto-executing, package-managed installs (Flatpak, Snap, Homebrew, Nix, Windows Store, and system packages) show update hints instead of standalone downloads, and `DesktopUi` tokens are locked out of changing `manifest_url` (`Admin`-only). Offline or manual CLI verification uses `diskrete-ctl check-release`.
+- **Private-tracker ready:** Supports BitTorrent v1, v2 (BEP 52 Merkle trees), and hybrid swarms over TCP and uTP (BEP 29 LEDBAT), plus MSE/PE stream obfuscation (note: MSE/PE only obfuscates signatures; encryption comes from your VPN or proxy). Strictly enforces `private=1` (BEP 27) by disabling DHT, PEX, LSD, and public trackers and cancelling in-flight DHT lookups. Announces cleanly as `-DK0300-` / `Diskrete/0.3.0`, with an optional Stealth Mode for public swarms. Details and mock transcripts are in [docs/PRIVATE_TRACKER_CONFORMANCE_REPORT.md](docs/PRIVATE_TRACKER_CONFORMANCE_REPORT.md).
+- **Works with `*arr`, `cross-seed`, and `autobrr`:** Opt-in qBittorrent Web API v2 adapter (`enable_qbt_compat = false` by default) for Sonarr, Radarr, Lidarr, Readarr, Prowlarr, `cross-seed`, and `autobrr` under the `ArrAutomation` scope, with upload-only `.torrent` intake, isolated `SID=` cookies, per-tracker domain policies, passkey redaction, and sibling-safe delete guards.
+- **Hardlink-safe file management:** Tracks OS file identities (`diskrete-ctl cluster {inspect, relocate}`) to preserve hardlinks when moving torrents on the same volume, stream SHA-256-verified copies across volumes, and warn before deleting files still shared by cross-seeded siblings (`409 Conflict` sibling-safe delete guard with `unlink_torrent_only` vs `DesktopUi`/`Admin`-only `delete_entire_cluster`; see [ADR 0002](docs/adr/0002-cross-os-hardlink-cluster-safety.md)).
+- **Lifecycle rules and safe orphan cleanup:** Auto-pause when free disk space drops below a low watermark (with resume hysteresis), auto-tag torrents whose trackers return unregistered errors without auto-deleting data, and run dry-run orphan scans before two-step sweeps bound to a deterministic SHA-256 confirmation token (`move_to_quarantine` by default; see [ADR 0001](docs/adr/0001-orphan-sweep-confirmation-token.md)).
+- **Automation, torrent creation, and webhooks:** Categories, tags, Auto-TMM, atomic watch folders, XXE-safe RSS auto-download rules, weekly speed schedules, argv-only no-shell external hooks, streaming `v1`/`v2`/`hybrid` `.torrent` creation (`diskrete-ctl publish`, API, or UI), batch tracker/passkey editing with redacted dry-run previews, and compartment-routed webhooks (`Jellyfin`, `Emby`, `Plex`, `Ntfy`, `Gotify`, `Apprise`, `GenericJson`).
+- **Headless daemon, Docker, and remote control:** Run `diskreted` and `diskrete-ctl` headless with the hardened [`systemd` unit](packaging/systemd/diskreted.service), distroless [`Dockerfile.diskreted`](packaging/docker/Dockerfile.diskreted), and secret-free `diskrete.toml` + `diskrete-ctl init` (`--webhook-secret`, `CREDENTIALS_DIRECTORY`, or write-only `Admin` vault API). Optionally enable the LAN HTTPS web UI and Phone Remote PWA with live-reloaded ECDSA P-256 TLS, Dual-QR / one-time QR pairing, Argon2id auth, six RBAC scopes (`ReadOnly`, `StreamOnly`, `StandardRemote`, `ArrAutomation`, `DesktopUi`, `Admin`), and HTTP `Range` media streaming.
+- **Light on resources at scale:** Measured on `v0.3.0` (`--release`) on WSL2 Linux at 10,000 seeding torrents: `158.74 MiB` engine RSS (`25.19 MiB` at 1,000 seeds, `136` open FDs, `0.0093%` idle CPU), `164.91 MiB` RSS and `0.0199%` idle CPU with `bt-api` active (`http_get_p99 = 4.88 ms`, `delta_sync_p99 = 0.063 ms`), and a `16.00 MiB` write-cache burst cap. Full Linux and Windows numbers are in [docs/benchmarks/v0.3-scale-report.md](docs/benchmarks/v0.3-scale-report.md).
 
 ---
 
-## Daemon, Automation & Remote Access
+## Security Architecture at a Glance
 
-- Run `diskreted` and `diskrete-ctl` headless on servers or containers using [`packaging/systemd/diskreted.service`](packaging/systemd/diskreted.service) and the distroless [`packaging/docker/Dockerfile.diskreted`](packaging/docker/Dockerfile.diskreted).
-- Configure instances declaratively with secret-free `diskrete.toml` and `diskrete-ctl init` (`--webhook-secret <key>=<file>`, `CREDENTIALS_DIRECTORY`, or the write-only `Admin` vault API), live custom PEM TLS reload, and Dual-QR `OverlayAuthority` pairing.
-- Organize swarms with categories, tags, Auto-TMM, atomic watch folders, XXE-safe RSS auto-download rules, persisted weekly bandwidth schedules, argv-only no-shell external hooks, and compartment-routed webhooks (`Jellyfin`, `Emby`, `Plex`, `Ntfy`, `Gotify`, `Apprise`, `GenericJson`).
-- Enable the opt-in qBittorrent Web API v2 adapter (`enable_qbt_compat = false` by default) for Sonarr, Radarr, Lidarr, Readarr, Prowlarr, `cross-seed`, and `autobrr` under the `ArrAutomation` scope, with upload-only `.torrent` intake (anti-SSRF), isolated `SID=` cookies, per-tracker domain policy auto-application, passkey redaction, and sibling-safe delete guards.
-- Create streaming `v1`, BEP 52 `v2`, and `hybrid` `.torrent` files via `diskrete-ctl publish`, the REST API, or the UI modal (with OS/partial-artifact exclusions and symlink refusal), and manage batch tracker/passkey edits with redacted dry-run previews and per-tracker domain policies.
-- Serve the opt-in LAN HTTPS web UI and Phone Remote PWA using a vault-persisted or live-reloaded ECDSA P-256 certificate (stable SHA-256 SPKI pin), one-time QR pairing, Argon2id auth, six RBAC scopes (`ReadOnly`, `StreamOnly`, `StandardRemote`, `ArrAutomation`, `DesktopUi`, `Admin`), and RFC 9110 HTTP `Range` streaming directly from verified swarm pieces.
-
----
-
-## Scale
-
-Measured on `v0.3.0` (`--release`) on WSL2 Linux at 10,000 seeding torrents:
-
-- `158.74 MiB` engine RSS (`25.19 MiB` at 1,000 seeds, `136` open FDs, `0.0093%` idle CPU)
-- `164.91 MiB` RSS and `0.0199%` idle CPU with `bt-api` active (`http_get_p99 = 4.88 ms`, `delta_sync_p99 = 0.063 ms`)
-- `16.00 MiB` write-cache burst cap, `Arc` copy-on-write storage layouts, and chunked WebSocket delta sync
-
-Full measurements and native Windows numbers are in [docs/benchmarks/v0.3-scale-report.md](docs/benchmarks/v0.3-scale-report.md).
+- **Compartment-bound networking and DNS:** Supports `vpn_interface`, `socks5_proxy`, or explicit `clearnet`, with compartment-bound DNS (`interface_dns_only`, `proxy_remote_only`, `bound_doh`, or `bound_dot`) and no fallback to OS stub resolvers. Workspace `clippy.toml` lints forbid `std::net` and `tokio::net` sockets and DNS lookups outside `crates/bt-net/`. `i2p_sam` is a fail-closed placeholder in `0.3.x`.
+- **Privilege-separated workers and local IPC:** `diskrete-desktop` and `diskrete-ctl` talk to `diskreted` over owner-only local IPC (`0600` Unix domain sockets or owner-ACL Windows Named Pipes). The WebView host holds no torrent or tracker sockets.
+- **OS enforcement tiers:** Reports `enforced`, `best_effort`, or `degraded`. On Linux, `enforced` runs inside an isolated `ip netns` containing only `lo` and the VPN interface; on Windows, `tools/diskrete-wfp-helper` installs persistent WFP App-ID block filters tied to the active VPN LUID and engine executable.
+- **Handle-pinned filesystem confinement:** File I/O refuses write-mode hardlinks (`nlink > 1`) and symlink or NTFS reparse-point escapes.
+- **Manual release checks:** Offline or scripted verification runs through `diskrete-ctl check-release`, and `DesktopUi` tokens cannot change custom `manifest_url` settings (`Admin`-only).
 
 ---
 

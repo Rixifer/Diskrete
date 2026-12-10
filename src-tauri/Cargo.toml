@@ -6,7 +6,7 @@ rust-version = "1.100"
 license = "MPL-2.0"
 repository = "https://github.com/Rixifer/Diskrete"
 publish = false
-description = "Privacy-first desktop shell for Diskrete backed by owner-only local IPC and bt-app"
+description = "Desktop app for the Diskrete BitTorrent client"
 
 # Intentionally excluded from the root engine Cargo workspace so desktop WebView
 # transitive crates remain completely decoupled from headless daemon/CLI builds.

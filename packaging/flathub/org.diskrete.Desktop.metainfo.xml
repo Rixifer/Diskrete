@@ -4,26 +4,25 @@
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>MPL-2.0</project_license>
   <name>Diskrete</name>
-  <summary>BitTorrent client with fail-closed VPN and SOCKS5 compartments</summary>
+  <summary>Easy-to-use BitTorrent client with automatic VPN leak protection</summary>
   <description>
     <p>
-      Diskrete is a BitTorrent client written in Rust with a desktop shell,
-      headless daemon, and CLI built around fail-closed network compartments.
-      Peer, tracker, and DNS traffic stays pinned to the configured VPN
-      interface or SOCKS5 proxy and stops if that route drops instead of
-      falling back to clearnet.
+      Diskrete is a BitTorrent client designed to be simple to use and
+      protective by default. Pick your VPN or SOCKS5 proxy once, and Diskrete
+      keeps your downloads, trackers, and DNS lookups locked to it
+      automatically. If your VPN drops, transfers stop instead of leaking over
+      your regular connection.
     </p>
     <p>
-      Engine, tracker, DNS, and disk I/O run in a privilege-separated daemon
-      behind owner-only local IPC. Startup makes no telemetry or update
-      requests; release update checks are opt-in and verify Ed25519
-      signatures and SHA-256 digests over the active compartment.
+      There is no telemetry, no analytics, and no surprise background traffic.
+      Release update checks stay off unless you opt in, and verify Ed25519
+      signatures and SHA-256 checksums through your active VPN or proxy.
     </p>
     <ul>
-      <li>Fail-closed VPN interface and SOCKS5 compartments with compartment-bound DNS</li>
-      <li>BitTorrent v1, v2 (BEP 52), hybrid swarms, and BEP 27 private-tracker isolation</li>
-      <li>Handle-pinned filesystem confinement, link-preserving cluster moves, and orphan sweeps</li>
-      <li>Opt-in LAN HTTPS web UI, Phone Remote PWA, and qBittorrent Web API v2 adapter</li>
+      <li>Automatic VPN and SOCKS5 leak protection with a built-in leak self-test</li>
+      <li>BitTorrent v1, v2, and hybrid support with strict private-tracker isolation</li>
+      <li>Safe file handling, hardlink-safe moving and deleting, and dry-run orphan cleanup</li>
+      <li>Optional remote web UI, Phone Remote PWA, headless daemon, and qBittorrent API compatibility for *arr tools</li>
     </ul>
   </description>
   <launchable type="desktop-id">org.diskrete.Desktop.desktop</launchable>
@@ -50,13 +49,12 @@
     <release version="0.3.0" date="2026-12-09">
       <description>
         <p>
-          Initial 0.3.0 public release of Diskrete, including fail-closed VPN
-          and SOCKS5 network compartments, BEP 27 private-tracker isolation,
-          privilege-separated daemon workers, opt-in Ed25519-verified release
-          updates, opt-in qBittorrent Web API v2 compatibility, compartment-routed
-          webhooks, declarative configuration, streaming .torrent creation,
-          lifecycle and token-bound orphan sweeps, cross-OS hardlink cluster
-          safety, and offline Ed25519 release signing.
+          First public release of Diskrete (0.3.0), featuring automatic VPN and
+          SOCKS5 leak protection, strict private-tracker support, hardlink-safe
+          file moving and deleting, safe orphan cleanup, torrent creation,
+          automation webhooks, optional qBittorrent API compatibility for *arr
+          tools, optional LAN web and Phone Remote access, and opt-in signed
+          release updates.
         </p>
       </description>
     </release>

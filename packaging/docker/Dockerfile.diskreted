@@ -66,7 +66,7 @@ RUN RUST_TARGET="$(cat /tmp/rust_target)" \
 FROM gcr.io/distroless/static-debian12:nonroot
 
 LABEL org.opencontainers.image.title="Diskrete diskreted" \
-      org.opencontainers.image.description="Privacy-first BitTorrent daemon with fail-closed network compartments and owner-only Local IPC" \
+      org.opencontainers.image.description="Headless daemon for the Diskrete BitTorrent client with automatic VPN leak protection and owner-only local IPC" \
       org.opencontainers.image.source="https://github.com/Rixifer/Diskrete"
 
 COPY --from=builder --chown=0:0 /stage/usr/local/bin/diskreted /usr/local/bin/diskreted

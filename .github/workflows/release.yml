@@ -200,7 +200,10 @@ jobs:
           $ws = $env:GITHUB_WORKSPACE
           $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$env:USERPROFILE\.cargo" }
           $env:RUSTFLAGS = "--remap-path-prefix=$ws=/src --remap-path-prefix=$cargoHome=/cargo"
-          cargo tauri build --config src-tauri/tauri.conf.json --bundles msi,nsis -- --locked --offline
+          New-Item -ItemType Directory -Force -Path src-tauri/bin | Out-Null
+          Copy-Item target/release/diskreted.exe src-tauri/bin/diskreted-x86_64-pc-windows-msvc.exe
+          Copy-Item target/release/diskrete-ctl.exe src-tauri/bin/diskrete-ctl-x86_64-pc-windows-msvc.exe
+          cargo tauri build --config src-tauri/tauri.release.conf.json --bundles msi,nsis -- --locked --offline
           Get-ChildItem -Path src-tauri/target/release/bundle -Recurse -Include *.msi,*.exe | ForEach-Object {
             Copy-Item $_.FullName dist-win/
           }
@@ -217,6 +220,8 @@ jobs:
           $msixVer = "${baseVer}.0"
           $msixDir = New-Item -ItemType Directory -Force -Path dist-win/msix-stage
           Copy-Item src-tauri/target/release/diskrete-desktop.exe "$msixDir/"
+          Copy-Item target/release/diskreted.exe "$msixDir/"
+          Copy-Item target/release/diskrete-ctl.exe "$msixDir/"
           New-Item -ItemType Directory -Force -Path "$msixDir/Assets" | Out-Null
           Copy-Item src-tauri/icons/icon.png "$msixDir/Assets/StoreLogo.png"
           Copy-Item src-tauri/icons/icon.png "$msixDir/Assets/Square44x44Logo.png"
@@ -238,7 +243,7 @@ jobs:
             <Resources><Resource Language="en-us" /></Resources>
             <Applications>
               <Application Id="Diskrete" Executable="diskrete-desktop.exe" EntryPoint="Windows.FullTrustApplication">
-                <uap:VisualElements DisplayName="Diskrete" Description="Privacy-first BitTorrent client"
+                <uap:VisualElements DisplayName="Diskrete" Description="Easy-to-use BitTorrent client with automatic VPN leak protection"
                   BackgroundColor="transparent" Square150x150Logo="Assets\Square150x150Logo.png"
                   Square44x44Logo="Assets\Square44x44Logo.png" />
               </Application>
@@ -314,6 +319,13 @@ jobs:
           chmod 0755 dist-macos/univ/diskreted dist-macos/univ/diskrete-ctl
           TAG="${RELEASE_TAG}"
           tar -C dist-macos/univ -cf - diskreted diskrete-ctl | gzip -n > "dist-macos/diskrete-${TAG}-universal-apple-darwin.tar.gz"
+          mkdir -p src-tauri/bin
+          install -m 0755 target/x86_64-apple-darwin/release/diskreted src-tauri/bin/diskreted-x86_64-apple-darwin
+          install -m 0755 target/aarch64-apple-darwin/release/diskreted src-tauri/bin/diskreted-aarch64-apple-darwin
+          install -m 0755 dist-macos/univ/diskreted src-tauri/bin/diskreted-universal-apple-darwin
+          install -m 0755 target/x86_64-apple-darwin/release/diskrete-ctl src-tauri/bin/diskrete-ctl-x86_64-apple-darwin
+          install -m 0755 target/aarch64-apple-darwin/release/diskrete-ctl src-tauri/bin/diskrete-ctl-aarch64-apple-darwin
+          install -m 0755 dist-macos/univ/diskrete-ctl src-tauri/bin/diskrete-ctl-universal-apple-darwin
           rm -rf dist-macos/univ
       # `cargo tauri build` runs the `beforeBuildCommand` (`pnpm --dir ../ui build`), which needs
       # `ui/node_modules`; the downloaded `ui-dist` artifact does not contain it.
@@ -326,7 +338,7 @@ jobs:
         run: |
           CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
           export RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=/src --remap-path-prefix=$CARGO_HOME_DIR=/cargo"
-          cargo tauri build --config src-tauri/tauri.conf.json --target universal-apple-darwin --bundles dmg -- --locked --offline
+          cargo tauri build --config src-tauri/tauri.release.conf.json --target universal-apple-darwin --bundles dmg -- --locked --offline
           find src-tauri/target/universal-apple-darwin/release/bundle -name "*.dmg" -exec cp {} dist-macos/ \;
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -389,11 +401,14 @@ jobs:
           rustup target add "${RUST_TARGET}"
           rustup show
       - name: Install Tauri CLI v2
+        if: matrix.arch == 'x86_64'
         run: cargo install tauri-cli --version "^2" --locked
       - name: Fetch locked dependencies for offline Linux build
         run: |
           cargo fetch --locked --target "${{ matrix.target }}"
-          cargo fetch --manifest-path src-tauri/Cargo.toml --locked --target "${{ matrix.target }}"
+          if [ "${{ matrix.arch }}" = "x86_64" ]; then
+            cargo fetch --manifest-path src-tauri/Cargo.toml --locked --target "${{ matrix.target }}"
+          fi
       - name: Build deterministic Linux diskreted/diskrete-ctl & systemd bundle (${{ matrix.arch }})
         env:
           SOURCE_DATE_EPOCH: ${{ needs.prep-metadata.outputs.source_date_epoch }}
@@ -408,6 +423,7 @@ jobs:
           export CFLAGS="-ffile-prefix-map=$GITHUB_WORKSPACE=/src -ffile-prefix-map=$CARGO_HOME_DIR=/cargo"
           if [ "${{ matrix.target }}" = "aarch64-unknown-linux-gnu" ]; then
             export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
+            export AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar
             export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
           fi
           cargo build --locked --offline --release --target "${{ matrix.target }}" -p bt-app --bins
@@ -440,10 +456,15 @@ jobs:
         env:
           SOURCE_DATE_EPOCH: ${{ needs.prep-metadata.outputs.source_date_epoch }}
           DISKRETE_PINNED_RELEASE_PUBKEY_HEX: ${{ vars.RELEASE_SIGNING_PUBLIC_KEY_HEX }}
+          NO_STRIP: "true"
+          APPIMAGE_EXTRACT_AND_RUN: "1"
         run: |
           CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
           export RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=/src --remap-path-prefix=$CARGO_HOME_DIR=/cargo"
-          cargo tauri build --config src-tauri/tauri.conf.json --target "${{ matrix.target }}" --bundles deb,rpm,appimage -- --locked --offline
+          mkdir -p src-tauri/bin
+          install -m 0755 "target/${{ matrix.target }}/release/diskreted" "src-tauri/bin/diskreted-${{ matrix.target }}"
+          install -m 0755 "target/${{ matrix.target }}/release/diskrete-ctl" "src-tauri/bin/diskrete-ctl-${{ matrix.target }}"
+          cargo tauri build --config src-tauri/tauri.release.conf.json --target "${{ matrix.target }}" --bundles deb,rpm,appimage -- --locked --offline
           find "src-tauri/target/${{ matrix.target }}/release/bundle" -type f \( -name "*.deb" -o -name "*.rpm" -o -name "*.AppImage" \) -exec cp {} dist-linux/ \;
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
