@@ -2,7 +2,7 @@
 
 Diskrete is a fast, easy-to-use BitTorrent client that protects your privacy by default without getting in your way. Pick your VPN or proxy once, and Diskrete keeps your downloads, trackers, and DNS traffic locked to it automatically. If your VPN drops, transfers stop instead of falling back to your regular connection.
 
-It is actively tested for everyday desktop use on Windows and headless server deployments on Linux (with experimental preview desktop builds for Linux and macOS), while still giving power users, private-tracker members, and homelab runners the automation, compatibility, and fine-grained controls they expect.
+It is actively tested for everyday desktop use on Windows and headless server deployments on Linux (with experimental preview desktop builds for Linux), while still giving power users, private-tracker members, and homelab runners the automation, compatibility, and fine-grained controls they expect.
 
 ## Platform Support
 
@@ -11,7 +11,7 @@ It is actively tested for everyday desktop use on Windows and headless server de
 | Windows Desktop (`.exe` installer) | Supported | Tested live on Windows and in CI (unsigned; click **More info** -> **Run anyway** on SmartScreen). |
 | Linux Headless / Server (`diskreted`, `diskrete-ctl`, Docker, `systemd`) | Supported | Verified in Linux CI with `ip netns` zero-leak proof, Miri checks, and reproducible builds. |
 | Linux Desktop (`.deb`, `.rpm`, `.AppImage`) | Experimental preview | Packages smoke-tested in CI; desktop GUI not yet verified across distros and Wayland setups. |
-| macOS Desktop (Universal `.dmg`) | Experimental preview | Unsigned; Rust core and packaged CLI smoke-tested on Apple Silicon CI, not yet tested on a real Mac desktop. |
+| macOS | Paused | Temporarily unsupported until dedicated Mac hardware is available for proper testing and signing. |
 
 ---
 
@@ -19,7 +19,7 @@ It is actively tested for everyday desktop use on Windows and headless server de
 
 - **Automatic VPN and proxy leak protection:** Bind Diskrete to your VPN interface or SOCKS5 proxy once. Peer traffic, tracker announces, DNS lookups, RSS feeds, webhooks, and update checks all stay inside that route and pause immediately if it drops. A built-in leak self-test lets you verify your setup right from the app. Clearnet mode is available if you choose it explicitly.
 - **No tracking or surprise background traffic:** Diskrete sends zero telemetry or analytics, never checks for updates unless you turn updates on, and opens no local network ports by default.
-- **Safe downloads and file handling:** Blocks path traversal, symlink escapes, and sketchy double-extension filenames, and applies standard OS download markers (Windows Mark-of-the-Web `ZoneId=3` and macOS quarantine) without recording source URLs.
+- **Safe downloads and file handling:** Blocks path traversal, symlink escapes, and sketchy double-extension filenames, and applies standard Windows Mark-of-the-Web (`ZoneId=3`) download markers without recording source URLs.
 - **Desktop app with tray and streaming:** Native desktop app (`diskrete-desktop`) with system tray controls, magnet and `.torrent` file associations, a clean settings UI, and built-in sequential playback so you can watch or listen while files finish.
 - **Opt-in verified updates:** Update checks start turned off (`auto_check_enabled = false`). When enabled (configurable from `6` to `168` hours, or run manually), Diskrete fetches signed releases over HTTPS through your active VPN or proxy, verifies the Ed25519 signature (`DISKRETE_PINNED_RELEASE_PUBKEY_HEX`), SHA-256 digest, and anti-rollback sequence number, and saves the verified installer under `<state_dir>/updates/<version>/` without auto-running it. Package-managed installs (Flatpak, Snap, Homebrew, Nix, Windows Store, and system packages) show the right update command instead.
 
@@ -81,7 +81,7 @@ cargo build --release -p bt-app --bins
 ./target/release/diskrete-ctl status
 ```
 
-Diskrete wraps its encrypted vault key automatically using native OS keystores: Windows DPAPI, macOS Keychain, and Linux Secret Service (pure-Rust D-Bus). On headless Linux or macOS setups without a desktop keyring daemon, supply a passphrase file via `--vault-passphrase-file <path>` (`DISKRETE_VAULT_PASSPHRASE_FILE`) or systemd `LoadCredential=diskrete_vault_passphrase:...` (configured in [`packaging/systemd/diskreted.service`](packaging/systemd/diskreted.service)), or set `DISKRETE_ALLOW_UNPROTECTED_VAULT=1` explicitly for disposable local test setups.
+Diskrete wraps its encrypted vault key automatically using native OS keystores on supported desktop platforms: Windows DPAPI and Linux Secret Service (pure-Rust D-Bus). On headless Linux setups without a desktop keyring daemon, supply a passphrase file via `--vault-passphrase-file <path>` (`DISKRETE_VAULT_PASSPHRASE_FILE`) or systemd `LoadCredential=diskrete_vault_passphrase:...` (configured in [`packaging/systemd/diskreted.service`](packaging/systemd/diskreted.service)), or set `DISKRETE_ALLOW_UNPROTECTED_VAULT=1` explicitly for disposable local test setups.
 
 ---
 

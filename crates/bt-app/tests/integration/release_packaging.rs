@@ -207,11 +207,11 @@ fn dockerfile_and_dockerignore_enforce_minimal_distroless_and_zero_tcp_exposure(
 fn ci_and_release_workflows_include_cross_platform_reproducibility_and_sbom_verification() {
     let ci = read_repo_file(".github/workflows/ci.yml");
     for needle in [
-        "[ubuntu-latest, windows-latest, macos-latest]",
+        "[ubuntu-latest, windows-latest]",
         "pnpm --dir ui check",
         "smoke:webkit",
         "tauri-cross-os",
-        "[windows-latest, macos-latest]",
+        "[windows-latest]",
         "cargo check --manifest-path src-tauri/Cargo.toml --locked",
         "run_netns_leak_test.sh",
         "cargo-deny-action",
@@ -230,12 +230,6 @@ fn ci_and_release_workflows_include_cross_platform_reproducibility_and_sbom_veri
         "diskrete-ctl.exe",
         "diskrete.iss",
         "ISCC_PATH",
-        "x86_64-apple-darwin",
-        "aarch64-apple-darwin",
-        "lipo",
-        "lipo -archs",
-        "hdiutil attach",
-        "dmg",
         "x86_64-unknown-linux-gnu",
         "aarch64-unknown-linux-gnu",
         "deb",

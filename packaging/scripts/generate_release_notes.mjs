@@ -184,11 +184,6 @@ function classifyArtifacts(files) {
       match: (f) => f.filename.toLowerCase().endsWith("-setup.exe") || f.filename.toLowerCase().endsWith(".exe"),
     },
     {
-      platform: "macOS (Apple Silicon & Intel)",
-      notes: "Experimental preview (universal app bundle, not yet hardware-tested)",
-      match: (f) => f.filename.toLowerCase().endsWith(".dmg"),
-    },
-    {
       platform: "Linux (Ubuntu / Debian)",
       notes: "Experimental preview (APT / dpkg package, x86_64)",
       match: (f) => f.filename.toLowerCase().endsWith(".deb"),
@@ -272,7 +267,7 @@ function buildReleaseNotes(opts) {
   lines.push("");
 
   lines.push(
-    "> **First-time install note (Windows & macOS):** Diskrete is an independent open-source project and does not yet use a paid commercial signing certificate, so your OS may warn on first launch. On **Windows**, click **More info** -> **Run anyway**. On **macOS**, right-click `Diskrete.app` -> **Open** (or allow it under **System Settings > Privacy & Security**; if macOS reports an unsigned app as damaged, run `xattr -cr /Applications/Diskrete.app`)."
+    "> **First-time install note (Windows):** Diskrete is an independent open-source project and does not yet use a paid commercial signing certificate, so Windows SmartScreen may warn on first launch. Click **More info** -> **Run anyway** to install."
   );
   lines.push("");
 
