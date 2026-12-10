@@ -19,7 +19,7 @@ members = [
 exclude = ["fuzz", "src-tauri"]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 rust-version = "1.100"
 license = "MPL-2.0"
@@ -37,19 +37,19 @@ regex = "1.11"
 unicode-normalization = "0.1"
 ed25519-dalek = "3"
 
-bt-bencode = { version = "0.3.0", path = "crates/bt-bencode" }
-bt-metainfo = { version = "0.3.0", path = "crates/bt-metainfo" }
-bt-wire = { version = "0.3.0", path = "crates/bt-wire" }
-bt-utp = { version = "0.3.0", path = "crates/bt-utp" }
-bt-dht = { version = "0.3.0", path = "crates/bt-dht" }
-bt-tracker = { version = "0.3.0", path = "crates/bt-tracker" }
-bt-sys = { version = "0.3.0", path = "crates/bt-sys" }
-bt-net = { version = "0.3.0", path = "crates/bt-net" }
-bt-disk = { version = "0.3.0", path = "crates/bt-disk" }
-bt-state = { version = "0.3.0", path = "crates/bt-state" }
-bt-core = { version = "0.3.0", path = "crates/bt-core" }
-bt-api = { version = "0.3.0", path = "crates/bt-api" }
-bt-sim = { version = "0.3.0", path = "crates/bt-sim" }
+bt-bencode = { version = "0.3.1", path = "crates/bt-bencode" }
+bt-metainfo = { version = "0.3.1", path = "crates/bt-metainfo" }
+bt-wire = { version = "0.3.1", path = "crates/bt-wire" }
+bt-utp = { version = "0.3.1", path = "crates/bt-utp" }
+bt-dht = { version = "0.3.1", path = "crates/bt-dht" }
+bt-tracker = { version = "0.3.1", path = "crates/bt-tracker" }
+bt-sys = { version = "0.3.1", path = "crates/bt-sys" }
+bt-net = { version = "0.3.1", path = "crates/bt-net" }
+bt-disk = { version = "0.3.1", path = "crates/bt-disk" }
+bt-state = { version = "0.3.1", path = "crates/bt-state" }
+bt-core = { version = "0.3.1", path = "crates/bt-core" }
+bt-api = { version = "0.3.1", path = "crates/bt-api" }
+bt-sim = { version = "0.3.1", path = "crates/bt-sim" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

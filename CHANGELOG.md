@@ -4,6 +4,27 @@ Notable changes to Diskrete are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-10
+
+### Transfer Engine & Rate Smoothing
+
+- Improved clearnet download throughput, faster swarm peer discovery and tracker ramp-up, and stall recovery across active swarms.
+- Smoothed live download/upload rate and ETA readouts to 1 Hz updates to eliminate erratic UI jumps.
+
+### Desktop UI, WebSocket & Accessibility
+
+- Fixed an RFC 6455 `WS_GUID` typo in `crates/bt-api/src/ws.rs` that broke `/api/v1/ws` browser handshakes, and covered it with the RFC 6455 known-answer test vector.
+- Fixed the `<dialog>` backdrop-click lifecycle race in `ModalDialog`, early `Escape` key dismissal in `CommandPalette`, responsive table/mobile column clipping, wrapped chip separators, update metadata alignment, and Migration Wizard header spacing.
+- Improved Daylight theme contrast across alert banners, status pills, and badges.
+- Added full mock-API (`pnpm --dir ui audit:ui`) and live-daemon (`pnpm --dir ui audit:live`) Playwright QA suites.
+
+### Installers & Release Packaging
+
+- Branded the Windows NSIS installer with the Diskrete `.ico` and custom 24-bit header and sidebar artwork, and configured `updater.rs` to prefer `.exe` over `.msi` on Windows.
+- Streamlined release downloads to one installer each for Windows (`.exe`) and macOS (`.dmg`), plus Linux desktop packages (`.AppImage`, `.deb`, `.rpm`) and headless server archives (`.tar.gz` including the `systemd` unit).
+- Generated structured release notes with a direct download table, SHA-256 verification commands, and SmartScreen/Gatekeeper first-run guidance (`packaging/scripts/generate_release_notes.mjs`).
+- Updated `0.3.1` protocol identity strings (`-DK0301-`, `Diskrete/0.3.1`, `"Diskrete 0.3.1"`).
+
 ## [0.3.0] - 2026-12-09
 
 Initial public release of Diskrete (`diskreted`, `diskrete-ctl`, `diskrete-desktop`, and `diskrete-ui`) under `MPL-2.0`.

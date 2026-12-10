@@ -145,7 +145,7 @@ jobs:
           path: ui/dist
 
   build-windows:
-    name: Build Windows (CLI/Daemon + MSI/NSIS/MSIX)
+    name: Build Windows (Branded NSIS Installer)
     needs: [prep-metadata, build-ui-dist]
     if: needs.prep-metadata.outputs.signing_mode != 'offline-publish'
     runs-on: windows-latest
@@ -176,22 +176,16 @@ jobs:
         env:
           SOURCE_DATE_EPOCH: ${{ needs.prep-metadata.outputs.source_date_epoch }}
           DISKRETE_PINNED_RELEASE_PUBKEY_HEX: ${{ vars.RELEASE_SIGNING_PUBLIC_KEY_HEX }}
-          RELEASE_TAG: ${{ needs.prep-metadata.outputs.tag }}
         run: |
           $ws = $env:GITHUB_WORKSPACE
           $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$env:USERPROFILE\.cargo" }
           $env:RUSTFLAGS = "--remap-path-prefix=$ws=/src --remap-path-prefix=$cargoHome=/cargo"
           cargo build --locked --offline --release -p bt-app --bins
-          New-Item -ItemType Directory -Force -Path dist-win/bin | Out-Null
-          Copy-Item target/release/diskreted.exe dist-win/bin/
-          Copy-Item target/release/diskrete-ctl.exe dist-win/bin/
-          $tag = $env:RELEASE_TAG
-          Compress-Archive -Path dist-win/bin/* -DestinationPath "dist-win/diskrete-${tag}-x86_64-pc-windows-msvc.zip" -Force
       # `cargo tauri build` runs the `beforeBuildCommand` (`pnpm --dir ../ui build`), which needs
       # `ui/node_modules`; the downloaded `ui-dist` artifact does not contain it.
       - name: Install locked UI dependencies for the Tauri build
         run: pnpm --dir ui install --frozen-lockfile
-      - name: Build Tauri v2 MSI and NSIS installers
+      - name: Build Tauri v2 NSIS installer
         shell: pwsh
         env:
           SOURCE_DATE_EPOCH: ${{ needs.prep-metadata.outputs.source_date_epoch }}
@@ -203,75 +197,21 @@ jobs:
           New-Item -ItemType Directory -Force -Path src-tauri/bin | Out-Null
           Copy-Item target/release/diskreted.exe src-tauri/bin/diskreted-x86_64-pc-windows-msvc.exe
           Copy-Item target/release/diskrete-ctl.exe src-tauri/bin/diskrete-ctl-x86_64-pc-windows-msvc.exe
-          cargo tauri build --config src-tauri/tauri.release.conf.json --bundles msi,nsis -- --locked --offline
-          Get-ChildItem -Path src-tauri/target/release/bundle -Recurse -Include *.msi,*.exe | ForEach-Object {
-            Copy-Item $_.FullName dist-win/
-          }
-      - name: Package MSIX installer
-        shell: pwsh
-        env:
-          RELEASE_TAG: ${{ needs.prep-metadata.outputs.tag }}
-          RELEASE_VERSION: ${{ needs.prep-metadata.outputs.version }}
-        run: |
-          $tag = $env:RELEASE_TAG
-          $ver = $env:RELEASE_VERSION
-          # Normalize SemVer pre-release suffixes into 4-part numeric MSIX version
-          $baseVer = ($ver -split '-')[0]
-          $msixVer = "${baseVer}.0"
-          $msixDir = New-Item -ItemType Directory -Force -Path dist-win/msix-stage
-          Copy-Item src-tauri/target/release/diskrete-desktop.exe "$msixDir/"
-          Copy-Item target/release/diskreted.exe "$msixDir/"
-          Copy-Item target/release/diskrete-ctl.exe "$msixDir/"
-          New-Item -ItemType Directory -Force -Path "$msixDir/Assets" | Out-Null
-          Copy-Item src-tauri/icons/icon.png "$msixDir/Assets/StoreLogo.png"
-          Copy-Item src-tauri/icons/icon.png "$msixDir/Assets/Square44x44Logo.png"
-          Copy-Item src-tauri/icons/icon.png "$msixDir/Assets/Square150x150Logo.png"
-          @"
-          <?xml version="1.0" encoding="utf-8"?>
-          <Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
-                   xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
-                   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
-                   IgnorableNamespaces="uap rescap">
-            <Identity Name="org.diskrete.desktop" Publisher="CN=Diskrete" Version="$msixVer" ProcessorArchitecture="x64" />
-            <Properties>
-              <DisplayName>Diskrete</DisplayName>
-              <PublisherDisplayName>Diskrete</PublisherDisplayName>
-              <Logo>Assets\StoreLogo.png</Logo>
-            </Properties>
-            <Dependencies>
-              <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26100.0" />
-            </Dependencies>
-            <Resources><Resource Language="en-us" /></Resources>
-            <Applications>
-              <Application Id="Diskrete" Executable="diskrete-desktop.exe" EntryPoint="Windows.FullTrustApplication">
-                <uap:VisualElements DisplayName="Diskrete" Description="Easy-to-use BitTorrent client with automatic VPN leak protection"
-                  BackgroundColor="transparent" Square150x150Logo="Assets\Square150x150Logo.png"
-                  Square44x44Logo="Assets\Square44x44Logo.png" />
-              </Application>
-            </Applications>
-            <Capabilities>
-              <rescap:Capability Name="runFullTrust" />
-            </Capabilities>
-          </Package>
-          "@ | Set-Content -Encoding UTF8 "$msixDir/AppxManifest.xml"
-          $makeappx = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter makeappx.exe |
-            Where-Object { $_.FullName -like '*\x64\makeappx.exe' } |
-            Sort-Object FullName -Descending |
-            Select-Object -First 1
-          if ($makeappx) {
-            & $makeappx.FullName pack /d "$msixDir" /p "dist-win/diskrete-${tag}-x86_64-pc-windows-msvc.msix" /o
-          } else {
-            Write-Error "Windows SDK makeappx.exe not found"
+          cargo tauri build --config src-tauri/tauri.release.conf.json --bundles nsis -- --locked --offline
+          New-Item -ItemType Directory -Force -Path dist-win | Out-Null
+          $nsisFiles = Get-ChildItem -Path src-tauri/target/release/bundle/nsis -Filter *.exe
+          if ($nsisFiles.Count -eq 0) {
+            Write-Error "No NSIS .exe installer was produced"
             exit 1
           }
-          Remove-Item -Recurse -Force dist-win/bin, dist-win/msix-stage
+          $nsisFiles | ForEach-Object { Copy-Item $_.FullName dist-win/ }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-windows
           path: dist-win/*
 
   build-macos:
-    name: Build macOS Universal (lipo CLI/Daemon + Universal DMG)
+    name: Build macOS Universal (DMG)
     needs: [prep-metadata, build-ui-dist]
     if: needs.prep-metadata.outputs.signing_mode != 'offline-publish'
     runs-on: macos-latest
@@ -310,7 +250,6 @@ jobs:
         env:
           SOURCE_DATE_EPOCH: ${{ needs.prep-metadata.outputs.source_date_epoch }}
           DISKRETE_PINNED_RELEASE_PUBKEY_HEX: ${{ vars.RELEASE_SIGNING_PUBLIC_KEY_HEX }}
-          RELEASE_TAG: ${{ needs.prep-metadata.outputs.tag }}
         run: |
           CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
           export RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=/src --remap-path-prefix=$CARGO_HOME_DIR=/cargo"
@@ -324,8 +263,6 @@ jobs:
             target/x86_64-apple-darwin/release/diskrete-ctl \
             target/aarch64-apple-darwin/release/diskrete-ctl
           chmod 0755 dist-macos/univ/diskreted dist-macos/univ/diskrete-ctl
-          TAG="${RELEASE_TAG}"
-          tar -C dist-macos/univ -cf - diskreted diskrete-ctl | gzip -n > "dist-macos/diskrete-${TAG}-universal-apple-darwin.tar.gz"
           mkdir -p src-tauri/bin
           install -m 0755 target/x86_64-apple-darwin/release/diskreted src-tauri/bin/diskreted-x86_64-apple-darwin
           install -m 0755 target/aarch64-apple-darwin/release/diskreted src-tauri/bin/diskreted-aarch64-apple-darwin
@@ -346,7 +283,16 @@ jobs:
           CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
           export RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=/src --remap-path-prefix=$CARGO_HOME_DIR=/cargo"
           cargo tauri build --config src-tauri/tauri.release.conf.json --target universal-apple-darwin --bundles dmg -- --locked --offline
-          find src-tauri/target/universal-apple-darwin/release/bundle -name "*.dmg" -exec cp {} dist-macos/ \;
+          mkdir -p dist-macos
+          DMG_COUNT=0
+          while IFS= read -r dmg; do
+            cp "${dmg}" dist-macos/
+            DMG_COUNT=$((DMG_COUNT + 1))
+          done < <(find src-tauri/target/universal-apple-darwin/release/bundle -name "*.dmg" -type f)
+          if [ "${DMG_COUNT}" -eq 0 ]; then
+            echo "ERROR: no macOS .dmg bundle was produced" >&2
+            exit 1
+          fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-macos
@@ -441,7 +387,6 @@ jobs:
           TAG="${RELEASE_TAG}"
           tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
             -C dist-linux/stage -cf - diskreted diskrete-ctl diskreted.service | gzip -n > "dist-linux/diskrete-${TAG}-${{ matrix.target }}.tar.gz"
-          cp packaging/systemd/diskreted.service "dist-linux/diskreted.service"
           rm -rf dist-linux/stage
       - name: Verify byte-for-byte reproducible Linux binaries (${{ matrix.arch }})
         env:
@@ -508,7 +453,7 @@ jobs:
             .
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: release-container
+          name: container-oci-image
           path: dist-container/*
 
   sbom-sign-and-verify:
@@ -548,16 +493,23 @@ jobs:
         env:
           SOURCE_DATE_EPOCH: ${{ needs.prep-metadata.outputs.source_date_epoch }}
         run: |
+          mkdir -p release-sbom
           node packaging/scripts/generate_sbom_and_checksums.mjs \
             --artifacts-dir release-assets \
-            --out-dir release-assets
+            --out-dir release-sbom
           node packaging/scripts/generate_sbom_and_checksums.mjs \
             --verify \
             --artifacts-dir release-assets \
-            --out-dir release-assets
-          test -f release-assets/sbom-rust.spdx.json
-          test -f release-assets/sbom-ui.spdx.json
-          test -f release-assets/SHA256SUMS
+            --out-dir release-sbom
+          test -f release-sbom/sbom-rust.spdx.json
+          test -f release-sbom/sbom-ui.spdx.json
+          test -f release-sbom/SHA256SUMS
+          cp release-sbom/SHA256SUMS release-assets/SHA256SUMS
+      - name: Upload SPDX 2.3 SBOMs as workflow artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: sbom-spdx-${{ needs.prep-metadata.outputs.tag }}
+          path: release-sbom/sbom-*.spdx.json
       - name: Build & Sign/Stage Ed25519 release-manifest.json
         env:
           SIGNING_MODE: ${{ needs.prep-metadata.outputs.signing_mode }}
@@ -608,6 +560,9 @@ jobs:
           '
           if [ "${SIGNING_MODE}" = "offline-stage" ]; then
             test -s release-assets/release-manifest.json
+            mkdir -p release-unsigned-stage/assets release-unsigned-stage/sbom
+            cp release-assets/* release-unsigned-stage/assets/
+            cp release-sbom/* release-unsigned-stage/sbom/
             echo "OFFLINE-STAGE: release-manifest.json staged for air-gapped signing (run_id=${GITHUB_RUN_ID})."
             echo "Follow docs/RELEASE_SIGNING.md to sign offline and trigger mode=offline-publish."
             exit 0
@@ -639,7 +594,20 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-unsigned-${{ needs.prep-metadata.outputs.tag }}
-          path: release-assets/*
+          path: release-unsigned-stage/*
+      - name: Generate Release Notes
+        if: needs.prep-metadata.outputs.signing_mode == 'ci-secret' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          RELEASE_TAG: ${{ needs.prep-metadata.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.prep-metadata.outputs.version }}
+        run: |
+          node packaging/scripts/generate_release_notes.mjs \
+            --tag "${RELEASE_TAG}" \
+            --version "${RELEASE_VERSION}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --artifacts-dir release-assets \
+            --changelog CHANGELOG.md \
+            --out release-notes.md
       - name: Generate Build Provenance Attestation
         if: needs.prep-metadata.outputs.signing_mode == 'ci-secret' && startsWith(github.ref, 'refs/tags/v')
         uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
@@ -649,8 +617,9 @@ jobs:
         if: needs.prep-metadata.outputs.signing_mode == 'ci-secret' && startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
+          name: Diskrete ${{ needs.prep-metadata.outputs.tag }}
           files: release-assets/*
-          generate_release_notes: true
+          body_path: release-notes.md
 
   publish-offline-signed:
     name: Verify Offline Ed25519 Signature & Publish GitHub Release
@@ -697,38 +666,51 @@ jobs:
           name: release-unsigned-${{ needs.prep-metadata.outputs.tag }}
           run-id: ${{ inputs.stage_run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
-          path: release-assets
+          path: release-stage
       - name: Verify SPDX 2.3 SBOMs & SHA256SUMS
         run: |
           node packaging/scripts/generate_sbom_and_checksums.mjs \
             --verify \
-            --artifacts-dir release-assets \
-            --out-dir release-assets
+            --artifacts-dir release-stage/assets \
+            --out-dir release-stage/sbom
       - name: Verify offline Ed25519 signature against staged manifest & artifacts
         env:
           OFFLINE_SIGNATURE_HEX: ${{ inputs.offline_signature_hex }}
           RELEASE_SIGNING_PUBLIC_KEY_HEX: ${{ vars.RELEASE_SIGNING_PUBLIC_KEY_HEX }}
         run: |
           PUB_HEX="${RELEASE_SIGNING_PUBLIC_KEY_HEX}"
-          printf '%s\n' "$(printf '%s' "${OFFLINE_SIGNATURE_HEX}" | tr '[:upper:]' '[:lower:]')" > release-assets/release-manifest.json.sig
+          printf '%s\n' "$(printf '%s' "${OFFLINE_SIGNATURE_HEX}" | tr '[:upper:]' '[:lower:]')" > release-stage/assets/release-manifest.json.sig
           node packaging/scripts/sign_release_offline.mjs \
             --verify \
-            --manifest release-assets/release-manifest.json \
-            --sig release-assets/release-manifest.json.sig \
+            --manifest release-stage/assets/release-manifest.json \
+            --sig release-stage/assets/release-manifest.json.sig \
             --pubkey-hex "${PUB_HEX}" \
-            --artifacts-dir release-assets
+            --artifacts-dir release-stage/assets
           ./target/release/diskrete-ctl check-release \
-            --manifest-file release-assets/release-manifest.json \
-            --sig-file release-assets/release-manifest.json.sig \
+            --manifest-file release-stage/assets/release-manifest.json \
+            --sig-file release-stage/assets/release-manifest.json.sig \
             --pubkey-hex "${PUB_HEX}" \
             --current-version "0.0.0"
+      - name: Generate Release Notes
+        env:
+          RELEASE_TAG: ${{ needs.prep-metadata.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.prep-metadata.outputs.version }}
+        run: |
+          node packaging/scripts/generate_release_notes.mjs \
+            --tag "${RELEASE_TAG}" \
+            --version "${RELEASE_VERSION}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --artifacts-dir release-stage/assets \
+            --changelog CHANGELOG.md \
+            --out release-notes.md
       - name: Generate Build Provenance Attestation
         uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
         with:
-          subject-path: release-assets/*
+          subject-path: release-stage/assets/*
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
+          name: Diskrete ${{ needs.prep-metadata.outputs.tag }}
           tag_name: ${{ needs.prep-metadata.outputs.tag }}
-          files: release-assets/*
-          generate_release_notes: true
+          files: release-stage/assets/*
+          body_path: release-notes.md

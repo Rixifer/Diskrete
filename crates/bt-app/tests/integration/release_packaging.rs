@@ -225,9 +225,7 @@ fn ci_and_release_workflows_include_cross_platform_reproducibility_and_sbom_veri
         "--remap-path-prefix",
         "diskreted.exe",
         "diskrete-ctl.exe",
-        "msi",
         "nsis",
-        "msix",
         "x86_64-apple-darwin",
         "aarch64-apple-darwin",
         "lipo",
@@ -244,6 +242,8 @@ fn ci_and_release_workflows_include_cross_platform_reproducibility_and_sbom_veri
         "sbom-ui.spdx.json",
         "release-manifest.json",
         "diskrete-ctl check-release",
+        "generate_release_notes.mjs",
+        "body_path",
     ] {
         assert!(rel.contains(needle), "release.yml missing '{needle}'");
     }
@@ -302,9 +302,9 @@ fn ci_and_release_workflows_include_cross_platform_reproducibility_and_sbom_veri
 fn private_tracker_conformance_report_covers_all_required_sections_and_evidence() {
     let report = read_repo_file("docs/PRIVATE_TRACKER_CONFORMANCE_REPORT.md");
     for needle in [
-        "-DK0300-",
-        "Diskrete/0.3.0",
-        "Diskrete 0.3.0",
+        "-DK0301-",
+        "Diskrete/0.3.1",
+        "Diskrete 0.3.1",
         "DK03",
         "HMAC",
         "obfuscation",
@@ -345,6 +345,9 @@ fn private_tracker_conformance_report_covers_all_required_sections_and_evidence(
         "Diskrete/0.1.1",
         "Diskrete 0.1.1",
         "DK01",
+        "-DK0300-",
+        "Diskrete/0.3.0",
+        "Diskrete 0.3.0",
     ] {
         assert!(
             !report.contains(forbidden),
@@ -907,4 +910,86 @@ async fn check_release_hardening_covers_pinned_key_fallback_explicit_compartment
         bad_expiry_err.to_string().contains("expires_at"),
         "unexpected malformed expires_at error: {bad_expiry_err}"
     );
+}
+
+#[test]
+fn tauri_nsis_branding_assets_are_24bit_bmps_and_configured() {
+    let raw_conf = read_repo_file("src-tauri/tauri.conf.json");
+    let conf: serde_json::Value = must(serde_json::from_str(&raw_conf), "parse tauri.conf.json");
+    let nsis = conf
+        .get("bundle")
+        .and_then(|b| b.get("windows"))
+        .and_then(|w| w.get("nsis"))
+        .unwrap_or_else(|| panic!("missing bundle.windows.nsis in src-tauri/tauri.conf.json"));
+
+    let tauri_dir = repo_root().join("src-tauri");
+    for key in [
+        "installerIcon",
+        "uninstallerIcon",
+        "headerImage",
+        "uninstallerHeaderImage",
+        "sidebarImage",
+    ] {
+        let rel = nsis
+            .get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or_else(|| panic!("missing nsis.{key}"));
+        let full = tauri_dir.join(rel);
+        assert!(
+            full.is_file(),
+            "missing NSIS asset {}: {}",
+            key,
+            full.display()
+        );
+    }
+
+    let check_24bit_bmp = |rel: &str, expected_w: i32, expected_h: i32| {
+        let path = tauri_dir.join(rel);
+        let bytes = must(std::fs::read(&path), &format!("read {}", path.display()));
+        assert!(bytes.len() >= 54, "BMP too short: {}", path.display());
+        assert_eq!(bytes.get(0..2), Some(b"BM".as_slice()), "invalid BMP magic");
+        let dib_bytes: [u8; 4] = must(bytes.get(14..18).ok_or("dib"), "dib")
+            .try_into()
+            .unwrap_or([0; 4]);
+        let w_bytes: [u8; 4] = must(bytes.get(18..22).ok_or("w"), "w")
+            .try_into()
+            .unwrap_or([0; 4]);
+        let h_bytes: [u8; 4] = must(bytes.get(22..26).ok_or("h"), "h")
+            .try_into()
+            .unwrap_or([0; 4]);
+        let bpp_bytes: [u8; 2] = must(bytes.get(28..30).ok_or("bpp"), "bpp")
+            .try_into()
+            .unwrap_or([0; 2]);
+        let comp_bytes: [u8; 4] = must(bytes.get(30..34).ok_or("comp"), "comp")
+            .try_into()
+            .unwrap_or([0; 4]);
+        assert_eq!(
+            u32::from_le_bytes(dib_bytes),
+            40,
+            "expected BITMAPINFOHEADER"
+        );
+        assert_eq!(
+            i32::from_le_bytes(w_bytes),
+            expected_w,
+            "width mismatch for {rel}"
+        );
+        assert_eq!(
+            i32::from_le_bytes(h_bytes),
+            expected_h,
+            "height mismatch for {rel}"
+        );
+        assert_eq!(
+            u16::from_le_bytes(bpp_bytes),
+            24,
+            "expected 24-bit RGB BMP for {rel}"
+        );
+        assert_eq!(
+            u32::from_le_bytes(comp_bytes),
+            0,
+            "expected BI_RGB uncompressed BMP for {rel}"
+        );
+    };
+
+    check_24bit_bmp("icons/nsis-header.bmp", 150, 57);
+    check_24bit_bmp("icons/nsis-sidebar.bmp", 164, 314);
 }

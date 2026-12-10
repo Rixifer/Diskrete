@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Diskrete",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "identifier": "org.diskrete.desktop",
   "build": {
     "beforeDevCommand": "pnpm --dir ../ui dev",
@@ -35,6 +35,11 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "publisher": "Diskrete Contributors",
+    "homepage": "https://github.com/Rixifer/Diskrete",
+    "category": "Utility",
+    "copyright": "Copyright (c) 2026 Diskrete Contributors (MPL-2.0)",
+    "license": "MPL-2.0",
     "shortDescription": "Easy-to-use BitTorrent client with automatic VPN leak protection",
     "longDescription": "Diskrete is an easy-to-use BitTorrent client that protects your privacy by default. Bind it to your VPN or proxy once to stop leaks automatically, with no telemetry or surprise background traffic, while still offering full private-tracker support, *arr automation, hardlink-safe file management, headless daemon mode, and optional remote web access for power users.",
     "icon": [
@@ -45,6 +50,17 @@
       "icons/icon.ico",
       "icons/icon.png"
     ],
+    "windows": {
+      "nsis": {
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
+        "headerImage": "icons/nsis-header.bmp",
+        "uninstallerHeaderImage": "icons/nsis-header.bmp",
+        "sidebarImage": "icons/nsis-sidebar.bmp",
+        "installMode": "currentUser",
+        "compression": "lzma"
+      }
+    },
     "fileAssociations": [
       {
         "ext": ["torrent"],

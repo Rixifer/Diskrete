@@ -345,9 +345,9 @@ fn artifact_preference_rank<'a>(target_triple: &str, filename: &'a str) -> (u8, 
     let tier = if lower.ends_with(".spdx.json") || lower.ends_with(".service") {
         90
     } else if target_triple.contains("windows") {
-        if lower.ends_with(".msi") {
+        if lower.ends_with(".exe") {
             0
-        } else if lower.ends_with(".exe") {
+        } else if lower.ends_with(".msi") {
             1
         } else if lower.ends_with(".msix") {
             2
@@ -1882,6 +1882,19 @@ mod tests {
                 .ok()
                 .map(|a| a.filename.as_str()),
             Some("Diskrete_0.4.0_x64_en-US.msi")
+        );
+        let mut win_exe_manifest = manifest.clone();
+        win_exe_manifest.artifacts.push(ReleaseArtifact {
+            target: "x86_64-pc-windows-msvc".to_owned(),
+            filename: "Diskrete_0.4.0_x64-setup.exe".to_owned(),
+            sha256: "1".repeat(64),
+            size_bytes: 250,
+        });
+        assert_eq!(
+            select_platform_artifact(&win_exe_manifest, "x86_64-pc-windows-msvc", None)
+                .ok()
+                .map(|a| a.filename.as_str()),
+            Some("Diskrete_0.4.0_x64-setup.exe")
         );
         assert_eq!(
             select_platform_artifact(&manifest, "aarch64-apple-darwin", None)

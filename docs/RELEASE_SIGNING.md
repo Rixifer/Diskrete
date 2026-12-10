@@ -30,15 +30,15 @@ When `diskrete-ctl check-release --manifest-url <https://...>` runs, an explicit
 
 ```json
 {
-  "version": "0.3.0",
-  "tag": "v0.3.0",
-  "published_at": "2026-12-09T00:00:00Z",
-  "seq": 3,
-  "expires_at": "2027-06-09T00:00:00Z",
+  "version": "0.3.1",
+  "tag": "v0.3.1",
+  "published_at": "2026-12-10T00:00:00Z",
+  "seq": 4,
+  "expires_at": "2027-06-10T00:00:00Z",
   "artifacts": [
     {
       "target": "x86_64-unknown-linux-gnu",
-      "filename": "diskrete-v0.3.0-x86_64-unknown-linux-gnu.tar.gz",
+      "filename": "diskrete-v0.3.1-x86_64-unknown-linux-gnu.tar.gz",
       "sha256": "<64-hex>",
       "size_bytes": 12345678
     }
@@ -82,7 +82,7 @@ Keep an encrypted backup of `release-root.pem` in cold storage. `packaging/scrip
 
 The release workflow (`.github/workflows/release.yml`) supports three modes:
 
-- `offline-stage`: Builds all targets, runs Linux reproducible build verification, generates `sbom-rust.spdx.json`, `sbom-ui.spdx.json`, `SHA256SUMS`, and `release-manifest.json`, and uploads the unsigned bundle (`release-unsigned-<tag>`) without publishing a GitHub Release.
+- `offline-stage`: Builds all targets, runs Linux reproducible build verification, generates `sbom-rust.spdx.json`, `sbom-ui.spdx.json` (uploaded separately as workflow artifacts `sbom-spdx-<tag>` and under `sbom/` in the staged bundle), `SHA256SUMS`, and `release-manifest.json`, and uploads the unsigned bundle (`release-unsigned-<tag>`) without publishing a GitHub Release.
 - `offline-publish`: Downloads the staged bundle from `stage_run_id`, attaches the offline-generated signature, verifies both `sign_release_offline.mjs --verify` and `diskrete-ctl check-release`, creates SLSA build provenance attestations, and publishes the GitHub Release.
 - `ci-secret`: Single-pass signing when `RELEASE_SIGNING_PRIVATE_KEY_HEX` is stored in GitHub Actions Secrets.
 
@@ -93,22 +93,22 @@ The release workflow (`.github/workflows/release.yml`) supports three modes:
 
    ```bash
    mkdir -p ~/diskrete-stage && cd ~/diskrete-stage
-   # Extract release-unsigned-vX.Y.Z.zip into ./release-assets/
+   # Extract release-unsigned-vX.Y.Z.zip into ./ (contains assets/ and sbom/)
    node /path/to/repo/packaging/scripts/generate_sbom_and_checksums.mjs \
      --verify \
-     --artifacts-dir ./release-assets \
-     --out-dir ./release-assets
+     --artifacts-dir ./assets \
+     --out-dir ./sbom
    ```
 
-3. Transfer `release-assets/` to the air-gapped signing host and sign offline:
+3. Transfer `./` to the air-gapped signing host and sign offline:
 
    ```bash
    node /path/to/repo/packaging/scripts/sign_release_offline.mjs \
-     --manifest ./release-assets/release-manifest.json \
+     --manifest ./assets/release-manifest.json \
      --key-file ~/.diskrete-release-keys/release-root.pem \
-     --artifacts-dir ./release-assets \
+     --artifacts-dir ./assets \
      --expected-pubkey-hex "<64-HEX-PINNED-PUBKEY>" \
-     --out-sig ./release-assets/release-manifest.json.sig
+     --out-sig ./assets/release-manifest.json.sig
    ```
 
    This checks manifest bounds and schema, verifies every artifact's size and SHA-256 digest on disk, verifies the private key derives `<64-HEX-PINNED-PUBKEY>`, signs the exact raw manifest bytes, self-verifies the signature, and writes `release-manifest.json.sig`.
@@ -117,10 +117,10 @@ The release workflow (`.github/workflows/release.yml`) supports three modes:
 
    ```bash
    ./diskrete-ctl check-release \
-     --manifest-file ./release-assets/release-manifest.json \
-     --sig-file ./release-assets/release-manifest.json.sig \
+     --manifest-file ./assets/release-manifest.json \
+     --sig-file ./assets/release-manifest.json.sig \
      --pubkey-hex "<64-HEX-PINNED-PUBKEY>" \
-     --artifact-file ./release-assets/diskrete-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz \
+     --artifact-file ./assets/diskrete-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz \
      --current-version "0.0.0"
    ```
 
@@ -153,7 +153,7 @@ sha256sum -c SHA256SUMS
 diskrete-ctl check-release \
   --manifest-file release-manifest.json \
   --sig-file release-manifest.json.sig \
-  --artifact-file diskrete-v0.3.0-x86_64-unknown-linux-gnu.tar.gz
+  --artifact-file diskrete-v0.3.1-x86_64-unknown-linux-gnu.tar.gz
 ```
 
 Or verify over an explicit network compartment (`vpn_interface` or `socks5_proxy`):
@@ -162,9 +162,9 @@ Or verify over an explicit network compartment (`vpn_interface` or `socks5_proxy
 diskrete-ctl check-release \
   --compartment-mode vpn_interface \
   --vpn-interface wg0 \
-  --manifest-url https://github.com/Rixifer/Diskrete/releases/download/v0.3.0/release-manifest.json \
-  --sig-url https://github.com/Rixifer/Diskrete/releases/download/v0.3.0/release-manifest.json.sig \
-  --artifact-file diskrete-v0.3.0-x86_64-unknown-linux-gnu.tar.gz
+  --manifest-url https://github.com/Rixifer/Diskrete/releases/download/v0.3.1/release-manifest.json \
+  --sig-url https://github.com/Rixifer/Diskrete/releases/download/v0.3.1/release-manifest.json.sig \
+  --artifact-file diskrete-v0.3.1-x86_64-unknown-linux-gnu.tar.gz
 ```
 
 ---
