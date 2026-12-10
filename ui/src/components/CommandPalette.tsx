@@ -103,6 +103,11 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      onClose();
+      return;
+    }
     if (entries.length === 0) return;
     if (e.key === "ArrowDown") {
       e.preventDefault();

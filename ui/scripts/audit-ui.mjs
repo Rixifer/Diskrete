@@ -75,6 +75,7 @@ const consoleErrors = [];
 const pageErrors = [];
 const failedRequests = [];
 let allowExpected401 = false;
+let allowExpected409 = false;
 
 try {
   const context = await browser.newContext({
@@ -87,6 +88,7 @@ try {
     if (msg.type() === "error") {
       const text = msg.text();
       if (allowExpected401 && text.includes("401")) return;
+      if (allowExpected409 && text.includes("409")) return;
       consoleErrors.push(text);
     }
   });
@@ -97,6 +99,9 @@ try {
     const status = res.status();
     if (status >= 400) {
       if (allowExpected401 && status === 401 && res.url().endsWith("/api/v1/auth/login")) {
+        return;
+      }
+      if (allowExpected409 && status === 409 && res.url().includes("/api/v1/torrents/")) {
         return;
       }
       failedRequests.push(`${status} ${res.url()}`);
@@ -530,11 +535,31 @@ try {
     const presetBtns = Array.from(document.querySelectorAll(".file-preview-toolbar button"));
     const w0 = presetBtns[0]?.getBoundingClientRect().width ?? 0;
     const w1 = presetBtns[1]?.getBoundingClientRect().width ?? 0;
+    const scrollWrap = document.querySelector(".compact-table-scroll");
+    const scrollRect = scrollWrap?.getBoundingClientRect();
+    const scrollOverflowX = scrollWrap ? scrollWrap.scrollWidth - scrollWrap.clientWidth : 0;
+    const actionsHeader = document.querySelector('.torrent-grid-header .col-actions');
+    const actionsHeaderRect = actionsHeader?.getBoundingClientRect();
+    const actionsVisibleInWrap = Boolean(
+      scrollRect &&
+        actionsHeaderRect &&
+        actionsHeaderRect.left >= scrollRect.left - 1 &&
+        actionsHeaderRect.right <= scrollRect.right + 1,
+    );
+    const groupHeadersClipped = Array.from(document.querySelectorAll(".torrent-group-header")).filter(
+      (g) => {
+        const r = g.getBoundingClientRect();
+        return g.scrollWidth > g.clientWidth + 1 || (scrollRect && r.right > scrollRect.right + 1);
+      },
+    ).length;
     return {
       overflowX: document.documentElement.scrollWidth - window.innerWidth,
       tabCount: tabs.length,
       tabClipped,
       presetWidthDiff: Number(Math.abs(w0 - w1).toFixed(2)),
+      scrollOverflowX,
+      actionsVisibleInWrap,
+      groupHeadersClipped,
     };
   });
 
@@ -542,9 +567,12 @@ try {
     "inspector-ocean-preview-invariants",
     Boolean(
       oceanAudit.overflowX <= 1 &&
-        oceanAudit.tabCount === 4 &&
+        oceanAudit.tabCount === 5 &&
         oceanAudit.tabClipped.length === 0 &&
         oceanAudit.presetWidthDiff <= 1.5 &&
+        oceanAudit.scrollOverflowX <= 1 &&
+        oceanAudit.actionsVisibleInWrap &&
+        oceanAudit.groupHeadersClipped === 0 &&
         safeToast?.includes("Selected"),
     ),
     JSON.stringify({ ...oceanAudit, safeToast }),
@@ -672,7 +700,7 @@ try {
     "settings-privacy-feedback-and-watchdog",
     Boolean(
       summaryTipCount === 0 &&
-        settingsTabsAudit.tabCount === 7 &&
+        settingsTabsAudit.tabCount === 8 &&
         settingsTabsAudit.clipped.length === 0 &&
         (recBtnText?.includes("✓") || Boolean(recToastText)) &&
         fits1440(watchdogBox) &&
@@ -1044,6 +1072,11 @@ try {
     });
     const maxCenterDelta = centers.length > 1 ? Math.max(...centers) - Math.min(...centers) : 0;
     const clippedCells = cells.filter((el) => el.scrollWidth > el.clientWidth + 1).length;
+    const watchdogDotContent = Array.from(
+      document.querySelectorAll(".privacy-watchdog-row:not(.is-sidebar-kv) .watchdog-chip"),
+    )
+      .map((el) => getComputedStyle(el, "::before").content)
+      .filter((c) => c && c !== "none" && c !== '""');
     return {
       overflowX: document.documentElement.scrollWidth - window.innerWidth,
       pillsOut,
@@ -1052,6 +1085,7 @@ try {
       pillsCapsuleWrapped,
       maxCenterDelta: Number(maxCenterDelta.toFixed(2)),
       clippedCells,
+      watchdogDotContent,
     };
   });
   record(
@@ -1061,10 +1095,514 @@ try {
         audit390.pillsOut === 0 &&
         !audit390.pillsCapsuleWrapped &&
         audit390.maxCenterDelta <= 2 &&
-        audit390.clippedCells === 0,
+        audit390.clippedCells === 0 &&
+        audit390.watchdogDotContent.length === 0,
     ),
     JSON.stringify(audit390),
     shot390,
+  );
+
+  // -----------------------------------------------------------------------
+  // 12. Inspector All Tabs + Hardlink Cluster Modals (1440x900)
+  // -----------------------------------------------------------------------
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await postDemoFixture(server.url, "reset");
+  await page.getByTestId("torrent-row-1").waitFor({ state: "visible" });
+  await page.getByTestId("torrent-row-1").click();
+  await page.getByTestId("inspector-panel").waitFor({ state: "visible" });
+  await page.getByTestId("cluster-safety-section").waitFor({ state: "visible" });
+  await page.getByTestId("cluster-sibling-count-badge").waitFor({ state: "visible" });
+  const clusterOverviewShot = await capture(page, "18-inspector-cluster-overview-1440.png");
+
+  // Visit Peers, Trackers (on torrent #3 with unregistered badge), and Pieces tabs
+  await page.getByRole("tab", { name: "Peers" }).click();
+  await page.getByTestId("inspector-encrypted-peers").waitFor({ state: "visible" });
+  await page.getByTestId("torrent-row-3").click();
+  await page.getByRole("tab", { name: /Trackers/i }).click();
+  await page.getByTestId("inspector-trackers-pane").waitFor({ state: "visible" });
+  const trackersTabShot = await capture(page, "18b-inspector-trackers-1440.png");
+  const trackersTabAudit = await page.evaluate(() => {
+    const pane = document.querySelector('[data-testid="inspector-trackers-pane"]');
+    const urlText = document.querySelector('[data-testid="inspector-tracker-url-0"]')?.textContent ?? "";
+    const hasUnregBadge = Boolean(document.querySelector('[data-testid="inspector-unregistered-badge"]'));
+    return {
+      hasPane: Boolean(pane),
+      passkeyRedacted: urlText.includes("<redacted>"),
+      hasUnregBadge,
+      overflowX: document.documentElement.scrollWidth - window.innerWidth,
+    };
+  });
+  await page.getByRole("tab", { name: "Pieces" }).click();
+  await page.waitForTimeout(80);
+  await page.getByRole("tab", { name: "Overview" }).click();
+  await page.getByTestId("torrent-row-1").click();
+  await page.getByTestId("cluster-sibling-count-badge").waitFor({ state: "visible" });
+
+  record(
+    "inspector-all-5-tabs-and-cluster-overview",
+    Boolean(
+      trackersTabAudit.hasPane &&
+        trackersTabAudit.passkeyRedacted &&
+        trackersTabAudit.hasUnregBadge &&
+        trackersTabAudit.overflowX <= 1,
+    ),
+    JSON.stringify(trackersTabAudit),
+    clusterOverviewShot,
+  );
+  void trackersTabShot;
+
+  // Cluster Relocate Modal
+  await page.getByTestId("cluster-relocate-open-btn").click();
+  await page.getByTestId("cluster-relocate-modal").waitFor({ state: "visible" });
+  const relocateShot = await capture(page, "19-cluster-relocate-modal.png");
+  const relocateOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+  await page.getByTestId("cluster-relocate-dest-input").fill("/media/movies");
+  await page.getByTestId("cluster-relocate-submit-btn").click();
+  await page.getByTestId("cluster-relocate-result").waitFor({ state: "visible" });
+  await page.locator('[data-testid="cluster-relocate-modal"] button[aria-label^="Close"]').click();
+
+  // Cluster Delete 409 Conflict Modal
+  allowExpected409 = true;
+  await page.locator('[data-testid="inspector-panel"] button', { hasText: "Delete Files" }).click();
+  await page.getByTestId("cluster-delete-modal").waitFor({ state: "visible" });
+  allowExpected409 = false;
+  const clusterDeleteShot = await capture(page, "20-cluster-delete-409-modal.png");
+  const clusterDeleteAudit = await page.evaluate(() => ({
+    hasModal: Boolean(document.querySelector('[data-testid="cluster-delete-modal"]')),
+    hasDeleteForm: Boolean(document.querySelector('[data-testid="cluster-delete-form"]')),
+    siblingRows: document.querySelectorAll('[data-testid="cluster-delete-siblings"] tbody tr').length,
+    overflowX: document.documentElement.scrollWidth - window.innerWidth,
+  }));
+  await page.getByTestId("cluster-delete-submit-btn").click();
+  await page.getByTestId("cluster-delete-modal").waitFor({ state: "hidden" });
+
+  record(
+    "cluster-relocate-and-delete-409-modals",
+    Boolean(
+      relocateOverflow <= 1 &&
+        clusterDeleteAudit.hasModal &&
+        clusterDeleteAudit.hasDeleteForm &&
+        clusterDeleteAudit.siblingRows >= 1 &&
+        clusterDeleteAudit.overflowX <= 1,
+    ),
+    JSON.stringify({ relocateOverflow, ...clusterDeleteAudit }),
+    clusterDeleteShot,
+  );
+  void relocateShot;
+
+  // Reset demo data before next modals
+  await postDemoFixture(server.url, "reset");
+  await page.getByTestId("torrent-row-1").waitFor({ state: "visible" });
+
+  // -----------------------------------------------------------------------
+  // 13. Create Torrent Modal, Tracker Manager & Command Palette (1440x900)
+  // -----------------------------------------------------------------------
+  await page.getByTestId("open-create-torrent-btn").click();
+  await page.getByTestId("create-torrent-modal").waitFor({ state: "visible" });
+  await page.getByTestId("create-source-path-input").fill("/downloads/DemoRelease");
+  await page.getByTestId("create-trackers-textarea").fill("https://tracker.opentrackr.org/announce");
+  await page.getByTestId("create-start-seeding-checkbox").check();
+  await page.getByTestId("submit-create-torrent-btn").click();
+  await page.getByTestId("create-result-card").waitFor({ state: "visible" });
+  const createShot = await capture(page, "21-create-torrent-modal.png");
+  const createOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+  await page.locator('[data-testid="create-torrent-modal"] button[aria-label^="Close"]').click();
+
+  await page.getByTestId("open-tracker-manager-btn").click();
+  await page.getByTestId("tracker-manager-modal").waitFor({ state: "visible" });
+  await page.getByTestId("tracker-summary-pane").waitFor({ state: "visible" });
+  await page.getByTestId("tracker-tab-batch").click();
+  await page.getByTestId("batch-from-domain-input").fill("tracker.example.org");
+  await page.getByTestId("batch-to-domain-input").fill("tracker.migrated.org");
+  await page.getByTestId("batch-preview-btn").click();
+  await page.getByTestId("batch-preview-report").waitFor({ state: "visible" });
+  const trackerModalShot = await capture(page, "22-tracker-manager-modal.png");
+  await page.getByTestId("tracker-tab-policies").click();
+  await page.getByTestId("tracker-policies-pane").waitFor({ state: "visible" });
+  const trackerPoliciesOverflow = await page.evaluate(
+    () => document.documentElement.scrollWidth - window.innerWidth,
+  );
+  await page.locator('[data-testid="tracker-manager-modal"] button[aria-label^="Close"]').click();
+
+  await page.keyboard.press("Control+k");
+  await page.getByTestId("command-palette-input").waitFor({ state: "visible" });
+  await page.getByTestId("command-palette-input").fill("Orphan");
+  await page.getByTestId("command-option-orphan-sweeper").waitFor({ state: "visible" });
+  const paletteShot = await capture(page, "23-command-palette.png");
+  await page.keyboard.press("Escape");
+
+  record(
+    "create-tracker-manager-and-command-palette",
+    Boolean(createOverflow <= 1 && trackerPoliciesOverflow <= 1),
+    JSON.stringify({ createOverflow, trackerPoliciesOverflow }),
+    trackerModalShot,
+  );
+  void createShot;
+  void paletteShot;
+
+  // -----------------------------------------------------------------------
+  // 14. All 8 Settings Tabs, Orphan Sweeper & Phone Pairing (1440x900)
+  // -----------------------------------------------------------------------
+  await page.getByRole("button", { name: "Settings" }).click();
+  await page.getByTestId("settings-view").waitFor({ state: "visible" });
+
+  await page.getByRole("tab", { name: "Downloads & Save Roots" }).click();
+  await page.waitForTimeout(200);
+  await capture(page, "24-settings-downloads.png");
+
+  await page.getByRole("tab", { name: "Speed & Queue" }).click();
+  await page.getByTestId("bandwidth-schedule-panel").waitFor({ state: "visible" });
+  await page.waitForTimeout(200);
+  await capture(page, "25-settings-speed-schedule.png");
+
+  await page.getByRole("tab", { name: "Remote Access & Pairing" }).click();
+  await page.waitForTimeout(200);
+  await capture(page, "26-settings-remote-pairing.png");
+
+  // Phone Pairing Modal from Diagnostics/Pairing button
+  await page.getByTestId("open-phone-qr-btn").click();
+  await page.getByTestId("generate-qr-btn").click();
+  await page.getByTestId("qr-ticket-box").waitFor({ state: "visible" });
+  await capture(page, "32-phone-pairing-modal.png");
+  await page.locator('.modal-card button[aria-label^="Close"]').first().click();
+
+  // Automation + Lifecycle + Orphan Sweeper
+  await page.getByRole("tab", { name: "Automation" }).click();
+  await page.getByTestId("lifecycle-settings-section").waitFor({ state: "visible" });
+  await page.waitForTimeout(200);
+  await capture(page, "27-settings-automation-lifecycle.png");
+
+  await page.getByTestId("open-orphan-sweeper-btn").click();
+  await page.getByTestId("orphan-scan-btn").waitFor({ state: "visible" });
+  await page.getByTestId("orphan-scan-btn").click();
+  await page.getByTestId("orphan-scan-results").waitFor({ state: "visible" });
+  const orphanShot = await capture(page, "31-orphan-sweeper-modal.png");
+  const orphanOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+  await page.locator('.modal-card button[aria-label^="Close"]').first().click();
+
+  await page.getByRole("tab", { name: "Updates" }).click();
+  await page.getByTestId("updates-settings-section").waitFor({ state: "visible" });
+  await page.getByTestId("updates-check-now-btn").click();
+  await page.getByTestId("updates-candidate-card").waitFor({ state: "visible" });
+  await page.waitForTimeout(200);
+  await capture(page, "29-settings-updates.png");
+
+  await page.getByRole("tab", { name: "All Settings" }).click();
+  await page.getByTestId("settings-topbar-search").fill("kill");
+  await page.waitForTimeout(200);
+  await capture(page, "30-settings-all-search.png");
+  await page.getByTestId("settings-topbar-search").fill("");
+
+  record(
+    "all-8-settings-tabs-orphan-and-updates",
+    orphanOverflow <= 1,
+    JSON.stringify({ orphanOverflow }),
+    orphanShot,
+  );
+
+  // -----------------------------------------------------------------------
+  // 15. Daylight Light Theme Contrast & Visual Audit (1440x900)
+  // -----------------------------------------------------------------------
+  await page.getByRole("tab", { name: "Appearance" }).click();
+  await page.getByTestId("theme-option-daylight").click();
+  await page.getByTestId("app-toast").waitFor({ state: "visible" });
+  await page.waitForTimeout(220);
+  const daylightSettingsShot = await capture(page, "35-daylight-settings-1440.png");
+
+  const measureContrastIssues = async (surfaceName) =>
+    page.evaluate((surface) => {
+      const parseRgb = (str) => {
+        const m = str.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([0-9.]+))?\)/);
+        if (!m) return null;
+        return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] !== undefined ? Number(m[4]) : 1];
+      };
+      const blendOver = (fg, bg) => {
+        const a = fg[3];
+        return [
+          fg[0] * a + bg[0] * (1 - a),
+          fg[1] * a + bg[1] * (1 - a),
+          fg[2] * a + bg[2] * (1 - a),
+        ];
+      };
+      const luminance = ([r, g, b]) => {
+        const ch = [r, g, b].map((v) => {
+          const s = v / 255;
+          return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+        });
+        return 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2];
+      };
+      const contrastRatio = (c1, c2) => {
+        const l1 = luminance(c1);
+        const l2 = luminance(c2);
+        return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+      };
+      const findOpaqueBg = (el) => {
+        let cur = el;
+        const layers = [];
+        while (cur && cur.nodeType === 1) {
+          const bg = parseRgb(getComputedStyle(cur).backgroundColor);
+          if (bg && bg[3] > 0) layers.push(bg);
+          if (bg && bg[3] >= 0.999) break;
+          cur = cur.parentElement;
+        }
+        let rgb = [248, 249, 251];
+        for (let i = layers.length - 1; i >= 0; i--) {
+          rgb = blendOver(layers[i], rgb);
+        }
+        return rgb;
+      };
+      const selectors = [
+        ".badge",
+        ".state-pill",
+        ".privacy-pill",
+        ".muted-text",
+        ".watchdog-chip",
+        ".sb-item",
+        ".tab-btn",
+        ".btn-compact",
+        ".btn-primary",
+        ".btn-danger",
+        ".kv-val",
+        ".quarantine-alert-card strong",
+        ".warn-banner",
+        ".success-banner",
+        ".error-banner",
+      ].join(", ");
+      const lowContrast = [];
+      for (const el of document.querySelectorAll(selectors)) {
+        const st = getComputedStyle(el);
+        if (st.display === "none" || st.visibility === "hidden" || el.offsetParent === null) continue;
+        if (!el.textContent?.trim()) continue;
+        const fgRaw = parseRgb(st.color);
+        if (!fgRaw) continue;
+        const bg = findOpaqueBg(el);
+        const fg = blendOver(fgRaw, bg);
+        const ratio = contrastRatio(fg, bg);
+        const threshold = el.matches(".badge, .muted-text, .watchdog-chip") ? 3.2 : 4.2;
+        if (ratio < threshold) {
+          lowContrast.push({
+            surface,
+            cls: el.className,
+            text: el.textContent.trim().slice(0, 36),
+            ratio: Number(ratio.toFixed(2)),
+            fg: st.color,
+            bg: bg.map(Math.round),
+          });
+        }
+      }
+      return lowContrast;
+    }, surfaceName);
+
+  const settingsContrastIssues = await measureContrastIssues("daylight-settings");
+  await page.getByTestId("sidebar-filter-all").click();
+  await page.getByTestId("torrent-row-3").click();
+  await page.getByTestId("inspector-panel").waitFor({ state: "visible" });
+  await page.waitForTimeout(120);
+  const daylightDownloadsShot = await capture(page, "34-daylight-downloads-inspector-1440.png");
+  const downloadsContrastIssues = await measureContrastIssues("daylight-downloads-inspector");
+  const allDaylightContrast = [...settingsContrastIssues, ...downloadsContrastIssues];
+
+  record(
+    "daylight-theme-wcag-contrast",
+    allDaylightContrast.length === 0,
+    JSON.stringify({ issueCount: allDaylightContrast.length, sample: allDaylightContrast.slice(0, 8) }),
+    daylightDownloadsShot,
+  );
+  void daylightSettingsShot;
+
+  // Restore Obsidian before First-Run Wizard & Migration checks
+  await page.getByRole("button", { name: "Settings" }).click();
+  await page.getByRole("tab", { name: "Appearance" }).click();
+  await page.getByTestId("theme-option-obsidian").click();
+  await page.getByTestId("app-toast").waitFor({ state: "visible" });
+
+  // -----------------------------------------------------------------------
+  // 16. First-Run Wizard (Unconfigured Fixture, 1440x900)
+  // -----------------------------------------------------------------------
+  await postDemoFixture(server.url, "unconfigured");
+  await page.reload({ waitUntil: "networkidle" });
+  await page.getByLabel("Remote Password").fill("admin");
+  await page.getByRole("button", { name: "Sign In" }).click();
+  await page.getByTestId("wizard-step-1").waitFor({ state: "visible" });
+  const wizardShot = await capture(page, "36-first-run-wizard-1440.png");
+  const wizardOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+  await page.getByRole("button", { name: "Next" }).click();
+  await page.getByTestId("wizard-step-2").waitFor({ state: "visible" });
+  await page.getByRole("button", { name: "Next" }).click();
+  await page.getByTestId("wizard-step-3").waitFor({ state: "visible" });
+  await page.getByRole("button", { name: "Finish & Apply Setup" }).click();
+  await postDemoFixture(server.url, "reset");
+
+  record(
+    "first-run-wizard-3-steps",
+    wizardOverflow <= 1,
+    JSON.stringify({ wizardOverflow }),
+    wizardShot,
+  );
+
+  // -----------------------------------------------------------------------
+  // 17. Migration Wizard via Desktop Bridge Stub Page (1440x900)
+  // -----------------------------------------------------------------------
+  const desktopPage = await context.newPage();
+  desktopPage.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrors.push(`desktop: ${msg.text()}`);
+  });
+  desktopPage.on("pageerror", (err) => {
+    pageErrors.push(`desktop: ${err instanceof Error ? err.message : String(err)}`);
+  });
+  await desktopPage.addInitScript(() => {
+    const mockBridge = {
+      request: async (req) => {
+        const p = req?.path || "";
+        if (p === "/api/v1/health") return { status: 200, data: { status: "ok", rid: 1 } };
+        if (p === "/api/v1/status") {
+          return {
+            status: 200,
+            data: {
+              stats: {
+                rid: 1,
+                total_torrents: 0,
+                active_torrents: 0,
+                paused_torrents: 0,
+                seeding_torrents: 0,
+                connected_peers: 0,
+                total_uploaded: 0,
+                total_downloaded: 0,
+              },
+              client_ip: "127.0.0.1",
+              compartment_policy: "clearnet",
+              compartment_ready: false,
+              restart_required: false,
+              privacy_health: {
+                compartment_mode: "clearnet",
+                compartment_ready: false,
+                bound_interface: "",
+                dns_policy: "interface_dns_only",
+                ipv6_leak_risk: false,
+                ipv6_leak_risk_unknown: false,
+                encrypted_peers: 0,
+                total_peers: 0,
+              },
+            },
+          };
+        }
+        if (p === "/api/v1/admin/network") {
+          return {
+            status: 200,
+            data: {
+              default_save_path: "/downloads",
+              approved_save_roots: ["/downloads"],
+              live_compartment: "clearnet",
+              live_compartment_ready: false,
+              detected_interfaces: [],
+              local_scanner: { available: false },
+            },
+          };
+        }
+        if (p === "/api/v1/automation/schedule") {
+          return {
+            status: 200,
+            data: {
+              enabled: false,
+              manual_override: null,
+              normal_limits: { download_kib_s: 0, upload_kib_s: 0 },
+              alt_limits: { download_kib_s: 512, upload_kib_s: 128 },
+              hour_grid_utc: Array(168).fill(false),
+              alt_active_now: false,
+              effective_limits: { download_kib_s: 0, upload_kib_s: 0 },
+            },
+          };
+        }
+        if (p.startsWith("/api/v1/torrents")) {
+          return {
+            status: 200,
+            data: { rid: 1, total_torrents: 0, total_matching: 0, offset: 0, limit: 100, items: [] },
+          };
+        }
+        return { status: 200, data: {} };
+      },
+      pickImportSource: async () => "C:\\Users\\demo\\AppData\\Local\\qBittorrent\\BT_backup",
+      previewMigration: async (sourceDir) => ({
+        detected_kind: "qbittorrent",
+        source_dir: sourceDir,
+        total_found: 2,
+        ready_count: 2,
+        missing_path_count: 0,
+        already_exists_count: 0,
+        error_count: 0,
+        private_count: 1,
+        unique_save_roots: ["/downloads/Movies"],
+        categories: [
+          { name: "movies", original_save_path: "D:\\Movies", remapped_save_path: "/downloads/Movies" },
+        ],
+        items: [
+          {
+            index: 0,
+            source_kind: "qbittorrent",
+            info_hash_hex: "0123456789abcdef0123456789abcdef01234567",
+            name: "Sample.Linux.ISO.2026",
+            is_private: true,
+            total_size: 2_147_483_648,
+            piece_count: 512,
+            have_pieces: 512,
+            original_save_path: "D:\\Movies",
+            remapped_save_path: "/downloads/Movies",
+            save_path_exists: true,
+            payload_present: true,
+            paused: false,
+            sequential: false,
+            category: "movies",
+            tags: ["linux"],
+            uploaded_bytes: 1_073_741_824,
+            downloaded_bytes: 2_147_483_648,
+            file_remap_count: 0,
+            action: "import_ready",
+            warnings: [],
+          },
+        ],
+        truncated: false,
+      }),
+      executeMigration: async () => ({
+        detected_kind: "qbittorrent",
+        total_scanned: 2,
+        imported_count: 2,
+        paused_missing_count: 0,
+        skipped_duplicates: 0,
+        skipped_errors: 0,
+        categories_merged: 1,
+        approved_roots_added: 1,
+        total_lazy_verify_pieces: 12,
+        warnings: [],
+        errors: [],
+      }),
+      subscribeDeltaSync: () => () => undefined,
+    };
+    window.__BT_DESKTOP_BRIDGE__ = mockBridge;
+  });
+  await desktopPage.goto(server.url, { waitUntil: "networkidle" });
+  await desktopPage.getByRole("button", { name: "Settings" }).click();
+  await desktopPage.getByRole("tab", { name: "Downloads & Save Roots" }).click();
+  await desktopPage.getByTestId("open-migration-wizard-btn").click();
+  await desktopPage.getByTestId("migration-pick-source-btn").click();
+  await desktopPage.waitForFunction(
+    () =>
+      document.querySelector('[data-testid="migration-source-path"]')?.textContent?.includes("BT_backup"),
+  );
+  await desktopPage.getByTestId("migration-preview-submit-btn").click();
+  await desktopPage.getByTestId("migration-preview-table").waitFor({ state: "visible" });
+  const migrationShot = await capture(desktopPage, "37-migration-wizard-preview-1440.png");
+  const migrationOverflow = await desktopPage.evaluate(
+    () => document.documentElement.scrollWidth - window.innerWidth,
+  );
+  await desktopPage.getByTestId("migration-execute-btn").click();
+  await desktopPage.getByTestId("migration-report-panel").waitFor({ state: "visible" });
+  await desktopPage.close();
+
+  record(
+    "migration-wizard-desktop-3-steps",
+    migrationOverflow <= 1,
+    JSON.stringify({ migrationOverflow }),
+    migrationShot,
   );
 
   record(

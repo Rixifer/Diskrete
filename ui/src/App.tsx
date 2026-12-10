@@ -870,7 +870,13 @@ export const App: React.FC<AppProps> = ({
       const nextHidden = current.includes(col)
         ? current.filter((c) => c !== col)
         : [...current, col];
-      const next: UiPreferences = { ...prev, hiddenCompactColumns: nextHidden };
+      const matchesDefault =
+        nextHidden.length === DEFAULT_HIDDEN_COMPACT_COLUMNS.length &&
+        DEFAULT_HIDDEN_COMPACT_COLUMNS.every((d) => nextHidden.includes(d));
+      const next: UiPreferences = {
+        ...prev,
+        hiddenCompactColumns: matchesDefault ? undefined : nextHidden,
+      };
       saveUiPreferences(next);
       return next;
     });

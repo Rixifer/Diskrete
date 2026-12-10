@@ -1971,6 +1971,7 @@ button.sb-kv-row.is-hintable.is-open .sb-kv-k {
 
 .torrent-group-header {
   width: 100%;
+  min-width: 0;
   height: 34px;
   padding: 0 10px;
   border-radius: 8px;
@@ -1984,6 +1985,7 @@ button.sb-kv-row.is-hintable.is-open .sb-kv-k {
   text-align: left;
   font-size: 12px;
   box-shadow: none;
+  overflow: hidden;
 }
 
 .torrent-group-header:hover:not(:disabled) {
@@ -2000,6 +2002,9 @@ button.sb-kv-row.is-hintable.is-open .sb-kv-k {
   display: inline-flex;
   align-items: center;
   gap: 7px;
+  min-width: 0;
+  flex-shrink: 0;
+  white-space: nowrap;
   font-weight: 600;
   color: var(--text);
 }
@@ -2120,9 +2125,9 @@ button.sb-kv-row.is-hintable.is-open .sb-kv-k {
 
 .mobile-card-metrics {
   display: grid;
-  grid-template-columns: minmax(90px, 1.25fr) minmax(60px, 0.85fr) minmax(72px, 1fr) minmax(72px, auto);
+  grid-template-columns: minmax(76px, auto) minmax(48px, auto) minmax(64px, 1fr) auto;
   align-items: center;
-  column-gap: 8px;
+  column-gap: 6px;
   overflow: hidden;
   white-space: nowrap;
   font-family: var(--font-sans);
@@ -2138,8 +2143,8 @@ button.sb-kv-row.is-hintable.is-open .sb-kv-k {
 
 .mobile-card-metrics .comfortable-progress-wrap {
   width: auto;
-  grid-template-columns: 44px 40px;
-  column-gap: 6px;
+  grid-template-columns: 36px 38px;
+  column-gap: 4px;
 }
 
 .mobile-card-metrics .metric-cell {
@@ -4030,6 +4035,7 @@ dialog::backdrop {
   background: rgba(52, 211, 153, 0.65);
 }
 
+.wizard-header,
 .wizard-b-header {
   display: flex;
   align-items: flex-start;
@@ -4038,6 +4044,7 @@ dialog::backdrop {
   margin-bottom: 14px;
 }
 
+.wizard-title,
 .wizard-b-header h2 {
   margin: 0;
   font-size: 19px;
@@ -5179,13 +5186,14 @@ dialog::backdrop {
   background: transparent;
   border-color: transparent;
   color: #6ee7b7;
+  gap: 3px;
   padding: 0 4px;
   font-weight: 500;
   font-size: 11.5px;
 }
 
 .badge-safe::before {
-  content: "✓ ";
+  content: "✓";
 }
 
 /* ===== Responsive Breakpoints ===== */
@@ -5600,6 +5608,12 @@ dialog::backdrop {
     bottom: 16px;
     max-width: none;
   }
+  .privacy-watchdog-row:not(.is-sidebar-kv) {
+    gap: 4px 12px;
+  }
+  .privacy-watchdog-row:not(.is-sidebar-kv) .watchdog-chip + .watchdog-chip:not(.watchdog-chip-warn)::before {
+    content: none;
+  }
 }
 
 /* ===== Daylight Theme Component Calibrations ===== */
@@ -5705,6 +5719,10 @@ dialog::backdrop {
   color: #047857;
 }
 
+:root[data-theme="daylight"] .state-pill.state-downloading {
+  color: var(--accent-strong);
+}
+
 :root[data-theme="daylight"] .state-pill.state-fetching_metadata,
 :root[data-theme="daylight"] .state-pill.state-checking,
 :root[data-theme="daylight"] .state-pill.state-queued,
@@ -5735,6 +5753,84 @@ dialog::backdrop {
     0 0 0 1px rgba(15, 23, 42, 0.08),
     0 6px 14px -3px rgba(15, 23, 42, 0.12),
     inset 0 1px 0 rgba(var(--accent-rgb), 0.22);
+}
+
+:root[data-theme="daylight"] .danger-banner,
+:root[data-theme="daylight"] .error-banner,
+:root[data-theme="daylight"] .quarantine-alert-card,
+:root[data-theme="daylight"] .toast-error {
+  background: #fef2f2;
+  border-color: rgba(185, 28, 28, 0.34);
+  color: #7f1d1d;
+}
+
+:root[data-theme="daylight"] .danger-banner code,
+:root[data-theme="daylight"] .error-banner code,
+:root[data-theme="daylight"] .danger-banner li,
+:root[data-theme="daylight"] .danger-banner-list,
+:root[data-theme="daylight"] .quarantine-alert-reason,
+:root[data-theme="daylight"] .mono-danger,
+:root[data-theme="daylight"] .error-text {
+  color: #991b1b;
+}
+
+:root[data-theme="daylight"] .warn-banner {
+  background: #fffbeb;
+  border-color: rgba(180, 83, 9, 0.34);
+  color: #78350f;
+}
+
+:root[data-theme="daylight"] .success-banner {
+  background: #ecfdf5;
+  border-color: rgba(4, 120, 87, 0.32);
+  color: #065f46;
+}
+
+:root[data-theme="daylight"] .btn-danger,
+:root[data-theme="daylight"] .badge-risk,
+:root[data-theme="daylight"] .watchdog-chip-warn {
+  background: #fef2f2;
+  border-color: rgba(185, 28, 28, 0.36);
+  color: #991b1b;
+}
+
+:root[data-theme="daylight"] .btn-danger:hover:not(:disabled) {
+  background: #fee2e2;
+  border-color: rgba(185, 28, 28, 0.56);
+  color: #7f1d1d;
+}
+
+:root[data-theme="daylight"] .row-actions-item.is-danger {
+  color: #991b1b;
+}
+
+:root[data-theme="daylight"] .row-actions-item.is-danger:hover:not(:disabled) {
+  background: #fee2e2;
+  color: #7f1d1d;
+}
+
+:root[data-theme="daylight"] .badge-safe,
+:root[data-theme="daylight"] .help-tip-rec {
+  color: #047857;
+}
+
+:root[data-theme="daylight"] .badge-pass,
+:root[data-theme="daylight"] .wizard-step-chip.is-completed {
+  background: #ecfdf5;
+  border-color: rgba(4, 120, 87, 0.34);
+  color: #065f46;
+}
+
+:root[data-theme="daylight"] .badge-warn,
+:root[data-theme="daylight"] .ws-connecting,
+:root[data-theme="daylight"] .ws-reconnecting {
+  background: #fffbeb;
+  border-color: rgba(180, 83, 9, 0.36);
+  color: #92400e;
+}
+
+:root[data-theme="daylight"] .badge.badge-dirty {
+  color: #b45309;
 }
 
 /* ===== Command Palette, File Filters, Schedule Grid ===== */
@@ -6408,6 +6504,19 @@ input[aria-invalid="true"] {
   flex-direction: column;
   gap: 2px;
   min-width: 0;
+}
+
+.updates-meta-item dd {
+  margin: 0;
+}
+
+.updates-meta-item .badge {
+  width: fit-content;
+  height: auto;
+  min-height: 20px;
+  padding: 2px 7px;
+  line-height: 1.3;
+  white-space: normal;
 }
 
 .updates-meta-wide {

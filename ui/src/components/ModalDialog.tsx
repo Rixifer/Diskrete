@@ -35,6 +35,8 @@ export const ModalDialog: React.FC<ModalDialogProps> = ({
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const closeOnBackdropClickRef = useRef(closeOnBackdropClick);
+  closeOnBackdropClickRef.current = closeOnBackdropClick;
 
   useEffect(() => {
     if (!open) return;
@@ -65,16 +67,19 @@ export const ModalDialog: React.FC<ModalDialogProps> = ({
 
     let pressedOutside = false;
     const needsBackdropFallback =
-      closeOnBackdropClick &&
-      typeof HTMLDialogElement !== "undefined" &&
-      !("closedBy" in HTMLDialogElement.prototype);
+      typeof HTMLDialogElement !== "undefined" && !("closedBy" in HTMLDialogElement.prototype);
 
     const handlePointerDown = (e: PointerEvent) => {
-      pressedOutside = isPointerOutsideDialog(e, dialog);
+      pressedOutside =
+        closeOnBackdropClickRef.current && isPointerOutsideDialog(e, dialog);
     };
 
     const handlePointerUp = (e: PointerEvent) => {
-      if (pressedOutside && isPointerOutsideDialog(e, dialog)) {
+      if (
+        closeOnBackdropClickRef.current &&
+        pressedOutside &&
+        isPointerOutsideDialog(e, dialog)
+      ) {
         onCloseRef.current();
       }
       pressedOutside = false;
@@ -105,7 +110,7 @@ export const ModalDialog: React.FC<ModalDialogProps> = ({
         invoker.focus();
       }
     };
-  }, [open, closeOnBackdropClick]);
+  }, [open]);
 
   if (!open) {
     return null;

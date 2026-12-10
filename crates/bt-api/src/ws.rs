@@ -6,7 +6,7 @@ use sha1::{Digest as _, Sha1};
 
 use crate::error::ControlError;
 
-const WS_GUID: &str = "258EAFA5-E914-47D9-95DA-C5AB0DC85B11";
+const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 /// Maximum decoded WebSocket payload frame size (`4 MiB`).
 pub const MAX_WS_FRAME_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum RFC 6455 §5.5 WebSocket control frame payload (`125` bytes).
@@ -227,4 +227,21 @@ pub fn try_decode_ws_frame(
         },
         end,
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_websocket_accept;
+
+    #[test]
+    fn compute_websocket_accept_matches_rfc6455_vector() {
+        assert_eq!(
+            compute_websocket_accept("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+        assert_eq!(
+            compute_websocket_accept("  dGhlIHNhbXBsZSBub25jZQ== \t "),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+    }
 }

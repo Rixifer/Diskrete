@@ -182,6 +182,7 @@ export const TorrentTable: React.FC<TorrentTableProps> = ({
   onOpenAddTorrent,
 }) => {
   const panelRef = useRef<HTMLElement | null>(null);
+  const scrollWrapRef = useRef<HTMLDivElement | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const sortMenuRef = useRef<HTMLDivElement | null>(null);
   const sortPickerBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -217,13 +218,19 @@ export const TorrentTable: React.FC<TorrentTableProps> = ({
   useEffect(() => {
     const vpEl = viewportRef.current;
     const panelEl = panelRef.current;
+    const scrollEl = scrollWrapRef.current;
+    const measurePanelWidth = () => {
+      if (scrollEl && scrollEl.clientWidth > 0) {
+        setPanelWidth(scrollEl.clientWidth);
+      } else if (panelEl && panelEl.clientWidth > 0) {
+        // Subtract panel horizontal padding (18px left + 22px right) so compact grid fits cleanly.
+        setPanelWidth(Math.max(0, panelEl.clientWidth - 40));
+      }
+    };
     if (vpEl && vpEl.clientHeight > 0) {
       setViewportHeight(vpEl.clientHeight);
     }
-    if (panelEl && panelEl.clientWidth > 0) {
-      // Subtract panel horizontal padding (18px left + 22px right) so compact grid fits cleanly.
-      setPanelWidth(Math.max(0, panelEl.clientWidth - 40));
-    }
+    measurePanelWidth();
     if (typeof ResizeObserver === "undefined") {
       return;
     }
@@ -231,11 +238,10 @@ export const TorrentTable: React.FC<TorrentTableProps> = ({
       if (vpEl && vpEl.clientHeight > 0) {
         setViewportHeight(vpEl.clientHeight);
       }
-      if (panelEl && panelEl.clientWidth > 0) {
-        setPanelWidth(Math.max(0, panelEl.clientWidth - 40));
-      }
+      measurePanelWidth();
     });
     if (vpEl) observer.observe(vpEl);
+    if (scrollEl) observer.observe(scrollEl);
     if (panelEl) observer.observe(panelEl);
     return () => observer.disconnect();
   }, [density, isMobileLayout]);
@@ -435,9 +441,7 @@ export const TorrentTable: React.FC<TorrentTableProps> = ({
   const matchingCount =
     serverPaged && serverTotalMatching !== undefined ? serverTotalMatching : torrents.length;
 
-  const hasCustomLayout =
-    Boolean(compactColumnWidths && Object.keys(compactColumnWidths).length > 0) ||
-    hiddenCompactColumns !== undefined;
+  const hasCustomWidths = Boolean(compactColumnWidths && Object.keys(compactColumnWidths).length > 0);
 
   const userHiddenColumns = useMemo(
     () => new Set<CompactColumnId>(hiddenCompactColumns ?? DEFAULT_HIDDEN_COMPACT_COLUMNS),
@@ -446,7 +450,7 @@ export const TorrentTable: React.FC<TorrentTableProps> = ({
 
   const effectiveHiddenColumns = useMemo(() => {
     const hidden = new Set<CompactColumnId>(userHiddenColumns);
-    if (!hasCustomLayout && panelWidth > 0) {
+    if (!hasCustomWidths && panelWidth > 0) {
       const computeNeededWidth = (excluded: Set<CompactColumnId>) => {
         const active = COMPACT_COLUMNS.filter((c) => !excluded.has(c.id));
         // Reserve 20px row horizontal padding + 14px vertical scrollbar gutter.
@@ -456,13 +460,20 @@ export const TorrentTable: React.FC<TorrentTableProps> = ({
         }
         return total;
       };
+      // First hide priority columns not explicitly requested by the user.
+      for (const candidate of AUTO_HIDE_PRIORITY) {
+        if (computeNeededWidth(hidden) <= panelWidth) break;
+        if (hiddenCompactColumns !== undefined && !hidden.has(candidate)) continue;
+        hidden.add(candidate);
+      }
+      // If still overflowing narrower viewports (e.g. Inspector open), hide remaining priority columns.
       for (const candidate of AUTO_HIDE_PRIORITY) {
         if (computeNeededWidth(hidden) <= panelWidth) break;
         hidden.add(candidate);
       }
     }
     return hidden;
-  }, [userHiddenColumns, hasCustomLayout, panelWidth]);
+  }, [userHiddenColumns, hiddenCompactColumns, hasCustomWidths, panelWidth]);
 
   const visibleCompactColumns = useMemo(
     () => COMPACT_COLUMNS.filter((c) => !effectiveHiddenColumns.has(c.id)),
@@ -876,7 +887,9 @@ export const TorrentTable: React.FC<TorrentTableProps> = ({
       </div>
 
       {!isMobileLayout && density === "compact" ? (
-        <div className="compact-table-scroll">{renderViewport()}</div>
+        <div ref={scrollWrapRef} className="compact-table-scroll">
+          {renderViewport()}
+        </div>
       ) : (
         renderViewport()
       )}

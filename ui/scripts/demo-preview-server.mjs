@@ -49,6 +49,8 @@ function makeInitialTorrents() {
       blocked_internal_peers: 2,
       awaiting_file_selection: false,
       quarantine_reason: null,
+      primary_tracker_domain: "tracker.opentrackr.org",
+      has_unregistered_tracker: false,
       download_rate_bps: 4_200_000,
       upload_rate_bps: 635_000,
       eta_secs: 412,
@@ -109,6 +111,8 @@ function makeInitialTorrents() {
       awaiting_file_selection: false,
       quarantine_reason:
         "trailer.mp4: File header is a Windows program (MZ) disguised as .mp4",
+      primary_tracker_domain: "tracker.example.org",
+      has_unregistered_tracker: true,
     },
     {
       id: 4,
@@ -137,6 +141,8 @@ function makeInitialTorrents() {
       encrypted_peers: 6,
       awaiting_file_selection: false,
       quarantine_reason: null,
+      primary_tracker_domain: "tracker.private-iso.org",
+      has_unregistered_tracker: false,
       download_rate_bps: 0,
       upload_rate_bps: 1_850_000,
     },
@@ -524,6 +530,106 @@ function makeInitialState() {
       { token_id: "tok_cli_monitor", scope: "ReadOnly", expires_at_ms: null, is_cookie_session: false },
     ],
     ipv6LeakRisk: true,
+    unconfigured: false,
+    schedule: {
+      enabled: false,
+      manual_override: null,
+      normal_limits: { download_kib_s: 0, upload_kib_s: 0 },
+      alt_limits: { download_kib_s: 512, upload_kib_s: 128 },
+      hour_grid_utc: Array.from({ length: 168 }, (_, i) => (i % 24) >= 1 && (i % 24) < 7),
+      alt_active_now: false,
+      effective_limits: { download_kib_s: 0, upload_kib_s: 0 },
+    },
+    lifecycle: {
+      config: {
+        enabled: true,
+        min_free_bytes: 10 * 1024 * 1024 * 1024,
+        resume_free_bytes: 15 * 1024 * 1024 * 1024,
+        unregistered_tag: "unregistered",
+        unregistered_grace_secs: 86400,
+      },
+      paused_for_low_space: [],
+      tagged_unregistered: { "3": "tracker.example.org" },
+    },
+    orphans: [
+      {
+        path: "/downloads/.staging/old-archive-partial.tmp",
+        rel_path: ".staging/old-archive-partial.tmp",
+        root: "/downloads",
+        size_bytes: 98_432_000,
+        modified_secs: Math.floor(Date.now() / 1000) - 86400,
+      },
+      {
+        path: "/media/movies/Sample-Trailer-leftover.mkv",
+        rel_path: "Sample-Trailer-leftover.mkv",
+        root: "/media/movies",
+        size_bytes: 44_120_512,
+        modified_secs: Math.floor(Date.now() / 1000) - 172800,
+      },
+    ],
+    orphanToken: "c4ca4238a0b923820dcc509a6f75849b0123456789abcdef0123456789abcdef",
+    trackersByTorrent: {
+      1: [
+        {
+          url: "udp://tracker.opentrackr.org:1337/announce",
+          domain: "tracker.opentrackr.org",
+          tier: 0,
+          status: "working",
+          error_class: "none",
+          fails: 0,
+          message: "14 peers",
+          is_session_public_tracker: false,
+        },
+      ],
+      3: [
+        {
+          url: "https://tracker.example.org/announce?passkey=<redacted>",
+          domain: "tracker.example.org",
+          tier: 0,
+          status: "error",
+          error_class: "unregistered",
+          fails: 4,
+          message: "Torrent not registered with this tracker",
+          is_session_public_tracker: false,
+        },
+      ],
+      4: [
+        {
+          url: "https://tracker.private-iso.org/announce/<redacted>",
+          domain: "tracker.private-iso.org",
+          tier: 0,
+          status: "working",
+          error_class: "none",
+          fails: 0,
+          message: "Seeding",
+          is_session_public_tracker: true,
+        },
+      ],
+    },
+    trackerPolicies: [
+      {
+        domain: "tracker.private-iso.org",
+        share_limit: { max_ratio: 2.0, max_seeding_time_ms: null, mode: "match_any", action: "pause" },
+        download_limit_bps: null,
+        upload_limit_bps: 10 * 1024 * 1024,
+      },
+    ],
+    updates: {
+      current_version: "0.3.0",
+      target_triple: "x86_64-pc-windows-msvc",
+      install_method: "standalone",
+      package_manager_hint: null,
+      pinned_key_configured: true,
+      config: { auto_check_enabled: false, check_interval_hours: 24, manifest_url: null },
+      effective_manifest_url: "https://github.com/Rixifer/Diskrete/releases/latest/download/release-manifest.json",
+      compartment_mode: "vpn_interface",
+      compartment_ready: true,
+      min_seq: 3,
+      last_checked_unix_secs: null,
+      last_error: null,
+      candidate: null,
+      downloaded: null,
+    },
   };
 }
 
@@ -623,18 +729,99 @@ export async function startDemoServer({
     });
   }
 
+  function getClusterPayload(id) {
+    if (id === 1 || id === 4) {
+      const siblingId = id === 1 ? 4 : 1;
+      const sibling = state.torrents.find((x) => x.id === siblingId);
+      const linked_siblings = sibling
+        ? [
+            {
+              torrent_id: sibling.id,
+              name: sibling.name,
+              save_path: sibling.save_path,
+              shared_file_count: 1,
+              shared_bytes: 2_147_483_648,
+              same_path_overlap: false,
+            },
+          ]
+        : [];
+      const shared_files = sibling
+        ? [
+            {
+              rel_path:
+                id === 1
+                  ? "Nature.Documentary.2026.2160p.mp4"
+                  : "ubuntu-26.04-desktop-amd64.iso",
+              device_id: 42,
+              file_id_hex: "00000000000000420000000000001024",
+              link_count: 2,
+              size_bytes: 2_147_483_648,
+              same_path_overlap: false,
+              sibling_torrent_ids: [sibling.id],
+            },
+          ]
+        : [];
+      return {
+        torrent_id: id,
+        linked_siblings,
+        shared_files,
+        total_shared_bytes: sibling ? 2_147_483_648 : 0,
+        has_same_path_overlap: false,
+        device_id: 42,
+      };
+    }
+    return {
+      torrent_id: id,
+      linked_siblings: [],
+      shared_files: [],
+      total_shared_bytes: 0,
+      has_same_path_overlap: false,
+      device_id: 42,
+    };
+  }
+
+  function buildTrackerSummary() {
+    const byDomain = new Map();
+    for (const t of state.torrents) {
+      const list = state.trackersByTorrent[t.id] || [];
+      for (const tr of list) {
+        const domain = tr.domain || "unknown";
+        const cur = byDomain.get(domain) || {
+          domain,
+          torrent_count: 0,
+          working_count: 0,
+          unregistered_count: 0,
+          error_count: 0,
+          policy: state.trackerPolicies.find((p) => p.domain === domain) || null,
+        };
+        cur.torrent_count += 1;
+        if (tr.status === "working") cur.working_count += 1;
+        if (tr.error_class === "unregistered") cur.unregistered_count += 1;
+        if (tr.status === "error") cur.error_count += 1;
+        byDomain.set(domain, cur);
+      }
+    }
+    return { domains: [...byDomain.values()] };
+  }
+
   function getStatusPayload() {
     return {
       stats: computeStats(),
       client_ip: "10.66.0.14",
       lan_https_authority: "192.168.1.50:8443",
       cert_spki_sha256: SAMPLE_FP,
-      compartment_policy: state.networkSettings.compartmentMode,
-      compartment_ready: state.networkSettings.compartmentMode !== "clearnet",
+      compartment_policy: state.unconfigured
+        ? "unconfigured"
+        : state.networkSettings.compartmentMode,
+      compartment_ready:
+        !state.unconfigured && state.networkSettings.compartmentMode !== "clearnet",
       restart_required: false,
       privacy_health: {
-        compartment_mode: state.networkSettings.compartmentMode,
-        compartment_ready: state.networkSettings.compartmentMode !== "clearnet",
+        compartment_mode: state.unconfigured
+          ? "unconfigured"
+          : state.networkSettings.compartmentMode,
+        compartment_ready:
+          !state.unconfigured && state.networkSettings.compartmentMode !== "clearnet",
         bound_interface: state.networkSettings.vpnInterfaceName,
         dns_policy: state.networkSettings.dnsPolicy,
         ipv6_leak_risk: state.ipv6LeakRisk,
@@ -1008,18 +1195,448 @@ export async function startDemoServer({
         return sendJson(res, 200, { id, released: true, rid: state.rid });
       }
 
+      if (pathname === "/api/v1/torrents/create" && method === "POST") {
+        const body = await readJsonBody(req);
+        const sourcePath = String(body.source_path || "/downloads/SampleRelease").trim();
+        const name = String(body.name || path.basename(sourcePath) || "Created.Release").trim();
+        const isPrivate = Boolean(body.is_private);
+        const format = body.format || "hybrid";
+        const pieceLength = Number(body.piece_length || 2_097_152);
+        const totalSize = 134_217_728;
+        const hash1 = crypto.createHash("sha1").update(name).digest("hex");
+        const hash2 = crypto.createHash("sha256").update(name).digest("hex");
+        let seededId = null;
+        if (body.start_seeding) {
+          seededId = state.nextTorrentId++;
+          const tiers = Array.isArray(body.tracker_tiers) ? body.tracker_tiers.flat() : [];
+          const domain = tiers[0] ? (() => { try { return new URL(tiers[0]).hostname; } catch { return null; } })() : null;
+          state.torrents.push({
+            id: seededId,
+            generation: 1,
+            name,
+            info_hash_v1: hash1,
+            info_hash_v2: format === "v1" ? null : hash2,
+            save_path: path.dirname(sourcePath) || "/downloads",
+            ui_state: body.paused ? "paused" : "seeding",
+            is_private: isPrivate,
+            paused: Boolean(body.paused),
+            metadata_known: true,
+            is_finished: true,
+            is_seeding: !body.paused,
+            progress_ppm: 1_000_000,
+            num_pieces: 64,
+            num_have: 64,
+            num_flushed: 64,
+            total_size: totalSize,
+            left_bytes: 0,
+            uploaded_delta: 0,
+            downloaded_delta: totalSize,
+            connected_peers: 0,
+            known_peers: 0,
+            banned_peers: 0,
+            encrypted_peers: 0,
+            awaiting_file_selection: false,
+            quarantine_reason: null,
+            primary_tracker_domain: domain,
+            has_unregistered_tracker: false,
+          });
+          state.filesByTorrent[seededId] = {
+            id: seededId,
+            name,
+            total_size: totalSize,
+            piece_length: pieceLength,
+            num_pieces: 64,
+            sequential: false,
+            metadata_known: true,
+            header_pieces: [],
+            files: [
+              {
+                file_index: 0,
+                rel_path: `${name}.bin`,
+                start_offset: 0,
+                length: totalSize,
+                is_pad: false,
+                stream_url: `/api/v1/torrents/${seededId}/stream/0`,
+              },
+            ],
+          };
+          broadcastFullSnapshot();
+        } else {
+          state.rid += 1;
+        }
+        return sendJson(res, 200, {
+          torrent_base64: Buffer.from(`d4:name${name.length}:${name}e`).toString("base64"),
+          name,
+          format,
+          info_hash_v1: format === "v2" ? null : hash1,
+          info_hash_v2: format === "v1" ? null : hash2,
+          is_single_file: true,
+          is_private: isPrivate,
+          source: body.source || null,
+          total_size: totalSize,
+          piece_length: pieceLength,
+          piece_count: 64,
+          file_count: 1,
+          excluded_count: 0,
+          excluded_sample: [],
+          skipped_symlinks: 0,
+          magnet_uri: `magnet:?xt=urn:btih:${hash1}&dn=${encodeURIComponent(name)}`,
+          warnings: [],
+          seeded_torrent_id: seededId,
+          rid: state.rid,
+        });
+      }
+
+      const torrentClusterMatch = pathname.match(/^\/api\/v1\/torrents\/(\d+)\/cluster$/);
+      if (torrentClusterMatch && method === "GET") {
+        const id = Number(torrentClusterMatch[1]);
+        return sendJson(res, 200, getClusterPayload(id));
+      }
+
+      const clusterRelocateMatch = pathname.match(/^\/api\/v1\/torrents\/(\d+)\/cluster\/relocate$/);
+      if (clusterRelocateMatch && method === "POST") {
+        const id = Number(clusterRelocateMatch[1]);
+        const body = await readJsonBody(req);
+        const dest = String(body.dest || "/media/movies").trim();
+        const cluster = getClusterPayload(id);
+        const memberIds = [id, ...cluster.linked_siblings.map((s) => s.torrent_id)];
+        const moved_members = [];
+        for (const mid of memberIds) {
+          const t = state.torrents.find((x) => x.id === mid);
+          if (t) {
+            const oldPath = t.save_path;
+            t.save_path = dest;
+            moved_members.push({
+              torrent_id: t.id,
+              name: t.name,
+              old_save_path: oldPath,
+              new_save_path: dest,
+              was_paused: Boolean(t.paused),
+            });
+          }
+        }
+        broadcastFullSnapshot();
+        return sendJson(res, 200, {
+          torrent_id: id,
+          destination: dest,
+          moved_members,
+          unique_identities: 1,
+          same_volume_linked: cluster.shared_files.length,
+          same_volume_renamed: moved_members.length,
+          cross_volume_copied: 0,
+          cross_volume_linked: 0,
+          unchanged: 0,
+          bytes_copied: 0,
+          rid: state.rid,
+        });
+      }
+
+      const torrentTrackersMatch = pathname.match(/^\/api\/v1\/torrents\/(\d+)\/trackers$/);
+      if (torrentTrackersMatch && method === "GET") {
+        const id = Number(torrentTrackersMatch[1]);
+        const trackers = state.trackersByTorrent[id] || [
+          {
+            url: "udp://tracker.opentrackr.org:1337/announce",
+            domain: "tracker.opentrackr.org",
+            tier: 0,
+            status: "working",
+            error_class: "none",
+            fails: 0,
+            message: "Announced",
+            is_session_public_tracker: false,
+          },
+        ];
+        return sendJson(res, 200, {
+          torrent_id: id,
+          primary_domain: trackers[0]?.domain || null,
+          has_unregistered_tracker: trackers.some((tr) => tr.error_class === "unregistered"),
+          trackers,
+        });
+      }
+
+      if (pathname === "/api/v1/trackers/summary" && method === "GET") {
+        return sendJson(res, 200, buildTrackerSummary());
+      }
+
+      if (pathname === "/api/v1/trackers/batch-edit" && method === "POST") {
+        const body = await readJsonBody(req);
+        const dryRun = body.dry_run !== false;
+        const op = body.operation || {};
+        const changes = [];
+        for (const t of state.torrents) {
+          const list = state.trackersByTorrent[t.id] || [];
+          const hasUnreg = list.some((tr) => tr.error_class === "unregistered");
+          if (body.unregistered_only && !hasUnreg) continue;
+          const matchDomain = body.domain_filter
+            ? list.some((tr) => tr.domain === body.domain_filter)
+            : op.from_domain
+              ? list.some((tr) => tr.domain === op.from_domain)
+              : list.length > 0;
+          if (!matchDomain) continue;
+          const before = [list.map((tr) => tr.url)];
+          const after = [
+            list.map((tr) => {
+              if (op.op === "swap_domain" && op.from_domain && op.to_domain) {
+                return tr.url.replace(op.from_domain, op.to_domain);
+              }
+              return tr.url;
+            }),
+          ];
+          const changed = JSON.stringify(before) !== JSON.stringify(after);
+          changes.push({
+            torrent_id: t.id,
+            name: t.name,
+            masked_before: before,
+            masked_after: after,
+            changed,
+          });
+          if (!dryRun && changed && op.op === "swap_domain") {
+            for (const tr of list) {
+              if (tr.domain === op.from_domain) {
+                tr.domain = op.to_domain;
+                tr.url = tr.url.replace(op.from_domain, op.to_domain);
+              }
+            }
+            t.primary_tracker_domain = list[0]?.domain || t.primary_tracker_domain;
+          }
+        }
+        return sendJson(res, 200, {
+          dry_run: dryRun,
+          matched_torrents: changes.length,
+          updated_torrents: changes.filter((c) => c.changed).length,
+          unchanged_torrents: changes.filter((c) => !c.changed).length,
+          skipped_errors: 0,
+          changes,
+        });
+      }
+
+      if (pathname === "/api/v1/trackers/policies" && method === "GET") {
+        return sendJson(res, 200, {
+          policies: state.trackerPolicies,
+          applied_torrents: state.trackerPolicies.length,
+        });
+      }
+
+      if (pathname === "/api/v1/trackers/policies" && method === "PUT") {
+        const body = await readJsonBody(req);
+        if (Array.isArray(body.policies)) {
+          state.trackerPolicies = body.policies;
+        }
+        return sendJson(res, 200, {
+          policies: state.trackerPolicies,
+          applied_torrents: state.torrents.length,
+        });
+      }
+
+      if (pathname === "/api/v1/automation/schedule" && method === "GET") {
+        return sendJson(res, 200, state.schedule);
+      }
+
+      if (pathname === "/api/v1/automation/schedule" && method === "PUT") {
+        const patch = await readJsonBody(req);
+        if (typeof patch.enabled === "boolean") state.schedule.enabled = patch.enabled;
+        if (typeof patch.manual_override === "boolean") {
+          state.schedule.manual_override = patch.manual_override;
+        } else if (patch.toggle_manual_override) {
+          state.schedule.manual_override = !state.schedule.alt_active_now;
+        } else if (patch.clear_manual_override) {
+          state.schedule.manual_override = null;
+        }
+        if (patch.normal_limits) state.schedule.normal_limits = patch.normal_limits;
+        if (patch.alt_limits) state.schedule.alt_limits = patch.alt_limits;
+        if (Array.isArray(patch.hour_grid_utc) && patch.hour_grid_utc.length === 168) {
+          state.schedule.hour_grid_utc = patch.hour_grid_utc;
+        }
+        state.schedule.alt_active_now = Boolean(state.schedule.manual_override);
+        state.schedule.effective_limits = state.schedule.alt_active_now
+          ? state.schedule.alt_limits
+          : state.schedule.normal_limits;
+        return sendJson(res, 200, state.schedule);
+      }
+
+      if (pathname === "/api/v1/automation/lifecycle" && method === "GET") {
+        return sendJson(res, 200, state.lifecycle);
+      }
+
+      if (pathname === "/api/v1/automation/lifecycle" && method === "PUT") {
+        const body = await readJsonBody(req);
+        state.lifecycle.config = {
+          enabled: Boolean(body.enabled),
+          min_free_bytes: body.min_free_bytes ?? null,
+          resume_free_bytes: body.resume_free_bytes ?? null,
+          unregistered_tag: body.unregistered_tag ?? null,
+          unregistered_grace_secs: Number(body.unregistered_grace_secs ?? 86400),
+        };
+        return sendJson(res, 200, state.lifecycle);
+      }
+
+      if (pathname === "/api/v1/automation/orphans/scan" && method === "POST") {
+        return sendJson(res, 200, {
+          entries: state.orphans,
+          total_bytes: state.orphans.reduce((acc, e) => acc + e.size_bytes, 0),
+          scanned_entries: 42,
+          skipped_symlinks: 1,
+          refused_symlinks: ["/downloads/external-escape-link"],
+          truncated: false,
+          confirmation_token: state.orphanToken,
+        });
+      }
+
+      if (pathname === "/api/v1/automation/orphans/sweep" && method === "POST") {
+        const body = await readJsonBody(req);
+        if (body.confirmation_token !== state.orphanToken) {
+          return sendJson(res, 409, {
+            code: "stale_confirmation_token",
+            error: "Orphan scan changed; run scan again.",
+          });
+        }
+        const reclaimed = state.orphans.reduce((acc, e) => acc + e.size_bytes, 0);
+        const count = state.orphans.length;
+        const qPaths =
+          body.mode === "move_to_quarantine"
+            ? state.orphans.map((e) => `${e.root}/.diskrete-quarantine/${e.rel_path}`)
+            : [];
+        state.orphans = [];
+        return sendJson(res, 200, {
+          mode: body.mode || "move_to_quarantine",
+          swept_count: count,
+          reclaimed_bytes: reclaimed,
+          quarantined_paths: qPaths,
+          failed: [],
+        });
+      }
+
+      if (pathname === "/api/v1/diagnostics" && method === "GET") {
+        return sendJson(res, 200, {
+          schema_version: 1,
+          client_version: "0.3.0",
+          target_os: "windows",
+          target_arch: "x86_64",
+          generated_unix_secs: Math.floor(Date.now() / 1000),
+          compartment_policy: state.networkSettings.compartmentMode,
+          compartment_ready: true,
+          restart_required: false,
+          respawn_required: false,
+          privacy_health: getStatusPayload().privacy_health,
+          stats: computeStats(),
+          bandwidth_schedule: {
+            enabled: state.schedule.enabled,
+            alt_active_now: state.schedule.alt_active_now,
+            manual_override: state.schedule.manual_override,
+            normal_limits: state.schedule.normal_limits,
+            alt_limits: state.schedule.alt_limits,
+            active_minute_count: 2520,
+          },
+          recent_log_lines: [
+            "INFO daemon: session healthy; compartment bound",
+            "INFO tracker: passkeys redacted in diagnostic output",
+          ],
+          redaction_notice: "Passkeys, tokens, and IP literals redacted.",
+        });
+      }
+
+      if (pathname === "/api/v1/system/updates" && method === "GET") {
+        return sendJson(res, 200, state.updates);
+      }
+
+      if (pathname === "/api/v1/system/updates/config" && method === "PUT") {
+        const patch = await readJsonBody(req);
+        if (typeof patch.auto_check_enabled === "boolean") {
+          state.updates.config.auto_check_enabled = patch.auto_check_enabled;
+        }
+        if (typeof patch.check_interval_hours === "number") {
+          state.updates.config.check_interval_hours = patch.check_interval_hours;
+        }
+        if (patch.clear_manifest_url) {
+          state.updates.config.manifest_url = null;
+        } else if (typeof patch.manifest_url === "string") {
+          state.updates.config.manifest_url = patch.manifest_url || null;
+        }
+        return sendJson(res, 200, state.updates);
+      }
+
+      if (pathname === "/api/v1/system/updates/check" && method === "POST") {
+        state.updates.last_checked_unix_secs = Math.floor(Date.now() / 1000);
+        state.updates.candidate = {
+          version: "0.3.1",
+          tag: "v0.3.1",
+          published_at: "2026-12-10T00:00:00Z",
+          seq: 4,
+          expires_at: "2027-01-10T00:00:00Z",
+          is_newer_than_current: true,
+          signature_verified: true,
+          manifest_sha256: "deadbeef".repeat(8),
+          recommended_artifact: {
+            target: "x86_64-pc-windows-msvc",
+            filename: "Diskrete_0.3.1_x64-setup.exe",
+            sha256: "abcdef01".repeat(8),
+            size_bytes: 28_311_552,
+          },
+          artifacts: [
+            {
+              target: "x86_64-pc-windows-msvc",
+              filename: "Diskrete_0.3.1_x64-setup.exe",
+              sha256: "abcdef01".repeat(8),
+              size_bytes: 28_311_552,
+            },
+          ],
+        };
+        return sendJson(res, 200, state.updates);
+      }
+
+      if (pathname === "/api/v1/system/updates/download" && method === "POST") {
+        state.updates.downloaded = {
+          version: "0.3.1",
+          tag: "v0.3.1",
+          target: "x86_64-pc-windows-msvc",
+          filename: "Diskrete_0.3.1_x64-setup.exe",
+          sha256: "abcdef01".repeat(8),
+          size_bytes: 28_311_552,
+          downloaded_path: "C:\\Users\\demo\\AppData\\Local\\Diskrete\\updates\\0.3.1\\Diskrete_0.3.1_x64-setup.exe",
+          verified: true,
+          already_downloaded: false,
+        };
+        return sendJson(res, 200, state.updates.downloaded);
+      }
+
       const torrentIdMatch = pathname.match(/^\/api\/v1\/torrents\/(\d+)$/);
       if (torrentIdMatch && method === "DELETE") {
         const id = Number(torrentIdMatch[1]);
-        state.torrents = state.torrents.filter((x) => x.id !== id);
+        const deleteFiles = reqUrl.searchParams.get("delete_files") === "true";
+        const deleteMode = reqUrl.searchParams.get("delete_mode") || null;
+        const cluster = getClusterPayload(id);
+        if (deleteFiles && cluster.linked_siblings.length > 0 && !deleteMode) {
+          return sendJson(res, 409, {
+            error: "Linked cluster conflict: shared hardlinked files exist across sibling torrents.",
+            code: "linked_cluster_conflict",
+            message: "Choose unlink_torrent_only or delete_entire_cluster.",
+            torrent_id: id,
+            siblings: cluster.linked_siblings,
+          });
+        }
+        const removedIds =
+          deleteFiles && deleteMode === "delete_entire_cluster"
+            ? [id, ...cluster.linked_siblings.map((s) => s.torrent_id)]
+            : [id];
+        const removedSet = new Set(removedIds);
+        state.torrents = state.torrents.filter((x) => !removedSet.has(x.id));
         state.rid += 1;
         broadcastPacket({
           rid: state.rid,
           full_update: false,
-          removed: [id],
+          removed: removedIds,
           server_stats: computeStats(),
         });
-        return sendJson(res, 200, { id, removed: true, rid: state.rid });
+        return sendJson(res, 200, {
+          id,
+          removed: true,
+          rid: state.rid,
+          delete_mode: deleteMode,
+          removed_ids: removedIds,
+          unlinked_files: deleteFiles ? 1 : 0,
+          preserved_shared_paths:
+            deleteMode === "unlink_torrent_only" ? cluster.shared_files.length : 0,
+        });
       }
       if (torrentIdMatch && method === "GET") {
         const id = Number(torrentIdMatch[1]);
@@ -1124,9 +1741,24 @@ export async function startDemoServer({
         return sendJson(res, 200, { ok: true, fixture: "empty", count: 0 });
       }
 
+      if (pathname === "/api/v1/demo/unconfigured" && method === "POST") {
+        state.unconfigured = true;
+        return sendJson(res, 200, { ok: true, fixture: "unconfigured" });
+      }
+
       if (pathname === "/api/v1/demo/reset" && method === "POST") {
-        state.torrents = makeInitialTorrents();
-        state.filesByTorrent = makeInitialFiles();
+        const fresh = makeInitialState();
+        state.torrents = fresh.torrents;
+        state.filesByTorrent = fresh.filesByTorrent;
+        state.networkSettings = fresh.networkSettings;
+        state.tokens = fresh.tokens;
+        state.orphans = fresh.orphans;
+        state.lifecycle = fresh.lifecycle;
+        state.schedule = fresh.schedule;
+        state.trackersByTorrent = fresh.trackersByTorrent;
+        state.trackerPolicies = fresh.trackerPolicies;
+        state.updates = fresh.updates;
+        state.unconfigured = false;
         broadcastFullSnapshot();
         return sendJson(res, 200, { ok: true, fixture: "reset", count: state.torrents.length });
       }
