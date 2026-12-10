@@ -52,6 +52,12 @@ pub struct TorrentView {
     pub num_flushed: u32,
     pub total_size: u64,
     pub left_bytes: u64,
+    #[serde(default)]
+    pub download_rate_bps: u64,
+    #[serde(default)]
+    pub upload_rate_bps: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eta_secs: Option<u64>,
     pub uploaded_delta: u64,
     pub downloaded_delta: u64,
     pub connected_peers: usize,
@@ -125,6 +131,9 @@ impl TorrentView {
             num_flushed: snap.num_flushed,
             total_size: snap.total_size,
             left_bytes: snap.left_bytes,
+            download_rate_bps: snap.download_rate_bps,
+            upload_rate_bps: snap.upload_rate_bps,
+            eta_secs: snap.eta_secs,
             uploaded_delta: snap.uploaded_delta,
             downloaded_delta: snap.downloaded_delta,
             connected_peers: snap.connected_peers,
@@ -173,6 +182,14 @@ pub struct TorrentPatch {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub left_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub download_rate_bps: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upload_rate_bps: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eta_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eta_cleared: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub uploaded_delta: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub downloaded_delta: Option<u64>,
@@ -209,6 +226,7 @@ impl TorrentPatch {
         if old == new {
             return None;
         }
+        let eta_changed = old.eta_secs != new.eta_secs;
         let quarantine_changed = old.quarantine_reason != new.quarantine_reason;
         let tracker_domain_changed = old.primary_tracker_domain != new.primary_tracker_domain;
         Some(Self {
@@ -227,6 +245,12 @@ impl TorrentPatch {
             num_flushed: (old.num_flushed != new.num_flushed).then_some(new.num_flushed),
             total_size: (old.total_size != new.total_size).then_some(new.total_size),
             left_bytes: (old.left_bytes != new.left_bytes).then_some(new.left_bytes),
+            download_rate_bps: (old.download_rate_bps != new.download_rate_bps)
+                .then_some(new.download_rate_bps),
+            upload_rate_bps: (old.upload_rate_bps != new.upload_rate_bps)
+                .then_some(new.upload_rate_bps),
+            eta_secs: if eta_changed { new.eta_secs } else { None },
+            eta_cleared: (eta_changed && new.eta_secs.is_none()).then_some(true),
             uploaded_delta: (old.uploaded_delta != new.uploaded_delta)
                 .then_some(new.uploaded_delta),
             downloaded_delta: (old.downloaded_delta != new.downloaded_delta)
@@ -284,6 +308,10 @@ pub struct ServerStatsView {
     pub mse_fallback_peers: usize,
     #[serde(default)]
     pub blocked_internal_peers: u64,
+    #[serde(default)]
+    pub total_download_rate_bps: u64,
+    #[serde(default)]
+    pub total_upload_rate_bps: u64,
 }
 
 impl ServerStatsView {
@@ -312,6 +340,12 @@ impl ServerStatsView {
             stats.blocked_internal_peers = stats
                 .blocked_internal_peers
                 .saturating_add(t.blocked_internal_peers);
+            stats.total_download_rate_bps = stats
+                .total_download_rate_bps
+                .saturating_add(t.download_rate_bps);
+            stats.total_upload_rate_bps = stats
+                .total_upload_rate_bps
+                .saturating_add(t.upload_rate_bps);
         }
         stats
     }
@@ -1071,6 +1105,9 @@ mod tests {
             num_flushed: 16,
             total_size: 262_144,
             left_bytes: 0,
+            download_rate_bps: 0,
+            upload_rate_bps: 0,
+            eta_secs: None,
             uploaded_delta: 0,
             downloaded_delta: 0,
             connected_peers: 0,

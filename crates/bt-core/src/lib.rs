@@ -28,6 +28,7 @@ pub mod peer_conn;
 pub mod peer_table;
 pub mod picker;
 pub mod queue;
+pub mod rate_estimator;
 pub mod rate_limit;
 pub mod scanner;
 pub mod shard;
@@ -136,6 +137,10 @@ pub use picker::{
 pub use queue::{
     DEFAULT_SLOW_GRACE_MS, QueueConfig, QueueManager, QueueScheduleResult, QueuedTorrentSnapshot,
     ShareLimitAction, ShareLimitMode, ShareLimitPolicy, TorrentQueueKind,
+};
+pub use rate_estimator::{
+    MAX_DISPLAY_ETA_SECS, PEER_RATE_WINDOW_SECS, SlidingRateWindow, TORRENT_ETA_WINDOW_SECS,
+    TORRENT_RATE_WINDOW_SECS, TorrentRateTrackers,
 };
 pub use rate_limit::{
     AtomicTokenBucket, PeerRateBuckets, PeerRateLimiter, SessionRateLimiter, TorrentRateLimiters,

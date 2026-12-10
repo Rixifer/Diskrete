@@ -31,7 +31,7 @@ use crate::rate_limit::PeerRateLimiter;
 use crate::shard::SwarmDisk;
 
 /// Bounded per-peer outbound command channel capacity.
-pub const PEER_TX_CHANNEL_CAP: usize = 256;
+pub const PEER_TX_CHANNEL_CAP: usize = 512;
 /// Bounded uTP receive forwarding queue capacity.
 pub const UTP_RX_FORWARD_CAP: usize = 64;
 /// Default maximum allowed choked non-allowed-fast requests before disconnect.
@@ -1855,7 +1855,7 @@ pub async fn run_bound_peer_loop_with_services(
         return;
     }
 
-    let mut tcp_buf = vec![0_u8; 32 * 1024];
+    let mut tcp_buf = vec![0_u8; 64 * 1024];
     let mut disconnect_reason: Option<String> = None;
     let mut abort_local = false;
     let mut prefer_tcp_read = false;

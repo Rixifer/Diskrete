@@ -111,7 +111,10 @@ function areTorrentViewsEqual(a: TorrentView, b: TorrentView): boolean {
     (a.awaiting_file_selection ?? false) === (b.awaiting_file_selection ?? false) &&
     (a.quarantine_reason ?? null) === (b.quarantine_reason ?? null) &&
     (a.has_unregistered_tracker ?? false) === (b.has_unregistered_tracker ?? false) &&
-    (a.primary_tracker_domain ?? null) === (b.primary_tracker_domain ?? null)
+    (a.primary_tracker_domain ?? null) === (b.primary_tracker_domain ?? null) &&
+    (a.download_rate_bps ?? 0) === (b.download_rate_bps ?? 0) &&
+    (a.upload_rate_bps ?? 0) === (b.upload_rate_bps ?? 0) &&
+    (a.eta_secs ?? null) === (b.eta_secs ?? null)
   );
 }
 
@@ -169,6 +172,29 @@ function applyTorrentPatch(existing: TorrentView, patch: TorrentPatch): TorrentV
   }
   if (patch.left_bytes !== undefined && patch.left_bytes !== existing.left_bytes) {
     next.left_bytes = patch.left_bytes;
+    changed = true;
+  }
+  if (
+    patch.download_rate_bps !== undefined &&
+    patch.download_rate_bps !== existing.download_rate_bps
+  ) {
+    next.download_rate_bps = patch.download_rate_bps;
+    changed = true;
+  }
+  if (
+    patch.upload_rate_bps !== undefined &&
+    patch.upload_rate_bps !== existing.upload_rate_bps
+  ) {
+    next.upload_rate_bps = patch.upload_rate_bps;
+    changed = true;
+  }
+  if (patch.eta_cleared) {
+    if (existing.eta_secs != null) {
+      next.eta_secs = null;
+      changed = true;
+    }
+  } else if (patch.eta_secs !== undefined && patch.eta_secs !== existing.eta_secs) {
+    next.eta_secs = patch.eta_secs;
     changed = true;
   }
   if (patch.uploaded_delta !== undefined && patch.uploaded_delta !== existing.uploaded_delta) {

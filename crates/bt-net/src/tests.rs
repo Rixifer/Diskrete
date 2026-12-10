@@ -658,6 +658,70 @@ async fn clearnet_interface_dns_only_selects_active_non_loopback_interfaces() {
 }
 
 #[test]
+fn clearnet_dns_ranking_deprioritizes_virtual_host_switches() {
+    let wsl_vethernet = bt_sys::OsInterfaceInfo {
+        index: InterfaceIndex(10),
+        name: "vEthernet (WSL (Hyper-V firewall))".to_owned(),
+        is_up: true,
+        ipv4_addrs: vec![Ipv4Addr::new(172, 24, 160, 1)],
+        ipv6_addrs: Vec::new(),
+        dns_servers: vec![IpAddr::V4(Ipv4Addr::new(172, 24, 160, 1))],
+        os_luid: None,
+        os_guid: None,
+    };
+    let default_switch = bt_sys::OsInterfaceInfo {
+        index: InterfaceIndex(11),
+        name: "vEthernet (Default Switch)".to_owned(),
+        is_up: true,
+        ipv4_addrs: vec![Ipv4Addr::new(172, 20, 0, 1)],
+        ipv6_addrs: Vec::new(),
+        dns_servers: vec![IpAddr::V4(Ipv4Addr::new(172, 20, 0, 1))],
+        os_luid: None,
+        os_guid: None,
+    };
+    let physical_eth = bt_sys::OsInterfaceInfo {
+        index: InterfaceIndex(12),
+        name: "Ethernet".to_owned(),
+        is_up: true,
+        ipv4_addrs: vec![Ipv4Addr::new(192, 168, 1, 20)],
+        ipv6_addrs: Vec::new(),
+        dns_servers: vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))],
+        os_luid: None,
+        os_guid: None,
+    };
+    let vpn_wg = bt_sys::OsInterfaceInfo {
+        index: InterfaceIndex(13),
+        name: "wg0".to_owned(),
+        is_up: true,
+        ipv4_addrs: vec![Ipv4Addr::new(10, 64, 0, 2)],
+        ipv6_addrs: Vec::new(),
+        dns_servers: vec![IpAddr::V4(Ipv4Addr::new(10, 64, 0, 1))],
+        os_luid: None,
+        os_guid: None,
+    };
+
+    let without_vpn = compartment::select_clearnet_dns_interfaces(
+        &[
+            wsl_vethernet.clone(),
+            default_switch.clone(),
+            physical_eth.clone(),
+        ],
+        AddressFamilyPolicy::Ipv4Only,
+    );
+    let names_no_vpn: Vec<&str> = without_vpn.iter().map(|(i, ..)| i.name.as_str()).collect();
+    assert_eq!(names_no_vpn.first().copied(), Some("Ethernet"));
+    assert_eq!(names_no_vpn.len(), 3);
+
+    let with_vpn = compartment::select_clearnet_dns_interfaces(
+        &[wsl_vethernet, default_switch, physical_eth, vpn_wg],
+        AddressFamilyPolicy::Ipv4Only,
+    );
+    let names_with_vpn: Vec<&str> = with_vpn.iter().map(|(i, ..)| i.name.as_str()).collect();
+    assert_eq!(names_with_vpn.first().copied(), Some("wg0"));
+    assert_eq!(names_with_vpn.get(1).copied(), Some("Ethernet"));
+}
+
+#[test]
 fn sec08_fe80_link_local_v6_ignored_and_routable_preferred() {
     let fe80 = Ipv6Addr::new(0xfe80, 0, 0, 0, 0x1111, 0x2222, 0x3333, 0x4444);
     let routable_v6 = Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0x42);

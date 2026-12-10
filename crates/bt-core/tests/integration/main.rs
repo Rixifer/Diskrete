@@ -24,5 +24,6 @@ mod scale_10k;
 mod security_audit;
 mod selection_and_quarantine;
 mod swarm_e2e;
+mod throughput_lab;
 mod upload_backpressure;
 mod vpn_nat_pmp_isolation;

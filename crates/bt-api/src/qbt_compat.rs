@@ -1087,14 +1087,16 @@ async fn build_qbt_info_list(
             } else {
                 (view.progress_ppm as f64) / 1_000_000.0
             },
-            dlspeed: 0,
-            upspeed: 0,
+            dlspeed: view.download_rate_bps,
+            upspeed: view.upload_rate_bps,
             num_seeds: usize::from(view.is_seeding),
             num_leechs: view.connected_peers,
             num_complete: usize::from(view.is_seeding),
             num_incomplete: view.known_peers,
             ratio,
-            eta: 8_640_000,
+            eta: view.eta_secs.map_or(8_640_000, |e| {
+                i64::try_from(e).unwrap_or(8_640_000).min(8_640_000)
+            }),
             state,
             seq_dl: false,
             f_l_piece_prio: false,

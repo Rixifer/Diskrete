@@ -43,16 +43,31 @@ use crate::peer_table::{
     DEFAULT_MAX_PEERS_ACTIVE, DEFAULT_MAX_PEERS_PAUSED, PeerConnState, PeerKey, PeerSource,
     PeerTable,
 };
-use crate::picker::{PickPeerContext, PickerConfig, PiecePicker};
+use crate::picker::{DEFAULT_MAX_PARTIAL_BYTES, PickPeerContext, PickerConfig, PiecePicker};
 use crate::queue::ShareLimitPolicy;
+use crate::rate_estimator::{SlidingRateWindow, TorrentRateTrackers};
 use crate::smart_ban::{SmartBan, smart_ban_block_digest};
 use crate::{CoreError, SessionConfig};
 
 type PendingHashReqKey = ([u8; 32], u8, u32, u32, u8);
 type PendingHashReqMap = HashMap<PeerKey, HashSet<PendingHashReqKey>>;
 
-/// Default request pipeline depth per unchoked peer (`16` blocks = 256 KiB).
-pub const DEFAULT_PEER_PIPELINE_DEPTH: usize = 16;
+/// Default request pipeline depth per unchoked peer (`32` blocks = 512 KiB).
+pub const DEFAULT_PEER_PIPELINE_DEPTH: usize = 32;
+/// Minimum adaptive request pipeline depth after timeouts.
+pub const MIN_PEER_PIPELINE_DEPTH: usize = 4;
+/// Maximum adaptive request pipeline depth per peer.
+pub const MAX_PEER_PIPELINE_DEPTH: usize = 250;
+/// Lower bound for stalled block request timeout (`10 s`).
+pub const MIN_BLOCK_REQUEST_TIMEOUT_MS: u64 = 10_000;
+/// Upper bound for stalled block request timeout (`30 s`).
+pub const MAX_BLOCK_REQUEST_TIMEOUT_MS: u64 = 30_000;
+const RATE_TICK_INTERVAL_MS: u64 = 1_000;
+const FAST_DIAL_INTERVAL_MS: u64 = 2_000;
+const FAST_DIAL_PEER_THRESHOLD: usize = 40;
+const DHT_REFRESH_INTERVAL_MS: u64 = 30_000;
+const DHT_MIN_ACTIVE_PEERS: usize = 30;
+const DHT_MIN_UNCHOKED_PEERS: usize = 15;
 /// Default PEX broadcast interval (`60 s`).
 pub const DEFAULT_PEX_INTERVAL_MS: u64 = 60_000;
 /// Default metadata piece request timeout (`5 s`).
@@ -157,6 +172,9 @@ pub struct TorrentStatusSnapshot {
     pub num_flushed: u32,
     pub total_size: u64,
     pub left_bytes: u64,
+    pub download_rate_bps: u64,
+    pub upload_rate_bps: u64,
+    pub eta_secs: Option<u64>,
     pub uploaded_delta: u64,
     pub downloaded_delta: u64,
     pub connected_peers: usize,
@@ -332,14 +350,14 @@ pub struct ActivePeerHandle {
     pub suggested_pieces: Vec<u32>,
     pub in_flight_requests: usize,
     pub max_pipeline: usize,
+    pub remote_reqq: Option<usize>,
     pub is_reverse: bool,
     pub ewma_block_ms: Option<u64>,
     pub ewma_dev_ms: Option<u64>,
     pub pending_request_times: HashMap<(u32, u32), u64>,
     pub inflight_hash_requests: Arc<AtomicUsize>,
-    pub dl_window_bytes: u64,
-    pub ul_window_bytes: u64,
-    pub rate_window_start_ms: u64,
+    pub dl_rate: SlidingRateWindow<6>,
+    pub ul_rate: SlidingRateWindow<6>,
     /// Accepted inbound block requests `(piece, begin, length, via_allowed_fast)` whose disk read
     /// has not been issued yet (pull-based upload backpressure queue, oldest first).
     pub pending_upload_requests: VecDeque<(u32, u32, u32, bool)>,
@@ -612,6 +630,7 @@ pub struct TorrentSwarm {
     last_lsd_ms: u64,
     last_dht_lookup_ms: u64,
     last_dial_ms: u64,
+    last_rate_tick_ms: u64,
     last_clock_ms: u64,
     pub queue_position: u32,
     pub force_start: bool,
@@ -642,6 +661,7 @@ pub struct TorrentSwarm {
     unverified_upload_bits: Option<Vec<u8>>,
     lazy_verifying_pieces: HashSet<u32>,
     lazy_upload_waiters: HashMap<u32, Vec<(PeerKey, u32, u32, bool)>>,
+    rate_trackers: Option<Box<TorrentRateTrackers>>,
 }
 
 /// Identity & path tuple passed into [`TorrentSwarm`] constructors.
@@ -654,6 +674,12 @@ pub struct SwarmIdentity {
 }
 
 impl TorrentSwarm {
+    /// Returns whether this swarm holds active 1 Hz rate smoothing trackers.
+    #[must_use]
+    pub const fn has_active_rate_trackers(&self) -> bool {
+        self.rate_trackers.is_some()
+    }
+
     /// Returns this swarm's active [`PrivacyPolicy`].
     #[must_use]
     pub(crate) fn privacy_policy(&self) -> &PrivacyPolicy {
@@ -707,6 +733,7 @@ impl TorrentSwarm {
         let all_have = PiecePicker::all_have_bitfield(num_pieces, &have_bits);
 
         let mut picker_cfg = config.picker_config.clone();
+        apply_default_partial_headroom(&mut picker_cfg, metainfo.piece_length);
         if is_private {
             picker_cfg.auto_sequential_threshold = None;
         }
@@ -896,6 +923,7 @@ impl TorrentSwarm {
             last_lsd_ms: 0,
             last_dht_lookup_ms: 0,
             last_dial_ms: 0,
+            last_rate_tick_ms: now_ms,
             last_clock_ms: now_ms,
             queue_position: config.queue_position,
             force_start: config.force_start,
@@ -921,6 +949,7 @@ impl TorrentSwarm {
             unverified_upload_bits,
             lazy_verifying_pieces: HashSet::new(),
             lazy_upload_waiters: HashMap::new(),
+            rate_trackers: None,
         };
 
         if has_initial_file_priorities {
@@ -1058,6 +1087,7 @@ impl TorrentSwarm {
             last_lsd_ms: 0,
             last_dht_lookup_ms: 0,
             last_dial_ms: 0,
+            last_rate_tick_ms: now_ms,
             last_clock_ms: now_ms,
             queue_position: config.queue_position,
             force_start: config.force_start,
@@ -1083,6 +1113,7 @@ impl TorrentSwarm {
             unverified_upload_bits: None,
             lazy_verifying_pieces: HashSet::new(),
             lazy_upload_waiters: HashMap::new(),
+            rate_trackers: None,
         };
 
         if !swarm.paused {
@@ -1187,30 +1218,31 @@ impl TorrentSwarm {
         if bytes > 0 {
             self.inactive_seeding_started_ms = None;
         }
+        let mut peer_ul_bps = None;
         if let Some(p) = self.active_peers.get_mut(&peer_key) {
-            p.ul_window_bytes = p.ul_window_bytes.saturating_add(bytes);
+            p.ul_rate.record(bytes, now_ms);
+            if bytes > 0 {
+                peer_ul_bps = Some(p.ul_rate.rate_bps(now_ms));
+            }
         }
         if let Some(entry) = self.peer_table.get_mut(peer_key) {
             entry.tx_bytes = entry.tx_bytes.saturating_add(bytes);
-            if bytes > 0 {
-                let win_start = self
-                    .active_peers
-                    .get(&peer_key)
-                    .map_or(now_ms, |p| p.rate_window_start_ms);
-                let elapsed_ms = now_ms.saturating_sub(win_start).max(1_000);
-                let win_bytes = self
-                    .active_peers
-                    .get(&peer_key)
-                    .map_or(bytes, |p| p.ul_window_bytes);
-                let bps = u64::try_from(
-                    u128::from(win_bytes)
-                        .saturating_mul(1_000)
-                        .checked_div(u128::from(elapsed_ms))
-                        .unwrap_or(0),
-                )
-                .unwrap_or(u64::MAX);
+            if let Some(bps) = peer_ul_bps {
                 entry.upload_rate_bps = bps;
             }
+        }
+        if bytes > 0 {
+            let is_finished = self.picker.as_ref().is_some_and(PiecePicker::is_finished);
+            let trackers = self
+                .rate_trackers
+                .get_or_insert_with(|| Box::new(TorrentRateTrackers::new(now_ms)));
+            trackers.record_upload(
+                bytes,
+                now_ms,
+                self.left_bytes,
+                self.metadata_known,
+                is_finished,
+            );
         }
         if let Some(ref mut ts) = self.tracker_state {
             ts.record_session_traffic(bytes, 0, self.left_bytes);
@@ -1323,14 +1355,14 @@ impl TorrentSwarm {
                 suggested_pieces: Vec::new(),
                 in_flight_requests: 0,
                 max_pipeline: DEFAULT_PEER_PIPELINE_DEPTH,
+                remote_reqq: None,
                 is_reverse: false,
                 ewma_block_ms: None,
                 ewma_dev_ms: None,
                 pending_request_times: HashMap::new(),
                 inflight_hash_requests: Arc::new(AtomicUsize::new(0)),
-                dl_window_bytes: 0,
-                ul_window_bytes: 0,
-                rate_window_start_ms: now_ms,
+                dl_rate: SlidingRateWindow::new(now_ms),
+                ul_rate: SlidingRateWindow::new(now_ms),
                 pending_upload_requests: VecDeque::new(),
                 upload_inflight_bytes: 0,
             },
@@ -1466,6 +1498,13 @@ impl TorrentSwarm {
                     if let Some(uo) = ext.upload_only {
                         p.upload_only = uo;
                     }
+                    if let Some(reqq) = ext.reqq {
+                        let cap = usize::try_from(reqq)
+                            .unwrap_or(MAX_PEER_PIPELINE_DEPTH)
+                            .clamp(1, MAX_PEER_PIPELINE_DEPTH);
+                        p.remote_reqq = Some(cap);
+                        p.max_pipeline = p.max_pipeline.min(cap).max(1);
+                    }
                 }
                 if let Some(entry) = self.peer_table.get_mut(peer_key) {
                     entry.supports_holepunch =
@@ -1517,11 +1556,13 @@ impl TorrentSwarm {
                     );
                     return;
                 }
+                let mut inserted_any = false;
                 for p in pex.filtered_added() {
                     if let Some(pk) =
                         self.peer_table
                             .insert_or_get(p.addr, PeerSource::Pex, blocklist)
                     {
+                        inserted_any = true;
                         if (p.flags.0 & bt_wire::PexFlags::ENCRYPTION) != 0 {
                             self.record_peer_mse_advertised(pk);
                         }
@@ -1529,6 +1570,27 @@ impl TorrentSwarm {
                             && let Some(entry) = self.peer_table.get_mut(pk)
                         {
                             entry.supports_utp = true;
+                        }
+                    }
+                }
+                let is_finished = self.picker.as_ref().is_some_and(PiecePicker::is_finished);
+                if inserted_any && !self.paused && !is_finished {
+                    let avail = self
+                        .config
+                        .max_peers_per_torrent
+                        .saturating_sub(self.active_peers.len());
+                    if avail > 0 {
+                        let candidates =
+                            self.peer_table
+                                .select_connect_candidates(now_ms, 5_000, avail.min(16));
+                        if !candidates.is_empty() {
+                            for &(pk, _) in &candidates {
+                                if let Some(e) = self.peer_table.get_mut(pk) {
+                                    e.state = PeerConnState::Connecting;
+                                    e.last_attempt_ms = Some(now_ms);
+                                }
+                            }
+                            effects.push(SwarmEffect::DialPeers(candidates));
                         }
                     }
                 }
@@ -1545,6 +1607,10 @@ impl TorrentSwarm {
                 if let Some(p) = self.active_peers.get_mut(&peer_key) {
                     p.peer_choking = true;
                     p.in_flight_requests = 0;
+                    p.pending_request_times.clear();
+                }
+                if let Some(entry) = self.peer_table.get_mut(peer_key) {
+                    entry.has_pending_request_since_ms = None;
                 }
                 if let Some(ref mut picker) = self.picker {
                     picker.abort_peer_requests(peer_key.0);
@@ -2333,6 +2399,7 @@ impl TorrentSwarm {
             let total_size = built.storage.total_size;
             let num_pieces = built.storage.num_pieces();
             let mut picker_cfg = self.config.picker_config.clone();
+            apply_default_partial_headroom(&mut picker_cfg, metainfo.piece_length);
             if self.is_private {
                 picker_cfg.auto_sequential_threshold = None;
             }
@@ -2611,21 +2678,25 @@ impl TorrentSwarm {
         if let Some(ts) = self.tracker_state.as_mut() {
             ts.record_session_traffic(0, data_len, self.left_bytes);
         }
+        if data_len > 0 {
+            let is_finished = self.picker.as_ref().is_some_and(PiecePicker::is_finished);
+            let trackers = self
+                .rate_trackers
+                .get_or_insert_with(|| Box::new(TorrentRateTrackers::new(now_ms)));
+            trackers.record_download(
+                data_len,
+                now_ms,
+                self.left_bytes,
+                self.metadata_known,
+                is_finished,
+            );
+        }
         let mut oldest_pending = None;
         let mut win_dl_bps = None;
         if let Some(p) = self.active_peers.get_mut(&peer_key) {
             p.in_flight_requests = p.in_flight_requests.saturating_sub(1);
-            p.dl_window_bytes = p.dl_window_bytes.saturating_add(data_len);
-            let elapsed_ms = now_ms.saturating_sub(p.rate_window_start_ms).max(1_000);
-            win_dl_bps = Some(
-                u64::try_from(
-                    u128::from(p.dl_window_bytes)
-                        .saturating_mul(1_000)
-                        .checked_div(u128::from(elapsed_ms))
-                        .unwrap_or(0),
-                )
-                .unwrap_or(u64::MAX),
-            );
+            p.dl_rate.record(data_len, now_ms);
+            win_dl_bps = Some(p.dl_rate.rate_bps(now_ms));
             if let Some(sent_ms) = p.pending_request_times.remove(&(index, begin)) {
                 let sample = now_ms.saturating_sub(sent_ms).max(1);
                 match (p.ewma_block_ms, p.ewma_dev_ms) {
@@ -2682,8 +2753,15 @@ impl TorrentSwarm {
             {
                 for cancel_peer_id in cancels {
                     let cancel_pk = PeerKey(cancel_peer_id);
-                    if let Some(cp) = self.active_peers.get_mut(&cancel_pk) {
+                    let cancel_oldest = if let Some(cp) = self.active_peers.get_mut(&cancel_pk) {
                         cp.in_flight_requests = cp.in_flight_requests.saturating_sub(1);
+                        cp.pending_request_times.remove(&(index, off));
+                        cp.pending_request_times.values().copied().min()
+                    } else {
+                        None
+                    };
+                    if let Some(entry) = self.peer_table.get_mut(cancel_pk) {
+                        entry.has_pending_request_since_ms = cancel_oldest;
                     }
                     effects.push(SwarmEffect::SendPeerCmd(
                         cancel_pk,
@@ -3588,6 +3666,9 @@ impl TorrentSwarm {
         }
 
         let finished = self.picker.as_ref().is_some_and(PiecePicker::is_finished);
+        if finished && let Some(ref mut rt) = self.rate_trackers {
+            rt.clear_download_on_finish();
+        }
         if let Some(ref mut ts) = self.tracker_state {
             ts.record_session_traffic(0, 0, self.left_bytes);
             if finished {
@@ -3929,37 +4010,96 @@ impl TorrentSwarm {
             self.retry_metadata_from_honest_peers(now_ms, &mut effects);
         }
 
-        // 2. Roll per-peer throughput rates, snubbing state, inactive seeding, and choker sweep.
+        // 2. Roll per-peer smoothed rates, expire stalled requests, scale adaptive pipelines,
+        // and run choker sweep.
+        let blk_sz = self.config.picker_config.block_size.max(1);
+        let is_seeding = self.picker.as_ref().is_some_and(PiecePicker::is_finished);
         let mut total_ul_bps = 0_u64;
-        let peer_rate_updates: Vec<(PeerKey, u64, u64, Option<u64>)> = self
-            .active_peers
-            .values_mut()
-            .map(|p| {
-                let elapsed_ms = now_ms.saturating_sub(p.rate_window_start_ms).max(1_000);
-                let dl_bps = u64::try_from(
-                    u128::from(p.dl_window_bytes)
-                        .saturating_mul(1_000)
-                        .checked_div(u128::from(elapsed_ms))
-                        .unwrap_or(0),
-                )
-                .unwrap_or(u64::MAX);
-                let ul_bps = u64::try_from(
-                    u128::from(p.ul_window_bytes)
-                        .saturating_mul(1_000)
-                        .checked_div(u128::from(elapsed_ms))
-                        .unwrap_or(0),
-                )
-                .unwrap_or(u64::MAX);
-                total_ul_bps = total_ul_bps.saturating_add(ul_bps);
-                if now_ms.saturating_sub(p.rate_window_start_ms) >= 5_000 {
-                    p.dl_window_bytes = 0;
-                    p.ul_window_bytes = 0;
-                    p.rate_window_start_ms = now_ms;
-                }
-                let oldest_pending = p.pending_request_times.values().copied().min();
-                (p.key, dl_bps, ul_bps, oldest_pending)
-            })
-            .collect();
+        let mut need_pipeline_refill = false;
+        let mut timed_out_requests: Vec<(PeerKey, u32, u32)> = Vec::new();
+        let mut peer_rate_updates: Vec<(PeerKey, u64, u64, Option<u64>)> =
+            Vec::with_capacity(self.active_peers.len());
+
+        for p in self.active_peers.values_mut() {
+            p.dl_rate.advance(now_ms);
+            p.ul_rate.advance(now_ms);
+            let dl_bps = p.dl_rate.rate_bps(now_ms);
+            let ul_bps = p.ul_rate.rate_bps(now_ms);
+            total_ul_bps = total_ul_bps.saturating_add(ul_bps);
+
+            let timeout_ms = match (p.ewma_block_ms, p.ewma_dev_ms) {
+                (Some(avg), Some(dev)) => avg
+                    .saturating_mul(4)
+                    .saturating_add(dev.saturating_mul(4))
+                    .clamp(MIN_BLOCK_REQUEST_TIMEOUT_MS, MAX_BLOCK_REQUEST_TIMEOUT_MS),
+                _ => MIN_BLOCK_REQUEST_TIMEOUT_MS,
+            };
+            let mut expired_keys: Vec<(u32, u32)> = p
+                .pending_request_times
+                .iter()
+                .filter_map(|(&(piece, begin), &sent_ms)| {
+                    (now_ms.saturating_sub(sent_ms) >= timeout_ms).then_some((piece, begin))
+                })
+                .collect();
+            expired_keys.sort_unstable();
+            let had_timeout = !expired_keys.is_empty();
+            for (piece, begin) in expired_keys {
+                p.pending_request_times.remove(&(piece, begin));
+                p.in_flight_requests = p.in_flight_requests.saturating_sub(1);
+                timed_out_requests.push((p.key, piece, begin));
+            }
+
+            let cap = p
+                .remote_reqq
+                .unwrap_or(MAX_PEER_PIPELINE_DEPTH)
+                .clamp(1, MAX_PEER_PIPELINE_DEPTH);
+            let prev_max_pipeline = p.max_pipeline;
+            if had_timeout {
+                let shrunk = p.max_pipeline.checked_div(2).unwrap_or(1);
+                p.max_pipeline = shrunk.max(MIN_PEER_PIPELINE_DEPTH.min(cap)).min(cap);
+                need_pipeline_refill = true;
+            } else if !is_seeding && dl_bps > 0 {
+                let denom = u64::from(blk_sz).saturating_mul(2).max(1);
+                let target_blocks = dl_bps.saturating_mul(3).checked_div(denom).unwrap_or(0);
+                let floor = DEFAULT_PEER_PIPELINE_DEPTH.min(cap);
+                p.max_pipeline = usize::try_from(target_blocks)
+                    .unwrap_or(cap)
+                    .clamp(floor, cap);
+            }
+            if !p.peer_choking
+                && p.max_pipeline > prev_max_pipeline
+                && p.in_flight_requests < p.max_pipeline
+            {
+                need_pipeline_refill = true;
+            }
+
+            let oldest_pending = p.pending_request_times.values().copied().min();
+            peer_rate_updates.push((p.key, dl_bps, ul_bps, oldest_pending));
+        }
+
+        for (pk, piece, begin) in timed_out_requests {
+            let block_idx = begin.checked_div(blk_sz).unwrap_or(0);
+            let (off, len) = self
+                .picker
+                .as_ref()
+                .and_then(|pk_state| pk_state.block_geometry(piece, block_idx))
+                .unwrap_or((begin, blk_sz));
+            if let Some(ref mut picker) = self.picker {
+                picker.abort_download(piece, block_idx, pk.0);
+            }
+            effects.push(SwarmEffect::SendPeerCmd(
+                pk,
+                PeerTxCmd::SendCancel {
+                    index: piece,
+                    begin: off,
+                    length: len,
+                },
+            ));
+        }
+        if need_pipeline_refill {
+            self.refill_all_pipelines(now_ms, &mut effects);
+        }
+
         for (pk, dl_bps, ul_bps, oldest_pending) in peer_rate_updates {
             if let Some(entry) = self.peer_table.get_mut(pk) {
                 entry.download_rate_bps = dl_bps;
@@ -3967,7 +4107,15 @@ impl TorrentSwarm {
                 entry.has_pending_request_since_ms = oldest_pending;
             }
         }
-        let is_seeding = self.picker.as_ref().is_some_and(PiecePicker::is_finished);
+        if let Some(ref mut rt) = self.rate_trackers {
+            let _ = rt.on_tick(now_ms, self.left_bytes, self.metadata_known, is_seeding);
+            if self.active_peers.is_empty() && rt.is_idle(now_ms) {
+                self.rate_trackers = None;
+            }
+        }
+        if now_ms.saturating_sub(self.last_rate_tick_ms) >= RATE_TICK_INTERVAL_MS {
+            self.last_rate_tick_ms = now_ms;
+        }
         if is_seeding && total_ul_bps == 0 {
             if self.inactive_seeding_started_ms.is_none() {
                 self.inactive_seeding_started_ms = Some(now_ms);
@@ -4052,16 +4200,28 @@ impl TorrentSwarm {
 
         // 5. Periodic candidate dial sweep when under peer target.
         let is_finished = self.picker.as_ref().is_some_and(PiecePicker::is_finished);
-        if now_ms.saturating_sub(self.last_dial_ms) >= 5_000 {
+        let dial_interval = if self.active_peers.len() < FAST_DIAL_PEER_THRESHOLD {
+            FAST_DIAL_INTERVAL_MS
+        } else {
+            5_000
+        };
+        let dial_batch_cap = if self.active_peers.len() < FAST_DIAL_PEER_THRESHOLD {
+            24
+        } else {
+            12
+        };
+        if now_ms.saturating_sub(self.last_dial_ms) >= dial_interval {
             self.last_dial_ms = now_ms;
             let avail = self
                 .config
                 .max_peers_per_torrent
                 .saturating_sub(self.active_peers.len());
             if avail > 0 && !is_finished {
-                let candidates =
-                    self.peer_table
-                        .select_connect_candidates(now_ms, 5_000, avail.min(8));
+                let candidates = self.peer_table.select_connect_candidates(
+                    now_ms,
+                    5_000,
+                    avail.min(dial_batch_cap),
+                );
                 if !candidates.is_empty() {
                     for &(pk, _) in &candidates {
                         if let Some(e) = self.peer_table.get_mut(pk) {
@@ -4075,10 +4235,16 @@ impl TorrentSwarm {
         }
 
         // 6. Periodic DHT refresh for active public downloads needing peers.
+        let unchoked_peers = self
+            .active_peers
+            .values()
+            .filter(|p| !p.peer_choking)
+            .count();
         if !self.is_private
             && !is_finished
-            && self.active_peers.len() < 20
-            && now_ms.saturating_sub(self.last_dht_lookup_ms) >= 45_000
+            && (self.active_peers.len() < DHT_MIN_ACTIVE_PEERS
+                || unchoked_peers < DHT_MIN_UNCHOKED_PEERS)
+            && now_ms.saturating_sub(self.last_dht_lookup_ms) >= DHT_REFRESH_INTERVAL_MS
         {
             self.last_dht_lookup_ms = now_ms;
             effects.push(SwarmEffect::SendDhtGetPeers {
@@ -4113,6 +4279,10 @@ impl TorrentSwarm {
         {
             earliest = Some(earliest.map_or(t, |cur| cur.min(t)));
         }
+        if !self.active_peers.is_empty() || self.rate_trackers.is_some() {
+            let rate_due = self.last_rate_tick_ms.saturating_add(RATE_TICK_INTERVAL_MS);
+            earliest = Some(earliest.map_or(rate_due, |cur| cur.min(rate_due)));
+        }
         if !self.active_peers.is_empty() {
             let choke_due = self
                 .last_choke_ms
@@ -4135,14 +4305,29 @@ impl TorrentSwarm {
         }
         let is_finished = self.picker.as_ref().is_some_and(PiecePicker::is_finished);
         if !is_finished {
-            if !self.is_private && self.active_peers.len() < 20 {
-                let dht_due = self.last_dht_lookup_ms.saturating_add(45_000);
+            let unchoked_peers = self
+                .active_peers
+                .values()
+                .filter(|p| !p.peer_choking)
+                .count();
+            if !self.is_private
+                && (self.active_peers.len() < DHT_MIN_ACTIVE_PEERS
+                    || unchoked_peers < DHT_MIN_UNCHOKED_PEERS)
+            {
+                let dht_due = self
+                    .last_dht_lookup_ms
+                    .saturating_add(DHT_REFRESH_INTERVAL_MS);
                 earliest = Some(earliest.map_or(dht_due, |cur| cur.min(dht_due)));
             }
             if self.active_peers.len() < self.config.max_peers_per_torrent
                 && self.peer_table.len() > self.active_peers.len()
             {
-                let dial_due = self.last_dial_ms.saturating_add(5_000);
+                let dial_interval = if self.active_peers.len() < FAST_DIAL_PEER_THRESHOLD {
+                    FAST_DIAL_INTERVAL_MS
+                } else {
+                    5_000
+                };
+                let dial_due = self.last_dial_ms.saturating_add(dial_interval);
                 earliest = Some(earliest.map_or(dial_due, |cur| cur.min(dial_due)));
             }
         }
@@ -4198,6 +4383,7 @@ impl TorrentSwarm {
         self.paused = true;
         self.paused_for_exit_change = false;
         self.exit_rotation_resume_at_ms = None;
+        self.rate_trackers = None;
         self.peer_table
             .set_max_entries(self.config.max_peers_paused);
         let mut effects = Vec::new();
@@ -5014,6 +5200,25 @@ impl TorrentSwarm {
             } else {
                 (0, 0, 0, 0, false, false, false)
             };
+        let (download_rate_bps, upload_rate_bps, eta_secs) = if self.paused {
+            (0, 0, None)
+        } else if let Some(ref rt) = self.rate_trackers {
+            (
+                if is_finished {
+                    0
+                } else {
+                    rt.published_dl_bps()
+                },
+                rt.published_ul_bps(),
+                if is_finished {
+                    None
+                } else {
+                    rt.published_eta_secs()
+                },
+            )
+        } else {
+            (0, 0, None)
+        };
         TorrentStatusSnapshot {
             id: self.id,
             generation: self.generation,
@@ -5031,6 +5236,9 @@ impl TorrentSwarm {
             num_flushed,
             total_size,
             left_bytes: self.left_bytes,
+            download_rate_bps,
+            upload_rate_bps,
+            eta_secs,
             uploaded_delta: self.uploaded_delta,
             downloaded_delta: self.downloaded_delta,
             connected_peers: self.active_peers.len(),
@@ -5175,5 +5383,14 @@ fn clear_lazy_upload_bit(bits: &mut Option<Vec<u8>>, piece: u32) {
     }
     if buf.iter().all(|&b| b == 0) {
         *bits = None;
+    }
+}
+
+fn apply_default_partial_headroom(picker_cfg: &mut PickerConfig, piece_length: u32) {
+    if picker_cfg.max_partial_bytes == DEFAULT_MAX_PARTIAL_BYTES {
+        let min_for_16_pieces = u64::from(piece_length)
+            .saturating_mul(16)
+            .min(128 * 1024 * 1024);
+        picker_cfg.max_partial_bytes = picker_cfg.max_partial_bytes.max(min_for_16_pieces);
     }
 }

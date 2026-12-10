@@ -1214,7 +1214,7 @@ impl SwarmShard {
         let mut all_effects = Vec::with_capacity(due_ids.len());
         for &id in &due_ids {
             if let Some(swarm) = self.torrents.get_mut(&id) {
-                if !swarm.active_peers.is_empty() {
+                if !swarm.active_peers.is_empty() || swarm.has_active_rate_trackers() {
                     any_active_peers = true;
                 }
                 let eff = swarm.on_tick(now_ms, &policy, backend, client_opt.as_deref());

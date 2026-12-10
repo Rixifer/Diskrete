@@ -68,6 +68,7 @@ export interface TorrentView {
   download_rate_bps?: number;
   upload_rate_bps?: number;
   eta_secs?: number | null;
+  eta_cleared?: boolean;
 }
 
 export interface TorrentPatch {
@@ -102,6 +103,7 @@ export interface TorrentPatch {
   download_rate_bps?: number;
   upload_rate_bps?: number;
   eta_secs?: number | null;
+  eta_cleared?: boolean;
 }
 
 export interface ServerStatsView {
@@ -116,6 +118,8 @@ export interface ServerStatsView {
   encrypted_peers?: number;
   mse_fallback_peers?: number;
   blocked_internal_peers?: number;
+  total_download_rate_bps?: number;
+  total_upload_rate_bps?: number;
 }
 
 /** Rust flattens `DeltaSyncFrame` onto `DeltaSyncPacket`. */

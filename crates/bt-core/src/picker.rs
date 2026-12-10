@@ -8,8 +8,8 @@ use bt_disk::BLOCK_SIZE;
 use bt_sim::DeterministicRng;
 use smallvec::SmallVec;
 
-/// Default maximum total bytes allowed across simultaneous partial pieces (`32 MiB`).
-pub const DEFAULT_MAX_PARTIAL_BYTES: u64 = 32 * 1024 * 1024;
+/// Default maximum total bytes allowed across simultaneous partial pieces (`64 MiB`).
+pub const DEFAULT_MAX_PARTIAL_BYTES: u64 = 64 * 1024 * 1024;
 /// Default maximum active 4 MiB HDD extents tracked for locality affinity.
 pub const DEFAULT_MAX_ACTIVE_EXTENTS: usize = 5;
 /// Extent size for HDD locality affinity (`4 MiB`).

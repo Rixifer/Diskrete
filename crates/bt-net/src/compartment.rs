@@ -1062,6 +1062,7 @@ impl CompartmentSocketCore {
         };
         let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP)).map_err(map_io_err)?;
         sock.set_nonblocking(true).map_err(map_io_err)?;
+        let _ = sock.set_tcp_nodelay(true);
         if domain == Domain::IPV6 {
             sock.set_only_v6(true).map_err(map_io_err)?;
         }
@@ -2754,11 +2755,36 @@ fn is_likely_tunnel_interface_name(name: &str) -> bool {
     .any(|kw| lower.contains(kw))
 }
 
+fn is_likely_virtual_host_interface_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    [
+        "vethernet",
+        "wsl",
+        "hyper-v",
+        "default switch",
+        "docker",
+        "br-",
+        "virbr",
+        "vboxnet",
+        "virtualbox",
+        "vmnet",
+        "vmware",
+        "podman",
+        "cni",
+        "flannel",
+        "kind-",
+        "incusbr",
+        "lxdbr",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
 pub(crate) fn select_clearnet_dns_interfaces(
     snapshot: &[OsInterfaceInfo],
     family: AddressFamilyPolicy,
 ) -> Vec<(OsInterfaceInfo, bool, bool)> {
-    let mut ranked: Vec<(bool, bool, OsInterfaceInfo, bool, bool)> = Vec::new();
+    let mut ranked: Vec<(bool, bool, bool, OsInterfaceInfo, bool, bool)> = Vec::new();
     for iface in snapshot {
         if !iface.is_up || iface.dns_servers.is_empty() {
             continue;
@@ -2794,8 +2820,10 @@ pub(crate) fn select_clearnet_dns_interfaces(
                 .iter()
                 .any(|ip| !ip.is_loopback() && !ip.is_unicast_link_local() && !ip.is_unspecified());
         let is_tunnel = is_likely_tunnel_interface_name(&iface.name);
+        let is_virtual_host = !is_tunnel && is_likely_virtual_host_interface_name(&iface.name);
         ranked.push((
             has_routable_unicast,
+            is_virtual_host,
             is_tunnel,
             iface.clone(),
             allow_v4,
@@ -2803,10 +2831,12 @@ pub(crate) fn select_clearnet_dns_interfaces(
         ));
     }
 
-    ranked.sort_by_key(|(routable, is_tunnel, _, _, _)| (!*routable, !*is_tunnel));
+    ranked.sort_by_key(|(routable, is_virtual_host, is_tunnel, _, _, _)| {
+        (!*routable, *is_virtual_host, !*is_tunnel)
+    });
     ranked
         .into_iter()
-        .map(|(_, _, iface, allow_v4, allow_v6)| (iface, allow_v4, allow_v6))
+        .map(|(_, _, _, iface, allow_v4, allow_v6)| (iface, allow_v4, allow_v6))
         .collect()
 }
 
@@ -3359,6 +3389,7 @@ impl TransportListener for OsTransportListener {
                 let tcp_shutdown = std_stream.try_clone().ok();
                 let tokio_stream =
                     tokio::net::TcpStream::from_std(std_stream).map_err(map_io_err)?;
+                let _ = tokio_stream.set_nodelay(true);
                 let stream_guard = listener_guard.registry.register_socket(
                     &fresh_if,
                     accepted_local.ip(),
@@ -3373,6 +3404,7 @@ impl TransportListener for OsTransportListener {
                 ))
             } else {
                 let (stream, peer) = self.inner.accept().await.map_err(map_io_err)?;
+                let _ = stream.set_nodelay(true);
                 Ok((
                     Box::new(OsTransportStream {
                         inner: stream,

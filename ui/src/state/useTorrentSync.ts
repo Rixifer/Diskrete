@@ -85,6 +85,44 @@ function patchAffectsFilterOrSort(
   return false;
 }
 
+interface FallbackRateSample {
+  ts: number;
+  bytes: number;
+}
+
+function computeNextFallbackRate(
+  prevSample: FallbackRateSample | undefined,
+  prevRate: number,
+  currentBytes: number,
+  now: number,
+  stopped: boolean,
+  samples: Map<number, FallbackRateSample>,
+  id: number,
+): number {
+  if (stopped) {
+    samples.set(id, { ts: now, bytes: currentBytes });
+    return 0;
+  }
+  if (!prevSample) {
+    samples.set(id, { ts: now, bytes: currentBytes });
+    return prevRate;
+  }
+  const elapsedMs = now - prevSample.ts;
+  if (elapsedMs < 1_000) {
+    return prevRate;
+  }
+  const dtSec = Math.max(1, elapsedMs / 1000);
+  const instant =
+    currentBytes > prevSample.bytes ? (currentBytes - prevSample.bytes) / dtSec : 0;
+  samples.set(id, { ts: now, bytes: currentBytes });
+  if (instant === 0 && prevRate < 1) {
+    return 0;
+  }
+  const blended = prevRate > 0 ? 0.35 * instant + 0.65 * prevRate : instant;
+  const rounded = Math.round(blended);
+  return rounded < 1 && instant === 0 ? 0 : rounded;
+}
+
 /**
  * Subscribes to delta-sync frames from the daemon or desktop bridge and maintains derived
  * filtered/sorted torrent rows, per-torrent rate estimates, and optional server-paged queries.
@@ -118,15 +156,13 @@ export function useTorrentSync(options: UseTorrentSyncOptions): UseTorrentSyncRe
     orderedResultIds: number[];
   } | null>(null);
   const sampleRef = useRef<{
-    ts: number;
-    prevDownloaded: Map<number, number>;
-    prevUploaded: Map<number, number>;
+    prevDl: Map<number, FallbackRateSample>;
+    prevUl: Map<number, FallbackRateSample>;
     dlRates: Map<number, number>;
     ulRates: Map<number, number>;
   }>({
-    ts: Date.now(),
-    prevDownloaded: new Map(),
-    prevUploaded: new Map(),
+    prevDl: new Map(),
+    prevUl: new Map(),
     dlRates: new Map(),
     ulRates: new Map(),
   });
@@ -149,22 +185,26 @@ export function useTorrentSync(options: UseTorrentSyncOptions): UseTorrentSyncRe
 
         const now = Date.now();
         const sample = sampleRef.current;
-        const dtSec = Math.max(0.25, (now - sample.ts) / 1000);
         let dlChanged = false;
         let ulChanged = false;
 
         const updateRatesForTorrent = (id: number, t: TorrentView) => {
-          const oldDl = sample.prevDownloaded.get(id);
-          sample.prevDownloaded.set(id, t.downloaded_delta);
-          let dlRate = 0;
-          if (typeof t.download_rate_bps === "number" && t.download_rate_bps > 0) {
-            dlRate = t.download_rate_bps;
-          } else if (oldDl !== undefined && t.downloaded_delta > oldDl) {
-            dlRate = (t.downloaded_delta - oldDl) / dtSec;
-          } else if (!t.paused && !t.is_finished) {
-            dlRate = sample.dlRates.get(id) ?? 0;
-          }
           const prevDlRate = sample.dlRates.get(id) ?? 0;
+          let dlRate: number;
+          if (typeof t.download_rate_bps === "number") {
+            sample.prevDl.set(id, { ts: now, bytes: t.downloaded_delta });
+            dlRate = t.paused || t.is_finished ? 0 : Math.max(0, t.download_rate_bps);
+          } else {
+            dlRate = computeNextFallbackRate(
+              sample.prevDl.get(id),
+              prevDlRate,
+              t.downloaded_delta,
+              now,
+              t.paused || t.is_finished,
+              sample.prevDl,
+              id,
+            );
+          }
           if (dlRate > 0) {
             if (prevDlRate !== dlRate) {
               sample.dlRates.set(id, dlRate);
@@ -174,17 +214,22 @@ export function useTorrentSync(options: UseTorrentSyncOptions): UseTorrentSyncRe
             dlChanged = true;
           }
 
-          const oldUl = sample.prevUploaded.get(id);
-          sample.prevUploaded.set(id, t.uploaded_delta);
-          let ulRate = 0;
-          if (typeof t.upload_rate_bps === "number" && t.upload_rate_bps > 0) {
-            ulRate = t.upload_rate_bps;
-          } else if (oldUl !== undefined && t.uploaded_delta > oldUl) {
-            ulRate = (t.uploaded_delta - oldUl) / dtSec;
-          } else if (!t.paused) {
-            ulRate = sample.ulRates.get(id) ?? 0;
-          }
           const prevUlRate = sample.ulRates.get(id) ?? 0;
+          let ulRate: number;
+          if (typeof t.upload_rate_bps === "number") {
+            sample.prevUl.set(id, { ts: now, bytes: t.uploaded_delta });
+            ulRate = t.paused ? 0 : Math.max(0, t.upload_rate_bps);
+          } else {
+            ulRate = computeNextFallbackRate(
+              sample.prevUl.get(id),
+              prevUlRate,
+              t.uploaded_delta,
+              now,
+              t.paused,
+              sample.prevUl,
+              id,
+            );
+          }
           if (ulRate > 0) {
             if (prevUlRate !== ulRate) {
               sample.ulRates.set(id, ulRate);
@@ -196,8 +241,8 @@ export function useTorrentSync(options: UseTorrentSyncOptions): UseTorrentSyncRe
         };
 
         if (packet.full_update) {
-          sample.prevDownloaded.clear();
-          sample.prevUploaded.clear();
+          sample.prevDl.clear();
+          sample.prevUl.clear();
           const prevDlSize = sample.dlRates.size;
           const prevUlSize = sample.ulRates.size;
           sample.dlRates.clear();
@@ -209,8 +254,8 @@ export function useTorrentSync(options: UseTorrentSyncOptions): UseTorrentSyncRe
           if (prevUlSize > 0 && sample.ulRates.size === 0) ulChanged = true;
         } else {
           for (const id of packet.removed ?? []) {
-            sample.prevDownloaded.delete(id);
-            sample.prevUploaded.delete(id);
+            sample.prevDl.delete(id);
+            sample.prevUl.delete(id);
             if (sample.dlRates.delete(id)) dlChanged = true;
             if (sample.ulRates.delete(id)) ulChanged = true;
           }
@@ -224,7 +269,6 @@ export function useTorrentSync(options: UseTorrentSyncOptions): UseTorrentSyncRe
           }
         }
 
-        sample.ts = now;
         if (dlChanged) setDownloadRatesById(new Map(sample.dlRates));
         if (ulChanged) setUploadRatesById(new Map(sample.ulRates));
       },
