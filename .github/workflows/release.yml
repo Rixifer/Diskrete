@@ -167,30 +167,76 @@ jobs:
         shell: pwsh
         run: |
           $minVer = [Version]'6.6.0.0'
+          $zeroVer = [Version]'0.0.0.0'
           $installDir = Join-Path $env:RUNNER_TEMP 'inno-setup-6'
-          function Test-ValidIscc {
+
+          function Get-IsccVersion {
             param([string]$Path)
-            if (-not $Path -or -not (Test-Path $Path)) { return $false }
-            $verStr = (Get-Item $Path).VersionInfo.ProductVersion
-            $m = [regex]::Match($verStr, '^(\d+\.\d+\.\d+(?:\.\d+)?)')
-            if (-not $m.Success) { return $false }
-            return ([Version]$m.Groups[1].Value -ge $minVer)
+            if (-not $Path -or -not (Test-Path $Path)) { return $null }
+            $prevEap = $ErrorActionPreference
+            try {
+              $ErrorActionPreference = 'Continue'
+              $out = ("" | & $Path /O- - 2>&1 | Out-String)
+              $global:LASTEXITCODE = 0
+              $m = [regex]::Match($out, 'Compiler engine version:.*?(\d+\.\d+\.\d+(?:\.\d+)?)')
+              if ($m.Success) {
+                $v = [Version]$m.Groups[1].Value
+                if ($v -gt $zeroVer) { return $v }
+              }
+            } catch {
+            } finally {
+              $ErrorActionPreference = $prevEap
+            }
+
+            $parentDir = Split-Path -Parent $Path
+            $inspectPaths = @($Path)
+            if ($parentDir) {
+              $cmplr = Join-Path $parentDir 'ISCmplr.dll'
+              if (Test-Path $cmplr) { $inspectPaths += $cmplr }
+            }
+            foreach ($bin in $inspectPaths) {
+              $vi = (Get-Item $bin).VersionInfo
+              foreach ($verStr in @($vi.FileVersion, $vi.ProductVersion)) {
+                if (-not $verStr) { continue }
+                $m = [regex]::Match($verStr, '^(\d+\.\d+\.\d+(?:\.\d+)?)')
+                if ($m.Success) {
+                  $v = [Version]$m.Groups[1].Value
+                  if ($v -gt $zeroVer) { return $v }
+                }
+              }
+            }
+            return $null
           }
 
-          $iscc = $null
-          foreach ($p in @(
+          function Find-ValidIscc {
+            param(
+              [string[]]$Paths,
+              [Version]$MinVer
+            )
+            $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+            foreach ($p in $Paths) {
+              if (-not $p -or -not $seen.Add($p) -or -not (Test-Path $p)) { continue }
+              $v = Get-IsccVersion -Path $p
+              $verText = if ($v) { $v.ToString() } else { 'unknown' }
+              Write-Host "Checked ISCC candidate: $p -> version $verText"
+              if ($v -and ($v -ge $MinVer)) {
+                return @{ Path = $p; Version = $v }
+              }
+            }
+            return $null
+          }
+
+          $cmdPath = (Get-Command iscc.exe -ErrorAction SilentlyContinue).Source
+          $candidatePaths = @(
             "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
             "${env:ProgramFiles}\Inno Setup 6\ISCC.exe",
             "${env:LOCALAPPDATA}\Programs\Inno Setup 6\ISCC.exe",
+            $cmdPath,
             (Join-Path $installDir 'ISCC.exe')
-          )) {
-            if (Test-ValidIscc -Path $p) {
-              $iscc = $p
-              break
-            }
-          }
+          )
+          $found = Find-ValidIscc -Paths $candidatePaths -MinVer $minVer
 
-          if (-not $iscc) {
+          if (-not $found) {
             $url = 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe'
             $expectedSha256 = 'a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c'
             $installer = Join-Path $env:RUNNER_TEMP 'innosetup-6.7.4.exe'
@@ -201,24 +247,43 @@ jobs:
               Write-Error "Inno Setup 6.7.4 SHA-256 mismatch: expected $expectedSha256, got $actualSha256"
               exit 1
             }
-            $proc = Start-Process -FilePath $installer -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', "/DIR=`"$installDir`"") -Wait -PassThru
+            New-Item -ItemType Directory -Force -Path $installDir | Out-Null
+            $installLog = Join-Path $env:RUNNER_TEMP 'inno-setup-install.log'
+            $argString = "/PORTABLE=1 /SP- /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$installDir`" /LOG=`"$installLog`""
+            $proc = Start-Process -FilePath $installer -ArgumentList $argString -Wait -PassThru
             Remove-Item -Force -ErrorAction SilentlyContinue $installer
             if ($proc.ExitCode -ne 0) {
+              if (Test-Path $installLog) {
+                Write-Host "=== Inno Setup Install Log (tail) ==="
+                Get-Content -Path $installLog -Tail 60 -ErrorAction SilentlyContinue | Out-String | Write-Host
+              }
               Write-Error "Inno Setup installer exited with code $($proc.ExitCode)"
               exit $proc.ExitCode
             }
-            $candidate = Join-Path $installDir 'ISCC.exe'
-            if (Test-ValidIscc -Path $candidate) {
-              $iscc = $candidate
-            }
+            $postCmdPath = (Get-Command iscc.exe -ErrorAction SilentlyContinue).Source
+            $postPaths = @(
+              (Join-Path $installDir 'ISCC.exe'),
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "${env:ProgramFiles}\Inno Setup 6\ISCC.exe",
+              "${env:LOCALAPPDATA}\Programs\Inno Setup 6\ISCC.exe",
+              $postCmdPath
+            )
+            $found = Find-ValidIscc -Paths $postPaths -MinVer $minVer
           }
 
-          if (-not $iscc) {
+          if (-not $found) {
+            Write-Host "=== Contents of $installDir ==="
+            Get-ChildItem -Path $installDir -ErrorAction SilentlyContinue | Out-String | Write-Host
+            $installLog = Join-Path $env:RUNNER_TEMP 'inno-setup-install.log'
+            if (Test-Path $installLog) {
+              Write-Host "=== Inno Setup Install Log (tail) ==="
+              Get-Content -Path $installLog -Tail 60 -ErrorAction SilentlyContinue | Out-String | Write-Host
+            }
             Write-Error "Inno Setup 6.6+ ISCC.exe not found after installation"
             exit 1
           }
-          Write-Host "Using ISCC: $iscc"
-          "ISCC_PATH=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Using ISCC: $($found.Path) (version $($found.Version))"
+          "ISCC_PATH=$($found.Path)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Build diskreted.exe & diskrete-ctl.exe reproducibly
         shell: pwsh
         env:
