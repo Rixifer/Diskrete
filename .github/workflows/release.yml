@@ -167,35 +167,52 @@ jobs:
         shell: pwsh
         run: |
           $minVer = [Version]'6.6.0.0'
-          function Find-ValidIscc {
-            $candidates = @(
-              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
-              "${env:ProgramFiles}\Inno Setup 6\ISCC.exe",
-              "${env:LOCALAPPDATA}\Programs\Inno Setup 6\ISCC.exe"
-            )
-            foreach ($p in $candidates) {
-              if ($p -and (Test-Path $p)) {
-                $verStr = (Get-Item $p).VersionInfo.ProductVersion
-                $m = [regex]::Match($verStr, '^(\d+\.\d+\.\d+(?:\.\d+)?)')
-                if ($m.Success) {
-                  $v = [Version]$m.Groups[1].Value
-                  if ($v -ge $minVer) {
-                    return $p
-                  }
-                }
-              }
-            }
-            return $null
+          $installDir = Join-Path $env:RUNNER_TEMP 'inno-setup-6'
+          function Test-ValidIscc {
+            param([string]$Path)
+            if (-not $Path -or -not (Test-Path $Path)) { return $false }
+            $verStr = (Get-Item $Path).VersionInfo.ProductVersion
+            $m = [regex]::Match($verStr, '^(\d+\.\d+\.\d+(?:\.\d+)?)')
+            if (-not $m.Success) { return $false }
+            return ([Version]$m.Groups[1].Value -ge $minVer)
           }
 
-          $iscc = Find-ValidIscc
-          if (-not $iscc) {
-            $installer = Join-Path $env:RUNNER_TEMP 'innosetup-setup.exe'
-            Invoke-WebRequest -Uri 'https://jrsoftware.org/download.php/is.exe' -OutFile $installer
-            Start-Process -FilePath $installer -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER' -Wait
-            Remove-Item -Force -ErrorAction SilentlyContinue $installer
-            $iscc = Find-ValidIscc
+          $iscc = $null
+          foreach ($p in @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "${env:ProgramFiles}\Inno Setup 6\ISCC.exe",
+            "${env:LOCALAPPDATA}\Programs\Inno Setup 6\ISCC.exe",
+            (Join-Path $installDir 'ISCC.exe')
+          )) {
+            if (Test-ValidIscc -Path $p) {
+              $iscc = $p
+              break
+            }
           }
+
+          if (-not $iscc) {
+            $url = 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe'
+            $expectedSha256 = 'a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c'
+            $installer = Join-Path $env:RUNNER_TEMP 'innosetup-6.7.4.exe'
+            Invoke-WebRequest -Uri $url -OutFile $installer
+            $actualSha256 = (Get-FileHash -Path $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualSha256 -ne $expectedSha256) {
+              Remove-Item -Force -ErrorAction SilentlyContinue $installer
+              Write-Error "Inno Setup 6.7.4 SHA-256 mismatch: expected $expectedSha256, got $actualSha256"
+              exit 1
+            }
+            $proc = Start-Process -FilePath $installer -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', "/DIR=`"$installDir`"") -Wait -PassThru
+            Remove-Item -Force -ErrorAction SilentlyContinue $installer
+            if ($proc.ExitCode -ne 0) {
+              Write-Error "Inno Setup installer exited with code $($proc.ExitCode)"
+              exit $proc.ExitCode
+            }
+            $candidate = Join-Path $installDir 'ISCC.exe'
+            if (Test-ValidIscc -Path $candidate) {
+              $iscc = $candidate
+            }
+          }
+
           if (-not $iscc) {
             Write-Error "Inno Setup 6.6+ ISCC.exe not found after installation"
             exit 1
