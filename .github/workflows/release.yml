@@ -250,7 +250,10 @@ jobs:
             </Applications>
           </Package>
           "@ | Set-Content -Encoding UTF8 "$msixDir/AppxManifest.xml"
-          $makeappx = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter makeappx.exe | Select-Object -First 1
+          $makeappx = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter makeappx.exe |
+            Where-Object { $_.FullName -like '*\x64\makeappx.exe' } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
           if ($makeappx) {
             & $makeappx.FullName pack /d "$msixDir" /p "dist-win/diskrete-${tag}-x86_64-pc-windows-msvc.msix" /o
           } else {
@@ -405,9 +408,9 @@ jobs:
         run: cargo install tauri-cli --version "^2" --locked
       - name: Fetch locked dependencies for offline Linux build
         run: |
-          cargo fetch --locked --target "${{ matrix.target }}"
+          cargo fetch --locked
           if [ "${{ matrix.arch }}" = "x86_64" ]; then
-            cargo fetch --manifest-path src-tauri/Cargo.toml --locked --target "${{ matrix.target }}"
+            cargo fetch --manifest-path src-tauri/Cargo.toml --locked
           fi
       - name: Build deterministic Linux diskreted/diskrete-ctl & systemd bundle (${{ matrix.arch }})
         env:
@@ -531,6 +534,7 @@ jobs:
       - name: Download all release artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
+          pattern: release-*
           path: release-stage
       - name: Flatten release assets
         run: |

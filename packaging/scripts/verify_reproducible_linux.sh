@@ -171,6 +171,7 @@ build_in_checkout() {
     export CFLAGS="-ffile-prefix-map=${src_dir}=/src -ffile-prefix-map=${cargo_home_dir}=/cargo"
     if [[ "${TARGET}" == "aarch64-unknown-linux-gnu" ]]; then
       export CC_aarch64_unknown_linux_gnu="${CC_aarch64_unknown_linux_gnu:-aarch64-linux-gnu-gcc}"
+      export AR_aarch64_unknown_linux_gnu="${AR_aarch64_unknown_linux_gnu:-aarch64-linux-gnu-ar}"
       export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="${CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER:-aarch64-linux-gnu-gcc}"
     fi
     if [[ -n "${DISKRETE_PINNED_RELEASE_PUBKEY_HEX:-}" ]]; then
