@@ -1,8 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
   <rect width="128" height="128" fill="#181b20" />
-  <rect x="24" y="21.5" width="19" height="33.6" rx="5.8" fill="#eceff4" fill-opacity="0.9" />
-  <rect x="24" y="73.9" width="19" height="33.6" rx="5.8" fill="#eceff4" fill-opacity="0.9" />
-  <rect x="24" y="57.9" width="22.6" height="13.2" rx="4.4" fill="#38bdf8" />
-  <path d="M48.1 21.5 H61.9 A43 43 0 0 1 104.5 61.2 H84.8 A23.3 23.3 0 0 0 61.9 40.9 H48.1 Z" fill="#eceff4" />
-  <path d="M48.1 107.5 H61.9 A43 43 0 0 0 104.5 67.8 H84.8 A23.3 23.3 0 0 1 61.9 88.1 H48.1 Z" fill="#eceff4" />
+  <g transform="translate(67.0 64) scale(0.76) translate(-64 -64)">
+    <rect x="20" y="16.8" width="20.8" height="36.8" rx="6.4" fill="#3199c9" />
+    <rect x="20" y="74.4" width="20.8" height="36.8" rx="6.4" fill="#3199c9" />
+    <rect x="20" y="56.8" width="24.8" height="14.4" rx="4.8" fill="#eceff4" />
+    <path d="M46.4 16.8 H61.6 A47.2 47.2 0 0 1 108.4 60.4 H86.8 A25.6 25.6 0 0 0 61.6 38 H46.4 Z" fill="#36b3eb" />
+    <path d="M46.4 111.2 H61.6 A47.2 47.2 0 0 0 108.4 67.6 H86.8 A25.6 25.6 0 0 1 61.6 90 H46.4 Z" fill="#36b3eb" />
+  </g>
 </svg>
