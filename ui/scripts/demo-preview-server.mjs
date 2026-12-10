@@ -615,7 +615,7 @@ function makeInitialState() {
       },
     ],
     updates: {
-      current_version: "0.3.1",
+      current_version: "0.3.2",
       target_triple: "x86_64-pc-windows-msvc",
       install_method: "standalone",
       package_manager_hint: null,
@@ -1509,7 +1509,7 @@ export async function startDemoServer({
       if (pathname === "/api/v1/diagnostics" && method === "GET") {
         return sendJson(res, 200, {
           schema_version: 1,
-          client_version: "0.3.1",
+          client_version: "0.3.2",
           target_os: "windows",
           target_arch: "x86_64",
           generated_unix_secs: Math.floor(Date.now() / 1000),
@@ -1558,8 +1558,8 @@ export async function startDemoServer({
       if (pathname === "/api/v1/system/updates/check" && method === "POST") {
         state.updates.last_checked_unix_secs = Math.floor(Date.now() / 1000);
         state.updates.candidate = {
-          version: "0.3.1",
-          tag: "v0.3.1",
+          version: "0.3.2",
+          tag: "v0.3.2",
           published_at: "2026-12-10T00:00:00Z",
           seq: 4,
           expires_at: "2027-01-10T00:00:00Z",
@@ -1568,14 +1568,14 @@ export async function startDemoServer({
           manifest_sha256: "deadbeef".repeat(8),
           recommended_artifact: {
             target: "x86_64-pc-windows-msvc",
-            filename: "Diskrete_0.3.1_x64-setup.exe",
+            filename: "Diskrete_0.3.2_x64-setup.exe",
             sha256: "abcdef01".repeat(8),
             size_bytes: 28_311_552,
           },
           artifacts: [
             {
               target: "x86_64-pc-windows-msvc",
-              filename: "Diskrete_0.3.1_x64-setup.exe",
+              filename: "Diskrete_0.3.2_x64-setup.exe",
               sha256: "abcdef01".repeat(8),
               size_bytes: 28_311_552,
             },
@@ -1586,13 +1586,13 @@ export async function startDemoServer({
 
       if (pathname === "/api/v1/system/updates/download" && method === "POST") {
         state.updates.downloaded = {
-          version: "0.3.1",
-          tag: "v0.3.1",
+          version: "0.3.2",
+          tag: "v0.3.2",
           target: "x86_64-pc-windows-msvc",
-          filename: "Diskrete_0.3.1_x64-setup.exe",
+          filename: "Diskrete_0.3.2_x64-setup.exe",
           sha256: "abcdef01".repeat(8),
           size_bytes: 28_311_552,
-          downloaded_path: "C:\\Users\\demo\\AppData\\Local\\Diskrete\\updates\\0.3.1\\Diskrete_0.3.1_x64-setup.exe",
+          downloaded_path: "C:\\Users\\demo\\AppData\\Local\\Diskrete\\updates\\0.3.2\\Diskrete_0.3.2_x64-setup.exe",
           verified: true,
           already_downloaded: false,
         };

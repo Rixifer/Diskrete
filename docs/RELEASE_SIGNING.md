@@ -30,15 +30,15 @@ When `diskrete-ctl check-release --manifest-url <https://...>` runs, an explicit
 
 ```json
 {
-  "version": "0.3.1",
-  "tag": "v0.3.1",
+  "version": "0.3.2",
+  "tag": "v0.3.2",
   "published_at": "2026-12-10T00:00:00Z",
   "seq": 4,
   "expires_at": "2027-06-10T00:00:00Z",
   "artifacts": [
     {
       "target": "x86_64-unknown-linux-gnu",
-      "filename": "diskrete-v0.3.1-x86_64-unknown-linux-gnu.tar.gz",
+      "filename": "diskrete-v0.3.2-x86_64-unknown-linux-gnu.tar.gz",
       "sha256": "<64-hex>",
       "size_bytes": 12345678
     }
@@ -153,7 +153,7 @@ sha256sum -c SHA256SUMS
 diskrete-ctl check-release \
   --manifest-file release-manifest.json \
   --sig-file release-manifest.json.sig \
-  --artifact-file diskrete-v0.3.1-x86_64-unknown-linux-gnu.tar.gz
+  --artifact-file diskrete-v0.3.2-x86_64-unknown-linux-gnu.tar.gz
 ```
 
 Or verify over an explicit network compartment (`vpn_interface` or `socks5_proxy`):
@@ -162,9 +162,9 @@ Or verify over an explicit network compartment (`vpn_interface` or `socks5_proxy
 diskrete-ctl check-release \
   --compartment-mode vpn_interface \
   --vpn-interface wg0 \
-  --manifest-url https://github.com/Rixifer/Diskrete/releases/download/v0.3.1/release-manifest.json \
-  --sig-url https://github.com/Rixifer/Diskrete/releases/download/v0.3.1/release-manifest.json.sig \
-  --artifact-file diskrete-v0.3.1-x86_64-unknown-linux-gnu.tar.gz
+  --manifest-url https://github.com/Rixifer/Diskrete/releases/download/v0.3.2/release-manifest.json \
+  --sig-url https://github.com/Rixifer/Diskrete/releases/download/v0.3.2/release-manifest.json.sig \
+  --artifact-file diskrete-v0.3.2-x86_64-unknown-linux-gnu.tar.gz
 ```
 
 ---

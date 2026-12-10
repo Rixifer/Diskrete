@@ -2,10 +2,10 @@
 ; Builds a per-user x64 installer with light/dark theme support and zero admin UAC prompt.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.3.1"
+  #define MyAppVersion "0.3.2"
 #endif
 #ifndef MyAppNumericVersion
-  #define MyAppNumericVersion "0.3.1.0"
+  #define MyAppNumericVersion "0.3.2.0"
 #endif
 #ifndef DesktopExe
   #define DesktopExe "..\..\src-tauri\target\release\diskrete-desktop.exe"

@@ -4,6 +4,25 @@ Notable changes to Diskrete are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-12-10
+
+### Startup & Shutdown Performance
+
+- Cached OS native root certificates once per process in `crates/bt-net/src/tls.rs` (`StrictTlsConfig::system_roots`).
+- Overlapped `parser-worker` warmup, `exec-launcher` warmup, and optional Windows WFP status probing with `SessionSupervisor::start` in `crates/bt-app/src/daemon/mod.rs` while keeping sandbox and torrent-restore ordering guarantees intact.
+- Added progressive `startup_poll_delay`, interrupted supervisor health polling immediately on shutdown via `tokio::select!`, aborted control-plane tasks concurrently, and joined session supervisor tasks under a shared `100 ms` timeout.
+- Overlapped Tauri WebView creation with backend initialization in `src-tauri/src/main.rs` (after a fast single-instance lock pre-check) and hid the main window immediately on close or Quit before graceful daemon teardown.
+
+### Synchronized 1 Hz UI Telemetry
+
+- Updated `ui/src/state/useTorrentSync.ts` to coalesce pure numeric torrent telemetry updates (`PROGRESS`, `ETA`, `SPEED`, `left`, `SESSION TRANSFERRED`, `PEERS`, `Pieces`, table cells, and topbar counts) onto one shared `1,000 ms` render tick while flushing user actions and structural lifecycle changes immediately.
+- Applied `font-variant-numeric: tabular-nums` to `.kv-val` inspector readouts so live counters align without horizontal jitter.
+
+### Windows Installer & Protocol Identity
+
+- Switched the Windows installer from NSIS to Inno Setup 6 (`packaging/windows/diskrete.iss`) with `WizardStyle=modern dynamic` light/dark styling, high-DPI icon-only PNG branding, `.torrent` and `magnet:` associations, WebView2 check, graceful daemon shutdown before upgrade or uninstall, and non-blocking post-install launch.
+- Updated `0.3.2` protocol identity strings (`-DK0302-`, `Diskrete/0.3.2`, `"Diskrete 0.3.2"`).
+
 ## [0.3.1] - 2026-12-10
 
 ### Transfer Engine & Rate Smoothing

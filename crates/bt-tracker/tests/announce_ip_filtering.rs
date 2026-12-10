@@ -47,7 +47,7 @@ fn clearnet() -> CompartmentPolicy {
 fn sample_req(is_private: bool) -> AnnounceRequest {
     AnnounceRequest {
         info_hash: InfoHashV1([0x42_u8; 20]),
-        peer_id: PeerId(*b"-DK0301-123456789012"),
+        peer_id: PeerId(*b"-DK0302-123456789012"),
         port: 51413,
         uploaded: 0,
         downloaded: 0,

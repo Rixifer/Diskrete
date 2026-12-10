@@ -974,9 +974,9 @@ async fn priv_06_anonymous_mode_wire_audit() {
 
     let mut rng = SimRng::from_seed(0xABCDEF);
     let peer_id_bytes = generate_peer_id(&mut rng, &privacy);
-    assert_ne!(peer_id_bytes.get(..8), Some(b"-DK0301-".as_slice()));
+    assert_ne!(peer_id_bytes.get(..8), Some(b"-DK0302-".as_slice()));
     let priv_peer_id_bytes = generate_peer_id_for_torrent(&mut rng, &privacy, true);
-    assert_eq!(priv_peer_id_bytes.get(..8), Some(b"-DK0301-".as_slice()));
+    assert_eq!(priv_peer_id_bytes.get(..8), Some(b"-DK0302-".as_slice()));
 
     for (is_private, params) in [(false, &pub_params), (true, &priv_params)] {
         let mut req = HttpRequest::get(format!(
@@ -1047,11 +1047,11 @@ async fn priv_06_anonymous_mode_wire_audit() {
     let decoded_hs = PeerHandshake::decode(&hs_bytes);
     assert!(matches!(decoded_hs, Ok(Some(_))));
     if let Ok(Some((dhs, _consumed))) = decoded_hs {
-        assert_ne!(dhs.peer_id.0.get(..8), Some(b"-DK0301-".as_slice()));
+        assert_ne!(dhs.peer_id.0.get(..8), Some(b"-DK0302-".as_slice()));
     }
 
     let mut priv_fields = Bep10PrivacyFields {
-        v: Some("Diskrete 0.3.1".to_owned()),
+        v: Some("Diskrete 0.3.2".to_owned()),
         p: Some(51413),
         ipv4: Some(Ipv4Addr::new(10, 8, 0, 2)),
         ipv6: Some(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 2)),

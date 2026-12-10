@@ -46,6 +46,16 @@
   </categories>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.3.2" date="2026-12-10">
+      <description>
+        <p>
+          Maintenance release switching the Windows installer to Inno Setup 6 with
+          light/dark theme support and crisp high-DPI icon branding, synchronizing
+          all torrent UI counters to 1 Hz updates, and eliminating startup and
+          shutdown delays in the desktop app and supervisor.
+        </p>
+      </description>
+    </release>
     <release version="0.3.1" date="2026-12-10">
       <description>
         <p>

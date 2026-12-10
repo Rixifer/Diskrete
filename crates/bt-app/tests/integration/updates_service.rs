@@ -469,7 +469,7 @@ async fn updates_service_compartment_check_verified_download_and_sqlite_persiste
 
     daemon.updater().set_pinned_pubkey_hex(Some(pubkey_hex));
     daemon.updater().set_tls_config(client_tls);
-    daemon.updater().set_current_version("0.3.1");
+    daemon.updater().set_current_version("0.3.2");
     daemon.updater().set_target_triple("x86_64-pc-windows-msvc");
 
     let admin_cli = ControlClient::for_local_ipc(daemon.local_ipc_endpoint().clone())
@@ -813,7 +813,7 @@ async fn updates_service_rejects_tampered_hash_size_rollback_and_cleans_part_fil
         None,
         shutdown_rx.clone(),
     );
-    updater.set_current_version("0.3.1");
+    updater.set_current_version("0.3.2");
     updater.set_target_triple("x86_64-unknown-linux-gnu");
 
     // Unconfigured pinned key fails closed before making any network request.
@@ -911,7 +911,7 @@ async fn updates_service_rejects_tampered_hash_size_rollback_and_cleans_part_fil
         shutdown_rx,
     );
     reloaded.set_pinned_pubkey_hex(Some(pubkey_hex));
-    reloaded.set_current_version("0.3.1");
+    reloaded.set_current_version("0.3.2");
     assert!(bt_api::UpdateService::check_now(&*reloaded).await.is_err());
 
     let _ = must(
