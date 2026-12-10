@@ -230,7 +230,8 @@ jobs:
           <?xml version="1.0" encoding="utf-8"?>
           <Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
                    xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
-                   IgnorableNamespaces="uap">
+                   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+                   IgnorableNamespaces="uap rescap">
             <Identity Name="org.diskrete.desktop" Publisher="CN=Diskrete" Version="$msixVer" ProcessorArchitecture="x64" />
             <Properties>
               <DisplayName>Diskrete</DisplayName>
@@ -248,6 +249,9 @@ jobs:
                   Square44x44Logo="Assets\Square44x44Logo.png" />
               </Application>
             </Applications>
+            <Capabilities>
+              <rescap:Capability Name="runFullTrust" />
+            </Capabilities>
           </Package>
           "@ | Set-Content -Encoding UTF8 "$msixDir/AppxManifest.xml"
           $makeappx = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter makeappx.exe |
