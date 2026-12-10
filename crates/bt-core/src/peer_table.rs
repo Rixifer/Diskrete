@@ -300,6 +300,17 @@ impl PeerTable {
         }
     }
 
+    /// Restores a deferred outbound `Connecting` peer to `Candidate` without incrementing
+    /// `fail_count` or leaving a backoff timestamp when local dial limits were saturated.
+    pub fn on_dial_deferred(&mut self, key: PeerKey) {
+        if let Some(entry) = self.by_key.get_mut(&key)
+            && entry.state == PeerConnState::Connecting
+        {
+            entry.state = PeerConnState::Candidate;
+            entry.last_attempt_ms = None;
+        }
+    }
+
     /// Marks a peer disconnected and returns it to `Candidate` (or evicts if dead/failed).
     pub fn on_disconnected(&mut self, key: PeerKey, failed: bool) {
         let drop_addr = if let Some(entry) = self.by_key.get_mut(&key) {

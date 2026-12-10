@@ -146,6 +146,11 @@ export const App: React.FC<AppProps> = ({
   const [sessionCtx, setSessionCtx] = useState(() => transport.getSessionContext());
   const [statusInfo, setStatusInfo] = useState<StatusResponse | null>(null);
   const [privacyHealthStale, setPrivacyHealthStale] = useState(false);
+  const [desktopEnvHydrated, setDesktopEnvHydrated] = useState(
+    () => !(transport instanceof DesktopBridgeControlTransport),
+  );
+  const [adminNetworkHydrated, setAdminNetworkHydrated] = useState(false);
+  const scheduleHydratedRef = useRef(false);
   const [activeView, setActiveView] = useState<"torrents" | "settings">(initialView);
 
   useEffect(() => {
@@ -266,12 +271,25 @@ export const App: React.FC<AppProps> = ({
   }, [isMobileLayoutOverride]);
 
   useEffect(() => {
+    setAdminNetworkHydrated(false);
+    scheduleHydratedRef.current = false;
     if (transport instanceof DesktopBridgeControlTransport) {
+      setDesktopEnvHydrated(false);
+      let cancelled = false;
       transport
         .initEnvironment()
-        .then((ctx) => setSessionCtx(ctx))
+        .then((ctx) => {
+          if (cancelled) return;
+          setSessionCtx(ctx);
+          setDesktopEnvHydrated(true);
+        })
         .catch(() => undefined);
+      return () => {
+        cancelled = true;
+      };
     }
+    setDesktopEnvHydrated(true);
+    return undefined;
   }, [transport]);
 
   const applyAdminNetworkSnapshot = useCallback((resp: AdminNetworkResponse) => {
@@ -378,43 +396,13 @@ export const App: React.FC<AppProps> = ({
   ]);
 
   useEffect(() => {
-    if (!sessionCtx.authenticated) return;
-    let cancelled = false;
-    transport
-      .getStatus()
-      .then((resp) => {
-        if (cancelled) return;
-        setStatusInfo(resp);
-        if (initialWizardOpen === undefined && resp.compartment_policy === "unconfigured") {
-          setWizardOpen(true);
-        }
-      })
-      .catch(() => undefined);
-    if (capabilities.canManageAdminSettings && transport.getAdminNetwork) {
-      transport
-        .getAdminNetwork()
-        .then((resp) => {
-          if (!cancelled) applyAdminNetworkSnapshot(resp);
-        })
-        .catch(() => undefined);
+    if (!sessionCtx.authenticated) {
+      setStatusInfo(null);
+      setPrivacyHealthStale(false);
+      setAdminNetworkHydrated(false);
+      scheduleHydratedRef.current = false;
     }
-    if (capabilities.canManageAdminSettings && transport.getAutomationSchedule) {
-      transport
-        .getAutomationSchedule()
-        .then((resp) => {
-          if (!cancelled) setScheduleInfo(resp);
-        })
-        .catch(() => undefined);
-    }
-    return () => {
-      cancelled = true;
-    };
-  }, [
-    transport,
-    sessionCtx.authenticated,
-    capabilities.canManageAdminSettings,
-    applyAdminNetworkSnapshot,
-  ]);
+  }, [sessionCtx.authenticated]);
 
   // Live privacy watchdog: keep re-reading daemon health. A failed read means the last-known
   // "protected" state can no longer be trusted, so it is flagged stale instead of left green.
@@ -458,6 +446,124 @@ export const App: React.FC<AppProps> = ({
     offset,
     limit,
   });
+
+  const needsStatusHydration = statusInfo === null;
+  const needsAdminNetworkHydration =
+    capabilities.canManageAdminSettings &&
+    Boolean(transport.getAdminNetwork) &&
+    !adminNetworkHydrated;
+  const needsDesktopEnvHydration =
+    !desktopEnvHydrated && transport instanceof DesktopBridgeControlTransport;
+
+  useEffect(() => {
+    if (!sessionCtx.authenticated) return;
+    const needsSchedule =
+      capabilities.canManageAdminSettings &&
+      Boolean(transport.getAutomationSchedule) &&
+      !scheduleHydratedRef.current;
+    if (
+      !needsStatusHydration &&
+      !needsAdminNetworkHydration &&
+      !needsDesktopEnvHydration &&
+      !needsSchedule
+    ) {
+      return;
+    }
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let attempt = 0;
+    let pendingStatus = needsStatusHydration;
+    let pendingAdminNetwork = needsAdminNetworkHydration;
+    let pendingDesktopEnv = needsDesktopEnvHydration;
+
+    const runHydration = async () => {
+      const tasks: Promise<void>[] = [];
+      if (pendingDesktopEnv && transport instanceof DesktopBridgeControlTransport) {
+        tasks.push(
+          transport
+            .initEnvironment()
+            .then((ctx) => {
+              if (cancelled) return;
+              pendingDesktopEnv = false;
+              setSessionCtx(ctx);
+              setDesktopEnvHydrated(true);
+            })
+            .catch(() => undefined),
+        );
+      }
+      if (pendingStatus) {
+        tasks.push(
+          transport
+            .getStatus()
+            .then((resp) => {
+              if (cancelled) return;
+              pendingStatus = false;
+              setStatusInfo(resp);
+              setPrivacyHealthStale(false);
+              if (initialWizardOpen === undefined && resp.compartment_policy === "unconfigured") {
+                setWizardOpen(true);
+              }
+            })
+            .catch(() => undefined),
+        );
+      }
+      if (pendingAdminNetwork && transport.getAdminNetwork) {
+        tasks.push(
+          transport
+            .getAdminNetwork()
+            .then((resp) => {
+              if (cancelled) return;
+              pendingAdminNetwork = false;
+              applyAdminNetworkSnapshot(resp);
+              setAdminNetworkHydrated(true);
+            })
+            .catch(() => undefined),
+        );
+      }
+      if (
+        capabilities.canManageAdminSettings &&
+        transport.getAutomationSchedule &&
+        !scheduleHydratedRef.current
+      ) {
+        tasks.push(
+          transport
+            .getAutomationSchedule()
+            .then((resp) => {
+              if (cancelled) return;
+              scheduleHydratedRef.current = true;
+              setScheduleInfo(resp);
+            })
+            .catch(() => undefined),
+        );
+      }
+      await Promise.all(tasks);
+      if (!cancelled && (pendingStatus || pendingAdminNetwork || pendingDesktopEnv)) {
+        const delayMs = Math.min(2000, 500 * 2 ** Math.min(attempt, 2));
+        attempt += 1;
+        timer = setTimeout(() => {
+          void runHydration();
+        }, delayMs);
+      }
+    };
+
+    void runHydration();
+    return () => {
+      cancelled = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+      }
+    };
+  }, [
+    transport,
+    sessionCtx.authenticated,
+    capabilities.canManageAdminSettings,
+    applyAdminNetworkSnapshot,
+    initialWizardOpen,
+    needsStatusHydration,
+    needsAdminNetworkHydration,
+    needsDesktopEnvHydration,
+    wsState,
+  ]);
 
   const finishedTrackerRef = useRef<{ seeded: boolean; ids: Set<number> }>({
     seeded: false,

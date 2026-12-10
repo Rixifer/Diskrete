@@ -1980,6 +1980,11 @@ async fn desktop_migration_requires_source_authorization_and_imports_cleanly() {
     assert!(bt_app::preload_bridge_script().contains("pickImportSource"));
     assert!(bt_app::preload_bridge_script().contains("previewMigration"));
     assert!(bt_app::preload_bridge_script().contains("executeMigration"));
+    let preload = bt_app::preload_bridge_script();
+    assert!(
+        preload.contains("ensureEventWiring()\n        .then("),
+        "subscribeDeltaSync must await plugin:event|listen registration before starting desktop_subscribe_delta_sync"
+    );
 
     let daemon_cfg = DaemonConfig {
         data_dir: data_dir.clone(),

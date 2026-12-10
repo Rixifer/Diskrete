@@ -1615,7 +1615,7 @@ impl TorrentSwarm {
                 if let Some(ref mut picker) = self.picker {
                     picker.abort_peer_requests(peer_key.0);
                 }
-                self.fill_peer_pipeline(peer_key, now_ms, effects);
+                self.refill_all_pipelines(now_ms, effects);
             }
             PeerWireEvent::Unchoke => {
                 if let Some(p) = self.active_peers.get_mut(&peer_key) {
@@ -2743,6 +2743,7 @@ impl TorrentSwarm {
             return;
         }
 
+        let mut canceled_peers: Vec<PeerKey> = Vec::new();
         if let Some(ref mut picker) = self.picker {
             if picker.have_piece(index) {
                 self.fill_peer_pipeline(peer_key, now_ms, effects);
@@ -2762,6 +2763,9 @@ impl TorrentSwarm {
                     };
                     if let Some(entry) = self.peer_table.get_mut(cancel_pk) {
                         entry.has_pending_request_since_ms = cancel_oldest;
+                    }
+                    if cancel_pk != peer_key && !canceled_peers.contains(&cancel_pk) {
+                        canceled_peers.push(cancel_pk);
                     }
                     effects.push(SwarmEffect::SendPeerCmd(
                         cancel_pk,
@@ -2790,6 +2794,9 @@ impl TorrentSwarm {
         });
 
         self.fill_peer_pipeline(peer_key, now_ms, effects);
+        for cancel_pk in canceled_peers {
+            self.fill_peer_pipeline(cancel_pk, now_ms, effects);
+        }
     }
 
     /// Called by the shard once `DiskEngine::write_block` finishes for `(piece, block)`.
@@ -3691,6 +3698,9 @@ impl TorrentSwarm {
             }
         }
         effects.push(SwarmEffect::PersistResume(self.build_resume_record()));
+        if !finished && !self.paused {
+            self.refill_all_pipelines(now_ms, effects);
+        }
     }
 
     fn refresh_peer_interested_and_pipeline(
@@ -3736,9 +3746,32 @@ impl TorrentSwarm {
         }
     }
 
+    /// Restores a deferred outbound dial candidate to `Candidate` without penalizing `fail_count`.
+    pub fn on_peer_dial_deferred(&mut self, peer_key: PeerKey) {
+        self.peer_table.on_dial_deferred(peer_key);
+    }
+
+    /// Collects request pipeline refills across all active peers.
+    pub fn refill_all_pipelines_effects(&mut self, now_ms: u64) -> Vec<SwarmEffect> {
+        let mut effects = Vec::new();
+        if !self.paused {
+            self.refill_all_pipelines(now_ms, &mut effects);
+        }
+        effects
+    }
+
     fn refill_all_pipelines(&mut self, now_ms: u64, effects: &mut Vec<SwarmEffect>) {
-        let keys: Vec<PeerKey> = self.active_peers.keys().copied().collect();
-        for pk in keys {
+        let mut keys: Vec<(u64, usize, PeerKey)> = self
+            .active_peers
+            .iter()
+            .map(|(&pk, p)| (p.dl_rate.rate_bps(now_ms), p.max_pipeline, pk))
+            .collect();
+        keys.sort_unstable_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.0.cmp(&b.2.0))
+        });
+        for (_, _, pk) in keys {
             self.fill_peer_pipeline(pk, now_ms, effects);
         }
     }
@@ -4053,7 +4086,6 @@ impl TorrentSwarm {
                 .remote_reqq
                 .unwrap_or(MAX_PEER_PIPELINE_DEPTH)
                 .clamp(1, MAX_PEER_PIPELINE_DEPTH);
-            let prev_max_pipeline = p.max_pipeline;
             if had_timeout {
                 let shrunk = p.max_pipeline.checked_div(2).unwrap_or(1);
                 p.max_pipeline = shrunk.max(MIN_PEER_PIPELINE_DEPTH.min(cap)).min(cap);
@@ -4066,8 +4098,8 @@ impl TorrentSwarm {
                     .unwrap_or(cap)
                     .clamp(floor, cap);
             }
-            if !p.peer_choking
-                && p.max_pipeline > prev_max_pipeline
+            if !is_seeding
+                && (!p.peer_choking || !p.remote_allowed_fast.is_empty())
                 && p.in_flight_requests < p.max_pipeline
             {
                 need_pipeline_refill = true;

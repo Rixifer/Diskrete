@@ -199,7 +199,10 @@ impl SessionOptions {
             enable_dht: true,
             enable_dht_socket: false,
             outbound_transport: OutboundTransportPreference::Mixed,
-            utp_config: UtpConfig::default(),
+            utp_config: UtpConfig {
+                connect_timeout_us: 4_000_000,
+                ..UtpConfig::default()
+            },
             privacy,
             tls,
             picker_config: PickerConfig::default(),

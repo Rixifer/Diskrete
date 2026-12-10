@@ -59,6 +59,9 @@ pub const PEER_MAX_INFLIGHT_HASH_REQUESTS: usize = 2;
 pub const SHARD_MAX_INFLIGHT_UPLOAD_READS: usize = 32;
 /// Debounce window before flushing periodic piece-progress resume updates to SQLite.
 const RESUME_DEBOUNCE_MS: u64 = 5_000;
+const PEER_TCP_DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(5_000);
+const PEER_UTP_DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(4_000);
+const PEER_FALLBACK_DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(3_000);
 
 async fn load_raw_info_bytes(state: &dyn StateStore, id: TorrentId) -> Option<Vec<u8>> {
     if let Ok(Some(bytes)) = state.load_meta(&format!("torrent_info:{}", id.0)).await {
@@ -2681,8 +2684,10 @@ impl SwarmShard {
                     }
                     swarm.on_peer_disconnected(peer_key, reason.is_some());
                     // Pieces that were waiting on a BEP 52 hash request to this peer are
-                    // re-requested from another eligible peer (or released) right away.
-                    let effects = swarm.service_hash_recovery(now_ms);
+                    // re-requested from another eligible peer (or released) right away, and
+                    // released blocks can immediately refill remaining fast peers' pipelines.
+                    let mut effects = swarm.service_hash_recovery(now_ms);
+                    effects.extend(swarm.refill_all_pipelines_effects(now_ms));
                     self.execute_effects(torrent, effects);
                     self.refresh_torrent_wake(torrent);
                 }
@@ -3753,19 +3758,32 @@ impl SwarmShard {
         }
     }
 
-    fn spawn_outbound_dials(&self, id: TorrentId, candidates: Vec<(PeerKey, SocketAddr)>) {
+    fn spawn_outbound_dials(&mut self, id: TorrentId, candidates: Vec<(PeerKey, SocketAddr)>) {
         for (pk, addr) in candidates {
             self.spawn_outbound_dial_single(id, pk, addr, None);
         }
     }
 
     fn spawn_outbound_dial_single(
-        &self,
+        &mut self,
         id: TorrentId,
         peer_key: PeerKey,
         addr: SocketAddr,
         forced_transport: Option<PeerTransportKind>,
     ) {
+        let Some(_half_open) = self.env.limiter.try_acquire_half_open() else {
+            if let Some(swarm) = self.torrents.get_mut(&id) {
+                swarm.on_peer_dial_deferred(peer_key);
+            }
+            return;
+        };
+        let Some(conn_permit) = self.env.limiter.try_acquire_connection() else {
+            drop(_half_open);
+            if let Some(swarm) = self.torrents.get_mut(&id) {
+                swarm.on_peer_dial_deferred(peer_key);
+            }
+            return;
+        };
         let Some(swarm) = self.torrents.get(&id) else {
             return;
         };
@@ -3775,7 +3793,6 @@ impl SwarmShard {
         let mut epoch_rx = self.env.active_public_epoch_rx.clone();
         let local_hs = swarm.local_handshake();
         let driver_cfg = swarm.peer_driver_config_for_at(peer_key, self.env.clock.now_ms());
-        let limiter = Arc::clone(&self.env.limiter);
         let transport = Arc::clone(&self.env.transport);
         let utp_handle = self.env.utp_handle.clone();
         let shard_tx = self.cmd_tx.clone();
@@ -3820,31 +3837,15 @@ impl SwarmShard {
             };
 
         tokio::spawn(async move {
-            let Some(_half_open) = limiter.try_acquire_half_open() else {
-                let _ = shard_tx
-                    .send(ShardCmd::PeerDialFailed {
-                        id,
-                        generation,
-                        peer_key,
-                    })
-                    .await;
-                return;
-            };
-            let Some(conn_permit) = limiter.try_acquire_connection() else {
-                let _ = shard_tx
-                    .send(ShardCmd::PeerDialFailed {
-                        id,
-                        generation,
-                        peer_key,
-                    })
-                    .await;
-                return;
-            };
-
             let (kind, stream) = if primary_utp && let Some(utp) = utp_handle {
-                let Some(utp_res) =
-                    dial_with_epoch_guard(is_private, dial_epoch, &mut epoch_rx, utp.connect(addr))
-                        .await
+                let Some(utp_res) = dial_with_epoch_guard(
+                    is_private,
+                    dial_epoch,
+                    &mut epoch_rx,
+                    PEER_UTP_DIAL_TIMEOUT,
+                    utp.connect(addr),
+                )
+                .await
                 else {
                     return;
                 };
@@ -3863,6 +3864,7 @@ impl SwarmShard {
                                 is_private,
                                 dial_epoch,
                                 &mut epoch_rx,
+                                PEER_FALLBACK_DIAL_TIMEOUT,
                                 transport.connect_tcp(TargetEndpoint::SocketAddr(addr)),
                             )
                             .await
@@ -3913,6 +3915,7 @@ impl SwarmShard {
                     is_private,
                     dial_epoch,
                     &mut epoch_rx,
+                    PEER_TCP_DIAL_TIMEOUT,
                     transport.connect_tcp(TargetEndpoint::SocketAddr(addr)),
                 )
                 .await
@@ -3934,6 +3937,7 @@ impl SwarmShard {
                                 is_private,
                                 dial_epoch,
                                 &mut epoch_rx,
+                                PEER_FALLBACK_DIAL_TIMEOUT,
                                 utp.connect(addr),
                             )
                             .await
@@ -4067,13 +4071,23 @@ async fn dial_with_epoch_guard<F, T, E>(
     is_private: bool,
     dial_epoch: u64,
     epoch_rx: &mut watch::Receiver<u64>,
+    dial_timeout: std::time::Duration,
     fut: F,
-) -> Option<Result<T, E>>
+) -> Option<Result<T, String>>
 where
     F: std::future::Future<Output = Result<T, E>>,
+    E: std::fmt::Display,
 {
+    let timed = tokio::time::timeout(dial_timeout, fut);
     if is_private {
-        return Some(fut.await);
+        return Some(match timed.await {
+            Ok(Ok(v)) => Ok(v),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(_) => Err(format!(
+                "dial timed out after {} ms",
+                dial_timeout.as_millis()
+            )),
+        });
     }
     if *epoch_rx.borrow_and_update() != dial_epoch {
         return None;
@@ -4081,7 +4095,11 @@ where
     tokio::select! {
         biased;
         _ = epoch_rx.wait_for(|&ep| ep != dial_epoch) => None,
-        res = fut => Some(res),
+        res = timed => Some(match res {
+            Ok(Ok(v)) => Ok(v),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(_) => Err(format!("dial timed out after {} ms", dial_timeout.as_millis())),
+        }),
     }
 }
 

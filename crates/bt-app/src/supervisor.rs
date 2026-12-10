@@ -28,6 +28,7 @@ use crate::daemon::{
 pub const DESKTOP_UI_TOKEN_FILENAME: &str = "desktop-ui.token";
 
 const STARTUP_WAIT_BUDGET: Duration = Duration::from_secs(15);
+const STARTUP_READY_PROBE_TIMEOUT: Duration = Duration::from_millis(1_000);
 const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const CHILD_SHUTDOWN_BUDGET: Duration = Duration::from_millis(2_500);
 const MAX_SUPERVISOR_CMD_BYTES: usize = 16 * 1024;
@@ -211,7 +212,7 @@ async fn wait_for_engine_ready(
         }
 
         if matches!(
-            tokio::time::timeout(Duration::from_millis(250), admin_client.status()).await,
+            tokio::time::timeout(STARTUP_READY_PROBE_TIMEOUT, admin_client.status()).await,
             Ok(Ok(_))
         ) {
             return EngineStartupState::Ready;
@@ -723,7 +724,7 @@ impl SupervisorHandle {
             {
                 let client = ControlClient::for_local_ipc(ipc.clone()).with_bearer_token(&tok);
                 if matches!(
-                    tokio::time::timeout(Duration::from_millis(250), client.status()).await,
+                    tokio::time::timeout(STARTUP_READY_PROBE_TIMEOUT, client.status()).await,
                     Ok(Ok(_))
                 ) {
                     break tok;

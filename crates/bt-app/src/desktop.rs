@@ -2528,19 +2528,18 @@ pub const fn preload_bridge_script() -> &'static str {
 
   var nextSubId = 1;
   var listeners = Object.create(null);
-  var eventWired = false;
+  var eventWiringPromise = null;
 
   function ensureEventWiring() {
-    if (eventWired) return;
+    if (eventWiringPromise) return eventWiringPromise;
     var internals = window.__TAURI_INTERNALS__;
     if (
       !internals ||
       typeof internals.invoke !== 'function' ||
       typeof internals.transformCallback !== 'function'
     ) {
-      return;
+      return Promise.resolve();
     }
-    eventWired = true;
     var handlerId = internals.transformCallback(function (event) {
       var payload = event && event.payload;
       if (!payload || payload.subscriptionId === undefined || payload.subscriptionId === null) {
@@ -2554,13 +2553,16 @@ pub const fn preload_bridge_script() -> &'static str {
         entry.onStateChange(payload.state);
       }
     });
-    internals
+    eventWiringPromise = internals
       .invoke('plugin:event|listen', {
         event: 'bt://delta-sync',
         target: { kind: 'Any' },
         handler: handlerId,
       })
-      .catch(function () {});
+      .catch(function () {
+        eventWiringPromise = null;
+      });
+    return eventWiringPromise;
   }
 
   window.__BT_DESKTOP_BRIDGE__ = {
@@ -2571,20 +2573,25 @@ pub const fn preload_bridge_script() -> &'static str {
       return invokeTauri('desktop_bridge_request', { req: req });
     },
     subscribeDeltaSync: function (sinceRid, onPacket, onStateChange) {
-      ensureEventWiring();
       var id = String(nextSubId);
       nextSubId += 1;
       listeners[id] = { onPacket: onPacket, onStateChange: onStateChange };
       if (typeof onStateChange === 'function') {
         onStateChange('connecting');
       }
-      invokeTauri('desktop_subscribe_delta_sync', { subscriptionId: id, sinceRid: sinceRid }).catch(
-        function () {
+      ensureEventWiring()
+        .then(function () {
+          if (!listeners[id]) return;
+          return invokeTauri('desktop_subscribe_delta_sync', {
+            subscriptionId: id,
+            sinceRid: sinceRid,
+          });
+        })
+        .catch(function () {
           if (listeners[id] && typeof onStateChange === 'function') {
             onStateChange('disconnected');
           }
-        }
-      );
+        });
       return function () {
         delete listeners[id];
         invokeTauri('desktop_unsubscribe_delta_sync', { subscriptionId: id }).catch(function () {});
@@ -2638,19 +2645,18 @@ pub const fn preload_bridge_script() -> &'static str {
 
   var nextSubId = 1;
   var listeners = Object.create(null);
-  var eventWired = false;
+  var eventWiringPromise = null;
 
   function ensureEventWiring() {
-    if (eventWired) return;
+    if (eventWiringPromise) return eventWiringPromise;
     var internals = window.__TAURI_INTERNALS__;
     if (
       !internals ||
       typeof internals.invoke !== 'function' ||
       typeof internals.transformCallback !== 'function'
     ) {
-      return;
+      return Promise.resolve();
     }
-    eventWired = true;
     var handlerId = internals.transformCallback(function (event) {
       var payload = event && event.payload;
       if (!payload || payload.subscriptionId === undefined || payload.subscriptionId === null) {
@@ -2664,13 +2670,16 @@ pub const fn preload_bridge_script() -> &'static str {
         entry.onStateChange(payload.state);
       }
     });
-    internals
+    eventWiringPromise = internals
       .invoke('plugin:event|listen', {
         event: 'bt://delta-sync',
         target: { kind: 'Any' },
         handler: handlerId,
       })
-      .catch(function () {});
+      .catch(function () {
+        eventWiringPromise = null;
+      });
+    return eventWiringPromise;
   }
 
   window.__BT_DESKTOP_BRIDGE__ = {
@@ -2681,20 +2690,25 @@ pub const fn preload_bridge_script() -> &'static str {
       return invokeTauri('desktop_bridge_request', { req: req });
     },
     subscribeDeltaSync: function (sinceRid, onPacket, onStateChange) {
-      ensureEventWiring();
       var id = String(nextSubId);
       nextSubId += 1;
       listeners[id] = { onPacket: onPacket, onStateChange: onStateChange };
       if (typeof onStateChange === 'function') {
         onStateChange('connecting');
       }
-      invokeTauri('desktop_subscribe_delta_sync', { subscriptionId: id, sinceRid: sinceRid }).catch(
-        function () {
+      ensureEventWiring()
+        .then(function () {
+          if (!listeners[id]) return;
+          return invokeTauri('desktop_subscribe_delta_sync', {
+            subscriptionId: id,
+            sinceRid: sinceRid,
+          });
+        })
+        .catch(function () {
           if (listeners[id] && typeof onStateChange === 'function') {
             onStateChange('disconnected');
           }
-        }
-      );
+        });
       return function () {
         delete listeners[id];
         invokeTauri('desktop_unsubscribe_delta_sync', { subscriptionId: id }).catch(function () {});

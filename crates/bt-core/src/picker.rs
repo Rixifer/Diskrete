@@ -16,6 +16,14 @@ pub const DEFAULT_MAX_ACTIVE_EXTENTS: usize = 5;
 pub const EXTENT_SIZE_BYTES: u64 = 4 * 1024 * 1024;
 /// Default maximum blocks permitted in a single piece (`4 MiB * 4 = 65536` blocks -> 1 GiB @ 16 KiB).
 pub const DEFAULT_MAX_BLOCKS_PER_PIECE: u32 = 65_536;
+/// Maximum duplicate endgame blocks returned per peer pick call.
+const MAX_ENDGAME_PICK_BATCH: usize = 32;
+/// Minimum stall age before duplicating a requested block when `max_partial_bytes` is saturated (`500 ms`).
+const PARTIAL_SATURATION_MIN_STALL_MS: u64 = 500;
+/// Maximum stall age before duplicating a requested block when `max_partial_bytes` is saturated (`3 s`).
+const PARTIAL_SATURATION_MAX_STALL_MS: u64 = 3_000;
+/// Default stall age before duplicating a requested block when no block timing samples exist yet (`1.5 s`).
+const PARTIAL_SATURATION_DEFAULT_STALL_MS: u64 = 1_500;
 
 const PEER_COUNT_MASK: u64 = 0x000F_FFFF;
 const PRIORITY_SHIFT: u32 = 20;
@@ -2052,10 +2060,11 @@ impl PiecePicker {
             self.pick_from_empty_pieces(ctx, max_blocks, rng, &mut picked);
         }
 
-        // 5. Endgame mode: pick AT MOST ONE least-requested busy block ONLY if zero unrequested blocks
-        // were available from this peer.
+        // 5. Endgame / partial-cap saturation rescue: when zero unrequested blocks are available
+        // from this peer, either duplicate stalled requested blocks (when partials are saturated)
+        // or pick busy blocks in true endgame (when unstarted pieces are exhausted).
         if picked.is_empty() && ctx.allow_endgame {
-            self.pick_endgame_busy_block(ctx, &mut picked);
+            self.pick_endgame_busy_blocks(ctx, max_blocks, !can_start_new_partial, &mut picked);
         }
 
         picked
@@ -2347,11 +2356,37 @@ impl PiecePicker {
         }
     }
 
-    fn pick_endgame_busy_block(&mut self, ctx: &PickPeerContext<'_>, out: &mut Vec<PickedBlock>) {
-        // Choose the busy (`Requested`) block with the FEWEST requesters, never duplicating
-        // the same peer, skipping locked/filtered/other-parole pieces.
-        let mut best: Option<(usize, u32, u32)> = None; // (req_count, piece, block)
+    fn pick_endgame_busy_blocks(
+        &mut self,
+        ctx: &PickPeerContext<'_>,
+        max_blocks: usize,
+        partial_cap_saturated: bool,
+        out: &mut Vec<PickedBlock>,
+    ) {
+        let limit = max_blocks.min(MAX_ENDGAME_PICK_BATCH);
+        if limit == 0 {
+            return;
+        }
+        let stall_ms = self
+            .stall_threshold_ms()
+            .map_or(PARTIAL_SATURATION_DEFAULT_STALL_MS, |t| {
+                t.clamp(
+                    PARTIAL_SATURATION_MIN_STALL_MS,
+                    PARTIAL_SATURATION_MAX_STALL_MS,
+                )
+            });
+        if partial_cap_saturated
+            && ctx
+                .peer_ewma_block_ms
+                .is_some_and(|ms| ms > stall_ms.saturating_mul(2))
+        {
+            return;
+        }
 
+        // Partition busy (`Requested`) candidates into stalled blocks (eligible for multi-block
+        // batch rescue) and a single fallback least-requested non-stalled probe for true endgame.
+        let mut stalled_candidates: Vec<(usize, u32, u64, u32, u32)> = Vec::new();
+        let mut best_non_stalled: Option<(usize, u32, u64, u32, u32)> = None;
         for partial in &self.partials {
             let p = partial.piece;
             let Some(slot) = self.slots.get(p as usize).copied() else {
@@ -2373,21 +2408,48 @@ impl PiecePicker {
                 if blk.state == BlockState::Requested && !blk.requesters.contains(&ctx.peer_id) {
                     let count = blk.requesters.len();
                     let b_u32 = u32::try_from(b_idx).unwrap_or(0);
-                    if best.is_none_or(|(bc, _, _)| count < bc) {
-                        best = Some((count, p, b_u32));
+                    let tuple = (
+                        count,
+                        partial.requested_count,
+                        blk.requested_at_ms,
+                        p,
+                        b_u32,
+                    );
+                    if ctx.now_ms.saturating_sub(blk.requested_at_ms) >= stall_ms {
+                        if !partial_cap_saturated || count == 1 {
+                            stalled_candidates.push(tuple);
+                        }
+                    } else if !partial_cap_saturated
+                        && best_non_stalled.is_none_or(|best| tuple < best)
+                    {
+                        best_non_stalled = Some(tuple);
                     }
                 }
             }
         }
 
-        if let Some((_, piece, block)) = best
-            && let Some(p_idx) = self.slots.get(piece as usize).and_then(|s| s.partial_idx())
-            && let Some(partial) = self.partials.get_mut(p_idx)
-            && let Some(blk) = partial.blocks.get_mut(block as usize)
-        {
-            blk.requesters.push(ctx.peer_id);
-            blk.requested_at_ms = ctx.now_ms;
-            if let Some((offset, length)) = self.block_geometry(piece, block) {
+        let chosen: Vec<(u32, u32)> = if !stalled_candidates.is_empty() {
+            stalled_candidates.sort_unstable();
+            stalled_candidates
+                .into_iter()
+                .take(limit)
+                .map(|(_, _, _, piece, block)| (piece, block))
+                .collect()
+        } else if !partial_cap_saturated && let Some((_, _, _, piece, block)) = best_non_stalled {
+            vec![(piece, block)]
+        } else {
+            return;
+        };
+
+        for (piece, block) in chosen {
+            let Some((offset, length)) = self.block_geometry(piece, block) else {
+                continue;
+            };
+            if let Some(p_idx) = self.slots.get(piece as usize).and_then(|s| s.partial_idx())
+                && let Some(partial) = self.partials.get_mut(p_idx)
+                && let Some(blk) = partial.blocks.get_mut(block as usize)
+            {
+                blk.requesters.push(ctx.peer_id);
                 out.push(PickedBlock {
                     piece,
                     block,

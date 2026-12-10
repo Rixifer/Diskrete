@@ -243,6 +243,10 @@ export const PrivacyStatusPill: React.FC<PrivacyStatusPillProps> = ({
     (effectiveMode === "vpn_interface" && !settings.strictKillSwitch) ||
     privacyHealthStale ||
     (privacyHealth ? !privacyHealth.compartment_ready : false);
+  const isPendingInitialHealth =
+    privacyHealth == null &&
+    !privacyHealthStale &&
+    (wsState === "connecting" || wsState === "reconnecting");
   const hasIpv6Advisory = Boolean(privacyHealth?.ipv6_leak_risk) && !isDirectOrDown;
   const hasExtIpWarning = Boolean(privacyHealth?.external_ip_warning) && !isDirectOrDown;
 
@@ -255,7 +259,12 @@ export const PrivacyStatusPill: React.FC<PrivacyStatusPillProps> = ({
   let shieldSubtext = "";
   let sidebarRouteLabel = "";
   let adapterDisplay = "";
-  if (isUnconfigured) {
+  if (isPendingInitialHealth) {
+    compartmentText = "Connecting...";
+    shieldSubtext = "Detecting network settings";
+    sidebarRouteLabel = "Connecting...";
+    adapterDisplay = "Detecting network settings";
+  } else if (isUnconfigured) {
     compartmentText = "Setup required";
     shieldSubtext = "No route configured";
     sidebarRouteLabel = "Setup required";
@@ -289,7 +298,10 @@ export const PrivacyStatusPill: React.FC<PrivacyStatusPillProps> = ({
     }
   }
 
-  if (isUnconfigured) {
+  if (isPendingInitialHealth) {
+    shieldSubtext = "Detecting network settings";
+    sidebarRouteLabel = "Connecting...";
+  } else if (isUnconfigured) {
     shieldSubtext = "No route configured";
     sidebarRouteLabel = "Setup required";
   } else if (privacyHealthStale) {
@@ -365,19 +377,23 @@ export const PrivacyStatusPill: React.FC<PrivacyStatusPillProps> = ({
     return () => document.removeEventListener("keydown", onKeyDown);
   }, [isTipOpen]);
 
-  const pillStateClass = isDirectOrDown
-    ? "is-exposed is-danger"
-    : hasIpv6Advisory
-      ? "is-exposed is-advisory"
-      : "is-protected";
-
-  const tooltipBody = isUnconfigured
-    ? "No network route is configured yet; Diskrete is in fail-closed standby until you complete Privacy & Network Setup."
+  const pillStateClass = isPendingInitialHealth
+    ? "is-pending"
     : isDirectOrDown
-      ? "Your downloads are currently exposed or your protected route is offline."
-    : hasIpv6Advisory
-      ? `Diskrete itself stays locked inside ${compartmentText} (kill-switch active), but another adapter on this device has IPv6 enabled.`
-      : `Diskrete traffic is locked to ${compartmentText} with leak protection active.`;
+      ? "is-exposed is-danger"
+      : hasIpv6Advisory
+        ? "is-exposed is-advisory"
+        : "is-protected";
+
+  const tooltipBody = isPendingInitialHealth
+    ? "Waiting for the local Diskrete engine to finish starting and detect your active network route."
+    : isUnconfigured
+      ? "No network route is configured yet; Diskrete is in fail-closed standby until you complete Privacy & Network Setup."
+      : isDirectOrDown
+        ? "Your downloads are currently exposed or your protected route is offline."
+        : hasIpv6Advisory
+          ? `Diskrete itself stays locked inside ${compartmentText} (kill-switch active), but another adapter on this device has IPv6 enabled.`
+          : `Diskrete traffic is locked to ${compartmentText} with leak protection active.`;
 
   const tooltipNode = isTipOpen ? (
     <div
@@ -477,7 +493,14 @@ export const PrivacyStatusPill: React.FC<PrivacyStatusPillProps> = ({
         strokeWidth="1.85"
         strokeLinejoin="round"
       />
-      {isDirectOrDown || hasIpv6Advisory ? (
+      {isPendingInitialHealth ? (
+        <path
+          d="M9.5 12h.01M12 12h.01M14.5 12h.01"
+          stroke="currentColor"
+          strokeWidth="2.1"
+          strokeLinecap="round"
+        />
+      ) : isDirectOrDown || hasIpv6Advisory ? (
         <path
           d="M12 8.8v3.6m0 2.6h.01"
           stroke="currentColor"

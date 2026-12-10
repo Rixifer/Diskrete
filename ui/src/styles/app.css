@@ -660,6 +660,11 @@ button:disabled {
   border-color: rgba(248, 113, 113, 0.42);
 }
 
+.privacy-pill.is-sidebar-card.is-pending {
+  background: rgba(148, 163, 184, 0.08);
+  border-color: rgba(148, 163, 184, 0.28);
+}
+
 .privacy-pill-icon.is-compact {
   width: auto;
   height: auto;
@@ -694,6 +699,10 @@ button:disabled {
 
 .privacy-pill.is-sidebar-card.is-danger .sb-route-line1-left {
   color: #fecaca;
+}
+
+.privacy-pill.is-sidebar-card.is-pending .sb-route-line1-left {
+  color: #cbd5e1;
 }
 
 .sb-route-mode-text {
@@ -1256,6 +1265,15 @@ button.sb-kv-row.is-hintable.is-open .sb-kv-k {
 .privacy-pill.is-danger .privacy-pill-icon {
   background: rgba(248, 113, 113, 0.16);
   color: var(--danger);
+}
+
+.privacy-pill.is-pending {
+  border-color: rgba(148, 163, 184, 0.3);
+}
+
+.privacy-pill.is-pending .privacy-pill-icon {
+  background: rgba(148, 163, 184, 0.14);
+  color: var(--muted);
 }
 
 .privacy-pill-icon {
@@ -5682,6 +5700,15 @@ dialog::backdrop {
 
 :root[data-theme="daylight"] .privacy-pill.is-sidebar-card.is-danger .sb-route-line1-left {
   color: #991b1b;
+}
+
+:root[data-theme="daylight"] .privacy-pill.is-sidebar-card.is-pending {
+  background: #f1f5f9;
+  border-color: rgba(71, 85, 105, 0.28);
+}
+
+:root[data-theme="daylight"] .privacy-pill.is-sidebar-card.is-pending .sb-route-line1-left {
+  color: #334155;
 }
 
 :root[data-theme="daylight"] .torrent-group-header,

@@ -144,6 +144,19 @@ impl ConnectionLimiter {
         self.half_open.load(Ordering::Acquire)
     }
 
+    /// Remaining global half-open dial slots currently available.
+    #[must_use]
+    pub fn available_half_open(&self) -> usize {
+        self.max_half_open.saturating_sub(self.half_open())
+    }
+
+    /// Remaining global active connection slots currently available.
+    #[must_use]
+    pub fn available_connections(&self) -> usize {
+        self.max_connections
+            .saturating_sub(self.active_connections())
+    }
+
     /// Atomically reserves a global active connection slot.
     pub fn try_acquire_connection(self: &Arc<Self>) -> Option<ConnectionPermit> {
         let mut cur = self.active_connections.load(Ordering::Acquire);

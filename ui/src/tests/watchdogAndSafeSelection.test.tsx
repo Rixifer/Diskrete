@@ -3,7 +3,13 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 import App from "../App";
 import { DANGEROUS_EXTENSIONS, inspectFilenameSafety } from "../security/filenameSafety";
-import type { PrivacyHealthView, StatusResponse, TorrentFilesResponse } from "../types/api";
+import type { WsConnectionState } from "../transport/ControlTransport";
+import type {
+  AdminNetworkResponse,
+  PrivacyHealthView,
+  StatusResponse,
+  TorrentFilesResponse,
+} from "../types/api";
 import { makeSyntheticTorrent, MockControlTransport } from "./mockTransport";
 
 /** Transport whose live privacy health can change (or become unreachable) after sign-in. */
@@ -54,7 +60,101 @@ async function openPreview(name: string) {
   return user;
 }
 
+/** Transport that keeps wsState connecting and rejects initial startup probes until daemon is ready. */
+class DelayedStartupTransport extends MockControlTransport {
+  booting = true;
+  adminNetworkCalls = 0;
+  private delayedStateListeners = new Set<(state: WsConnectionState) => void>();
+
+  override subscribeDeltaSync(
+    _sinceRid: number,
+    onPacket: Parameters<MockControlTransport["subscribeDeltaSync"]>[1],
+    onStateChange?: (state: WsConnectionState) => void,
+  ): () => void {
+    const unsub = super.subscribeDeltaSync(_sinceRid, onPacket, undefined);
+    if (onStateChange) {
+      this.delayedStateListeners.add(onStateChange);
+      onStateChange("connecting");
+    }
+    return () => {
+      unsub();
+      if (onStateChange) {
+        this.delayedStateListeners.delete(onStateChange);
+      }
+    };
+  }
+
+  override async getStatus(): Promise<StatusResponse> {
+    if (this.booting) {
+      this.getStatusSpy();
+      throw new Error("daemon starting");
+    }
+    const base = await super.getStatus();
+    return {
+      ...base,
+      compartment_policy: "clearnet",
+      privacy_health: {
+        ...base.privacy_health,
+        compartment_mode: "clearnet",
+        compartment_ready: true,
+        bound_interface: null,
+      } as PrivacyHealthView,
+    };
+  }
+
+  async getAdminNetwork(): Promise<AdminNetworkResponse> {
+    this.adminNetworkCalls += 1;
+    if (this.booting) {
+      throw new Error("daemon starting");
+    }
+    return {
+      detected_interfaces: [
+        {
+          name: "eth0",
+          ipv4_addrs: ["192.0.2.10"],
+          ipv6_addrs: [],
+          has_dns: true,
+          likely_vpn: false,
+        },
+      ],
+      live_compartment: "clearnet",
+      live_compartment_ready: true,
+      live_policy_details: {
+        mode: "clearnet",
+      },
+    };
+  }
+
+  markConnected(): void {
+    this.booting = false;
+    for (const cb of this.delayedStateListeners) {
+      cb("connected");
+    }
+  }
+}
+
 describe("Privacy watchdog updates live instead of freezing at sign-in", () => {
+  it("shows a neutral Connecting state instead of fake VPN defaults during startup, then retries when connected", async () => {
+    const transport = new DelayedStartupTransport({ scope: "Admin", authenticated: true });
+    render(<App transport={transport} initialWizardOpen={false} privacyHealthPollMs={0} />);
+
+    const pill = () => screen.getByTestId("privacy-pill-btn");
+    expect(pill().className).toContain("is-pending");
+    expect(pill().className).not.toContain("is-protected");
+    expect(pill()).toHaveTextContent(/Connecting\.\.\./i);
+    expect(pill()).toHaveTextContent(/Detecting network settings/i);
+    expect(pill()).not.toHaveTextContent(/wg0/i);
+
+    transport.markConnected();
+
+    await waitFor(() => {
+      expect(pill()).toHaveTextContent(/Direct · Exposed/i);
+      expect(pill()).toHaveTextContent(/Real IP visible/i);
+      expect(pill().className).not.toContain("is-pending");
+    });
+    expect(transport.adminNetworkCalls).toBeGreaterThanOrEqual(2);
+  });
+
   it("turns exposed when the tunnel drops mid-session and recovers when it returns", async () => {
     const transport = new LiveHealthTransport({ scope: "Admin", authenticated: true });
     render(<App transport={transport} initialWizardOpen={false} privacyHealthPollMs={20} />);

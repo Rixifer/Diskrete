@@ -15,14 +15,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bt_bencode::BencodeValue;
-use bt_core::peer_conn::{PeerTransportKind, PeerTxCmd};
-use bt_core::peer_table::PeerKey;
+use bt_core::peer_conn::{ConnectionLimiter, PeerTransportKind, PeerTxCmd};
+use bt_core::peer_table::{PeerConnState, PeerKey, PeerTable};
 use bt_core::swarm::{DEFAULT_PEER_PIPELINE_DEPTH, MIN_BLOCK_REQUEST_TIMEOUT_MS, TorrentSwarm};
 use bt_core::{
     BLOCK_SIZE, OutboundTransportPreference, PeerId, PeerSource, PickerConfig, SessionConfig,
     SessionOptions, SessionSupervisor, SwarmEffect, SwarmIdentity, SwarmInitConfig, TorrentId,
 };
-use bt_disk::{BtDiskEngine, DiskConfig, OsCacheMode, OsStorageBackend};
+use bt_disk::{BtDiskEngine, DiskConfig, OsCacheMode, OsStorageBackend, VerifyResult};
 use bt_metainfo::{PeerId as MetaPeerId, TorrentMetainfo, parse_torrent};
 use bt_net::{
     CompartmentPolicy, DnsPolicy, MockInterfaceProvider, NetworkCompartment,
@@ -821,4 +821,375 @@ fn swarm_unit_pipeline_reqq_stall_timeout_pex_and_idle_seed_invariant() {
     let _ = seed_swarm.on_tick(8_000, &policy, None, None);
     assert_eq!(seed_swarm.status_snapshot().upload_rate_bps, 0);
     assert_eq!(seed_swarm.next_wake_ms(&policy, None, None), None);
+}
+
+#[test]
+fn idle_fast_peer_recovers_after_partial_cap_saturation_and_piece_completion() {
+    let policy = CompartmentPolicy::Clearnet {
+        dns_policy: bt_net::DnsPolicy::InterfaceDnsOnly,
+    };
+    let blk_u32 = u32::try_from(BLOCK_SIZE).unwrap_or(16_384);
+    let piece_len = blk_u32.saturating_mul(4);
+    let num_pieces = 4_u32;
+    let (meta, _) = build_real_v1_torrent("partial_cap_recovery", piece_len, num_pieces);
+
+    let init_cfg = || SwarmInitConfig {
+        picker_config: PickerConfig {
+            max_partial_bytes: u64::from(piece_len),
+            ..PickerConfig::default()
+        },
+        container_header_bytes: 0,
+        ..SwarmInitConfig::default()
+    };
+
+    // Part A: slow peer saturates the 1-piece partial budget; an idle fast peer stuck at 0
+    // in-flight blocks recovers via multi-block stalled rescue on `on_tick` even while its
+    // own `dl_bps == 0` (`max_pipeline` does not grow).
+    let (mut swarm, _) = TorrentSwarm::from_metainfo(
+        SwarmIdentity {
+            id: TorrentId(404),
+            generation: 1,
+            local_peer_id: PeerId([0x61_u8; 20]),
+            save_path: "/sim/recovery_a".to_owned(),
+        },
+        meta.clone(),
+        None,
+        Vec::new(),
+        init_cfg(),
+        &IpBlocklist::new(),
+        1_000,
+    )
+    .unwrap_or_else(|e| panic!("swarm init: {e}"));
+
+    let pk_slow = swarm
+        .peer_table
+        .insert_or_get(
+            SocketAddr::from(([198, 51, 100, 10], 51_413)),
+            PeerSource::Tracker,
+            &IpBlocklist::new(),
+        )
+        .unwrap_or_else(|| panic!("slow peer key"));
+    let (tx_slow, _rx_slow) = tokio::sync::mpsc::channel(256);
+    let _ = swarm.on_peer_connected(
+        pk_slow,
+        SocketAddr::from(([198, 51, 100, 10], 51_413)),
+        PeerTransportKind::Tcp,
+        false,
+        tx_slow,
+        1_000,
+    );
+    let _ = swarm.on_peer_wire_batch(
+        pk_slow,
+        vec![
+            PeerWireEvent::HandshakeCompleted(PeerHandshake::new(
+                meta.info_hashes.primary_v1_or_truncated(),
+                PeerId([0x71_u8; 20]),
+            )),
+            PeerWireEvent::Have(0),
+            PeerWireEvent::Unchoke,
+        ],
+        Vec::new(),
+        &policy,
+        &IpBlocklist::new(),
+        1_000,
+    );
+    assert_eq!(
+        swarm
+            .active_peers
+            .get(&pk_slow)
+            .map_or(0, |p| p.in_flight_requests),
+        4
+    );
+
+    let pk_fast = swarm
+        .peer_table
+        .insert_or_get(
+            SocketAddr::from(([198, 51, 100, 11], 51_413)),
+            PeerSource::Tracker,
+            &IpBlocklist::new(),
+        )
+        .unwrap_or_else(|| panic!("fast peer key"));
+    let (tx_fast, _rx_fast) = tokio::sync::mpsc::channel(256);
+    let _ = swarm.on_peer_connected(
+        pk_fast,
+        SocketAddr::from(([198, 51, 100, 11], 51_413)),
+        PeerTransportKind::Tcp,
+        false,
+        tx_fast,
+        1_100,
+    );
+    let mut fast_events = vec![PeerWireEvent::HandshakeCompleted(PeerHandshake::new(
+        meta.info_hashes.primary_v1_or_truncated(),
+        PeerId([0x72_u8; 20]),
+    ))];
+    fast_events.extend((0..num_pieces).map(PeerWireEvent::Have));
+    fast_events.push(PeerWireEvent::Unchoke);
+    let _ = swarm.on_peer_wire_batch(
+        pk_fast,
+        fast_events,
+        Vec::new(),
+        &policy,
+        &IpBlocklist::new(),
+        1_100,
+    );
+    assert_eq!(
+        swarm
+            .active_peers
+            .get(&pk_fast)
+            .map_or(99, |p| p.in_flight_requests),
+        0,
+        "before stall threshold expires, saturated partial budget leaves pk_fast idle"
+    );
+
+    // Give a second slow peer high block-time EWMA so we verify slow peers do NOT pile on.
+    let pk_sluggish = swarm
+        .peer_table
+        .insert_or_get(
+            SocketAddr::from(([198, 51, 100, 12], 51_413)),
+            PeerSource::Tracker,
+            &IpBlocklist::new(),
+        )
+        .unwrap_or_else(|| panic!("sluggish peer key"));
+    let (tx_sluggish, _rx_sluggish) = tokio::sync::mpsc::channel(256);
+    let _ = swarm.on_peer_connected(
+        pk_sluggish,
+        SocketAddr::from(([198, 51, 100, 12], 51_413)),
+        PeerTransportKind::Tcp,
+        false,
+        tx_sluggish,
+        1_100,
+    );
+    let _ = swarm.on_peer_wire_batch(
+        pk_sluggish,
+        vec![
+            PeerWireEvent::HandshakeCompleted(PeerHandshake::new(
+                meta.info_hashes.primary_v1_or_truncated(),
+                PeerId([0x73_u8; 20]),
+            )),
+            PeerWireEvent::Have(0),
+            PeerWireEvent::Unchoke,
+        ],
+        Vec::new(),
+        &policy,
+        &IpBlocklist::new(),
+        1_100,
+    );
+    if let Some(p_sluggish) = swarm.active_peers.get_mut(&pk_sluggish) {
+        p_sluggish.ewma_block_ms = Some(5_000);
+    }
+
+    // Advance past partial-saturation stall threshold (3_000 ms - 1_000 ms = 2_000 ms >= 1_500 ms)
+    // while `pk_fast` still has `dl_bps == 0` and unchanged `max_pipeline`.
+    let tick_effects = swarm.on_tick(3_000, &policy, None, None);
+    let fast_reqs = tick_effects
+        .iter()
+        .filter(|eff| {
+            matches!(
+                eff,
+                SwarmEffect::SendPeerCmd(pk, PeerTxCmd::QueueRequest { index: 0, .. }) if *pk == pk_fast
+            )
+        })
+        .count();
+    let sluggish_reqs = tick_effects
+        .iter()
+        .filter(|eff| {
+            matches!(
+                eff,
+                SwarmEffect::SendPeerCmd(pk, PeerTxCmd::QueueRequest { .. }) if *pk == pk_sluggish
+            )
+        })
+        .count();
+    assert_eq!(
+        fast_reqs, 4,
+        "idle fast peer must recover all 4 stalled blocks in one batch even at dl_bps=0"
+    );
+    assert_eq!(
+        sluggish_reqs, 0,
+        "slow peer with high EWMA must not duplicate stalled blocks under partial saturation"
+    );
+
+    // Part B: completing a verified piece immediately refills idle peers without waiting for a tick.
+    let (mut swarm2, _) = TorrentSwarm::from_metainfo(
+        SwarmIdentity {
+            id: TorrentId(405),
+            generation: 1,
+            local_peer_id: PeerId([0x62_u8; 20]),
+            save_path: "/sim/recovery_b".to_owned(),
+        },
+        meta.clone(),
+        None,
+        Vec::new(),
+        init_cfg(),
+        &IpBlocklist::new(),
+        1_000,
+    )
+    .unwrap_or_else(|e| panic!("swarm2 init: {e}"));
+
+    let p2_slow = swarm2
+        .peer_table
+        .insert_or_get(
+            SocketAddr::from(([198, 51, 100, 20], 51_413)),
+            PeerSource::Tracker,
+            &IpBlocklist::new(),
+        )
+        .unwrap_or_else(|| panic!("p2_slow key"));
+    let (tx2_slow, _rx2_slow) = tokio::sync::mpsc::channel(256);
+    let _ = swarm2.on_peer_connected(
+        p2_slow,
+        SocketAddr::from(([198, 51, 100, 20], 51_413)),
+        PeerTransportKind::Tcp,
+        false,
+        tx2_slow,
+        1_000,
+    );
+    let _ = swarm2.on_peer_wire_batch(
+        p2_slow,
+        vec![
+            PeerWireEvent::HandshakeCompleted(PeerHandshake::new(
+                meta.info_hashes.primary_v1_or_truncated(),
+                PeerId([0x81_u8; 20]),
+            )),
+            PeerWireEvent::Have(0),
+            PeerWireEvent::Unchoke,
+        ],
+        Vec::new(),
+        &policy,
+        &IpBlocklist::new(),
+        1_000,
+    );
+
+    let p2_fast = swarm2
+        .peer_table
+        .insert_or_get(
+            SocketAddr::from(([198, 51, 100, 21], 51_413)),
+            PeerSource::Tracker,
+            &IpBlocklist::new(),
+        )
+        .unwrap_or_else(|| panic!("p2_fast key"));
+    let (tx2_fast, _rx2_fast) = tokio::sync::mpsc::channel(256);
+    let _ = swarm2.on_peer_connected(
+        p2_fast,
+        SocketAddr::from(([198, 51, 100, 21], 51_413)),
+        PeerTransportKind::Tcp,
+        false,
+        tx2_fast,
+        1_100,
+    );
+    let mut p2_fast_events = vec![PeerWireEvent::HandshakeCompleted(PeerHandshake::new(
+        meta.info_hashes.primary_v1_or_truncated(),
+        PeerId([0x82_u8; 20]),
+    ))];
+    p2_fast_events.extend((0..num_pieces).map(PeerWireEvent::Have));
+    p2_fast_events.push(PeerWireEvent::Unchoke);
+    let _ = swarm2.on_peer_wire_batch(
+        p2_fast,
+        p2_fast_events,
+        Vec::new(),
+        &policy,
+        &IpBlocklist::new(),
+        1_100,
+    );
+    assert_eq!(
+        swarm2
+            .active_peers
+            .get(&p2_fast)
+            .map_or(99, |p| p.in_flight_requests),
+        0
+    );
+
+    let fake_block = vec![0xCD_u8; BLOCK_SIZE];
+    for blk_idx in 0..4_u32 {
+        let _ = swarm2.on_peer_wire_batch(
+            p2_slow,
+            vec![PeerWireEvent::Piece {
+                index: 0,
+                begin: blk_idx.saturating_mul(blk_u32),
+                data: fake_block.clone(),
+            }],
+            Vec::new(),
+            &policy,
+            &IpBlocklist::new(),
+            1_120,
+        );
+        let _ = swarm2.on_block_write_finished(0, blk_idx, p2_slow, true, 1_125);
+    }
+
+    let verified_effects = swarm2.on_piece_verified(0, Ok(VerifyResult::V1Passed(0)), 1_150);
+    let immediate_fast_reqs = verified_effects
+        .iter()
+        .filter(|eff| {
+            matches!(
+                eff,
+                SwarmEffect::SendPeerCmd(pk, PeerTxCmd::QueueRequest { index, .. })
+                    if *pk == p2_fast && *index > 0
+            )
+        })
+        .count();
+    assert!(
+        immediate_fast_reqs >= 4,
+        "complete_verified_piece must immediately refill idle fast peer pipelines ({immediate_fast_reqs})"
+    );
+}
+
+#[test]
+fn saturated_half_open_defers_candidates_without_fail_count_penalty() {
+    let limiter = ConnectionLimiter::new(4, 2);
+    assert_eq!(limiter.available_half_open(), 2);
+    assert_eq!(limiter.available_connections(), 4);
+
+    let ho1 = limiter.try_acquire_half_open();
+    let ho2 = limiter.try_acquire_half_open();
+    assert!(ho1.is_some());
+    assert!(ho2.is_some());
+    assert_eq!(limiter.available_half_open(), 0);
+    assert!(limiter.try_acquire_half_open().is_none());
+
+    let mut table = PeerTable::new(64);
+    let bl = IpBlocklist::new();
+    let pk1 = table
+        .insert_or_get(
+            SocketAddr::from(([198, 51, 100, 30], 51_413)),
+            PeerSource::Tracker,
+            &bl,
+        )
+        .unwrap_or_else(|| panic!("pk1 insert"));
+    let pk2 = table
+        .insert_or_get(
+            SocketAddr::from(([198, 51, 100, 31], 51_413)),
+            PeerSource::Tracker,
+            &bl,
+        )
+        .unwrap_or_else(|| panic!("pk2 insert"));
+
+    let candidates = table.select_connect_candidates(1_000, 5_000, 10);
+    assert_eq!(candidates.len(), 2);
+    for &(pk, _) in &candidates {
+        if let Some(entry) = table.get_mut(pk) {
+            entry.state = PeerConnState::Connecting;
+            entry.last_attempt_ms = Some(1_000);
+        }
+    }
+
+    // Deferring pk2 due to saturated dial slots must clear backoff and keep fail_count == 0.
+    table.on_dial_deferred(pk2);
+    let pk2_entry = table.get(pk2).unwrap_or_else(|| panic!("pk2 missing"));
+    assert_eq!(pk2_entry.state, PeerConnState::Candidate);
+    assert_eq!(pk2_entry.fail_count, 0);
+    assert_eq!(pk2_entry.last_attempt_ms, None);
+
+    let next_round = table.select_connect_candidates(1_001, 5_000, 10);
+    assert_eq!(
+        next_round.iter().map(|&(k, _)| k).collect::<Vec<PeerKey>>(),
+        vec![pk2],
+        "deferred candidate must be immediately eligible without backoff penalty"
+    );
+
+    // Compare against a genuine failure on pk1.
+    table.on_disconnected(pk1, true);
+    let pk1_entry = table.get(pk1).unwrap_or_else(|| panic!("pk1 missing"));
+    assert_eq!(pk1_entry.fail_count, 1);
+    assert_eq!(pk1_entry.last_attempt_ms, Some(1_000));
+
+    drop((ho1, ho2));
+    assert_eq!(limiter.available_half_open(), 2);
 }
