@@ -132,7 +132,8 @@ function collectArtifacts(artifactsDir) {
     if (
       name === "SHA256SUMS" ||
       name === "release-manifest.json" ||
-      name.endsWith(".sig")
+      name.endsWith(".sig") ||
+      name.toLowerCase().startsWith("linuxdeploy")
     ) {
       continue;
     }
@@ -227,8 +228,6 @@ function buildReleaseNotes(opts) {
   const repoOwner = opts.repo.split("/")[0] || "Rixifer";
 
   const lines = [];
-  lines.push(`# Diskrete ${opts.tag}`);
-  lines.push("");
   lines.push("## Desktop Installers");
   lines.push("");
   lines.push("| Platform | Download | Size | Notes |");

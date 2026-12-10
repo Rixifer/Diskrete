@@ -417,7 +417,10 @@ jobs:
           install -m 0755 "target/${{ matrix.target }}/release/diskreted" "src-tauri/bin/diskreted-${{ matrix.target }}"
           install -m 0755 "target/${{ matrix.target }}/release/diskrete-ctl" "src-tauri/bin/diskrete-ctl-${{ matrix.target }}"
           cargo tauri build --config src-tauri/tauri.release.conf.json --target "${{ matrix.target }}" --bundles deb,rpm,appimage -- --locked --offline
-          find "src-tauri/target/${{ matrix.target }}/release/bundle" -type f \( -name "*.deb" -o -name "*.rpm" -o -name "*.AppImage" \) -exec cp {} dist-linux/ \;
+          find "src-tauri/target/${{ matrix.target }}/release/bundle" -type f \( -name "*.deb" -o -name "*.rpm" -o -name "Diskrete*.AppImage" \) -exec cp {} dist-linux/ \;
+          test "$(find dist-linux -maxdepth 1 -type f -name '*.deb' | wc -l)" -ge 1
+          test "$(find dist-linux -maxdepth 1 -type f -name '*.rpm' | wc -l)" -ge 1
+          test "$(find dist-linux -maxdepth 1 -type f -name 'Diskrete*.AppImage' | wc -l)" -ge 1
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-linux-${{ matrix.arch }}
