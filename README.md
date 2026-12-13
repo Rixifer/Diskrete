@@ -13,6 +13,8 @@ It is actively tested for everyday desktop use on Windows and headless server de
 | Linux Desktop (`.deb`, `.rpm`, `.AppImage`) | Experimental preview | Packages smoke-tested in CI; desktop GUI not yet verified across distros and Wayland setups. |
 | macOS | Paused | Temporarily unsupported until dedicated Mac hardware is available for proper testing and signing. |
 
+Download installers and server bundles from [GitHub Releases](https://github.com/Rixifer/Diskrete/releases). See the [Code signing policy](#code-signing-policy) below for signing and verification details.
+
 ---
 
 ## Safe and Simple by Default
@@ -128,6 +130,26 @@ To generate reproducible private-tracker conformance transcripts:
 ```bash
 cargo run -p bt-tracker --example private_tracker_report
 ```
+
+---
+
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+### Team Roles
+
+- **Committers and reviewers:** [Rixifer](https://github.com/Rixifer)
+- **Approvers:** [Rixifer](https://github.com/Rixifer)
+
+### Scope & Provenance
+
+- Windows release binaries (`diskrete-desktop.exe`, `diskreted.exe`, `diskrete-ctl.exe`, `diskrete-wfp-helper.exe`) and the Windows Inno Setup installer are built automatically from public source code in GitHub Actions (`Reproducible Release`) and require manual maintainer approval before signing.
+- Releases are also published with `SHA256SUMS`, detached Ed25519 signatures over `release-manifest.json`, and GitHub build provenance attestations (see [docs/RELEASE_SIGNING.md](docs/RELEASE_SIGNING.md)).
+
+### Privacy Policy
+
+This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. Diskrete includes no telemetry, analytics, or third-party tracking services; network traffic occurs only for user-configured BitTorrent transfers, trackers, optional RSS/webhooks, or opt-in release update checks.
 
 ---
 
