@@ -56,7 +56,7 @@ for target in "${TARGETS[@]}"; do
     cargo +nightly fuzz run "$target" "$cdir" -- \
         -max_total_time="$TIME_PER_TARGET" \
         -artifact_prefix="$adir/"
-    if find "$adir" -maxdepth 1 -type f | grep -q .; then
+    if [ -n "$(find "$adir" -maxdepth 1 -type f -print -quit)" ]; then
         echo "ERROR: crash/oom/timeout artifact detected for $target in $adir" >&2
         exit 1
     fi
