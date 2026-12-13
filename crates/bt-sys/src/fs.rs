@@ -4377,6 +4377,7 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         let base = confined_scratch_dir("appimage-target");
+        std::fs::create_dir_all(&base).unwrap_or_else(|e| panic!("mkdir: {e}"));
         let appimage = base.join("Diskrete_0.4.0_amd64.AppImage");
         std::fs::write(&appimage, b"appimage-bytes").unwrap_or_else(|e| panic!("write: {e}"));
         assert_eq!(

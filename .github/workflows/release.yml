@@ -114,13 +114,15 @@ jobs:
           VERSION="${TAG#v}"
           EPOCH="$(git log -1 --format=%ct)"
           PUBLISHED_AT="$(date -u -d "@${EPOCH}" +%Y-%m-%dT%H:%M:%SZ)"
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "source_date_epoch=${EPOCH}" >> "$GITHUB_OUTPUT"
-          echo "published_at=${PUBLISHED_AT}" >> "$GITHUB_OUTPUT"
-          echo "signing_mode=${SIGNING_MODE}" >> "$GITHUB_OUTPUT"
-          echo "manifest_seq=${INPUT_SEQ}" >> "$GITHUB_OUTPUT"
-          echo "manifest_expires_at=${INPUT_EXPIRES_AT}" >> "$GITHUB_OUTPUT"
+          {
+            echo "tag=${TAG}"
+            echo "version=${VERSION}"
+            echo "source_date_epoch=${EPOCH}"
+            echo "published_at=${PUBLISHED_AT}"
+            echo "signing_mode=${SIGNING_MODE}"
+            echo "manifest_seq=${INPUT_SEQ}"
+            echo "manifest_expires_at=${INPUT_EXPIRES_AT}"
+          } >> "$GITHUB_OUTPUT"
 
   build-ui-dist:
     name: Build Deterministic UI Assets
@@ -604,15 +606,16 @@ jobs:
 
           DEB_LIST="$(dpkg-deb --contents "${DEB_PATH}")"
           for bin in diskrete-desktop diskreted diskrete-ctl; do
-            printf '%s\n' "${DEB_LIST}" | grep -q "/usr/bin/${bin}"
+            grep -Eq "[[:space:]](\./|/)?usr/bin/${bin}$" <<< "${DEB_LIST}"
           done
           sudo apt-get install -y "./${DEB_PATH}"
           DEB_PKG="$(dpkg-deb -f "${DEB_PATH}" Package)"
           test -x /usr/bin/diskrete-desktop
           test -x /usr/bin/diskreted
           test -x /usr/bin/diskrete-ctl
-          if ldd /usr/bin/diskrete-desktop | grep -q "not found"; then
-            ldd /usr/bin/diskrete-desktop
+          LDD_OUT="$(ldd /usr/bin/diskrete-desktop)"
+          if grep -q "not found" <<< "${LDD_OUT}"; then
+            printf '%s\n' "${LDD_OUT}"
             sudo dpkg -r "${DEB_PKG}" || true
             echo "ERROR: /usr/bin/diskrete-desktop has missing shared libraries" >&2
             exit 1
@@ -622,7 +625,7 @@ jobs:
 
           RPM_LIST="$(rpm -qlp "${RPM_PATH}")"
           for bin in diskrete-desktop diskreted diskrete-ctl; do
-            printf '%s\n' "${RPM_LIST}" | grep -qx "/usr/bin/${bin}"
+            grep -qx "/usr/bin/${bin}" <<< "${RPM_LIST}"
           done
 
           APP_DIR="$(mktemp -d /tmp/dk-appimage-XXXXXX)"
