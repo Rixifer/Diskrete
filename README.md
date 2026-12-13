@@ -135,17 +135,13 @@ cargo run -p bt-tracker --example private_tracker_report
 
 ## Code signing policy
 
-Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
-
-### Team Roles
-
-- **Committers and reviewers:** [Rixifer](https://github.com/Rixifer)
-- **Approvers:** [Rixifer](https://github.com/Rixifer)
+Diskrete currently ships **unsigned** Windows binaries while cryptographic release integrity is provided through detached Ed25519 manifest signatures, `SHA256SUMS`, and GitHub build provenance attestations. We plan to add Windows Authenticode signing via [Microsoft Azure Artifact Signing](https://learn.microsoft.com/azure/artifact-signing/overview) (formerly Azure Trusted Signing) for upcoming releases.
 
 ### Scope & Provenance
 
-- Windows release binaries (`diskrete-desktop.exe`, `diskreted.exe`, `diskrete-ctl.exe`, `diskrete-wfp-helper.exe`) and the Windows Inno Setup installer are built automatically from public source code in GitHub Actions (`Reproducible Release`) and require manual maintainer approval before signing.
-- Releases are also published with `SHA256SUMS`, detached Ed25519 signatures over `release-manifest.json`, and GitHub build provenance attestations (see [docs/RELEASE_SIGNING.md](docs/RELEASE_SIGNING.md)).
+- Windows release binaries (`diskrete-desktop.exe`, `diskreted.exe`, `diskrete-ctl.exe`, `diskrete-wfp-helper.exe`) and the Windows Inno Setup installer are built automatically from public source code in GitHub Actions (`Reproducible Release`) and require maintainer review before publication.
+- Until Windows Authenticode signing is enabled, Windows SmartScreen may warn on first launch (**More info** -> **Run anyway**).
+- Every release is published with `SHA256SUMS`, detached Ed25519 signatures over `release-manifest.json`, and GitHub build provenance attestations (see [docs/RELEASE_SIGNING.md](docs/RELEASE_SIGNING.md)). Diskrete's opt-in updater and `diskrete-ctl check-release` always anchor trust to the pinned Ed25519 key and SHA-256 digests.
 
 ### Privacy Policy
 

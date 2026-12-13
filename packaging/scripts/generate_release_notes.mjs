@@ -268,11 +268,7 @@ function buildReleaseNotes(opts) {
   lines.push("");
 
   lines.push(
-    "> **First-time install note (Windows):** Diskrete is an independent open-source project and does not yet use a paid commercial signing certificate, so Windows SmartScreen may warn on first launch. Click **More info** -> **Run anyway** to install."
-  );
-  lines.push("");
-  lines.push(
-    `[Code signing policy](${codeSigningPolicyUrl}): Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).`
+    `> **First-time install note (Windows):** Diskrete is an independent open-source project and Windows installers are not yet Authenticode-signed (Windows signing via Microsoft Azure Artifact Signing is planned), so Windows SmartScreen may warn on first launch. Click **More info** -> **Run anyway** to install, and verify downloads using the checksums and Ed25519 manifest signature below (see the [Code signing policy](${codeSigningPolicyUrl})).`
   );
   lines.push("");
 
