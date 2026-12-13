@@ -17,7 +17,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bt_api::{
     AddTorrentRequest, AddTorrentResponse, ControlClient, ControlError, DeltaSyncPacket,
-    PaginatedTorrentsResponse, RbacScope, SandboxDiagnosticsView, WsClientStream, hex_decode,
+    PaginatedTorrentsResponse, RbacScope, SandboxDiagnosticsView, UpdateStatusSnapshot,
+    WsClientStream, hex_decode, hex_encode,
 };
 use bt_core::{AltSpeedScheduler, SwarmDisk};
 use bt_metainfo::parse_torrent;
@@ -30,9 +31,11 @@ use bt_sim::{Clock, SystemClock};
 use bt_state::StateStore;
 use bt_sys::ipc::LocalIpcEndpoint;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
 use crate::daemon::{AppError, DaemonConfig, DaemonInstance, ShutdownReport};
+use crate::release_check::SemVer;
 use crate::supervisor::{SupervisorConfig, SupervisorHandle};
 
 /// Custom URI scheme registered by the Tauri desktop shell for verified-only media streaming.
@@ -352,6 +355,19 @@ pub struct DesktopBridgeEnvironment {
     pub approved_save_roots: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allow_standard_remote_delete_files: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_apply_in_place_update: Option<bool>,
+}
+
+/// Verified, re-hashed local installer ready for in-place desktop update application.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedInPlaceUpdate {
+    pub version: String,
+    pub tag: String,
+    pub filename: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+    pub artifact_path: PathBuf,
 }
 
 /// Allowed HTTP verbs for [`DesktopBridgeRequest`].
@@ -1302,6 +1318,9 @@ impl DesktopBridgeHandler {
             allow_standard_remote_delete_files: self
                 .is_local_ipc
                 .then_some(self.allow_standard_remote_delete_files),
+            can_apply_in_place_update: Some(
+                self.is_local_ipc && bt_sys::fs::supports_in_place_update_apply(),
+            ),
         }
     }
 
@@ -1887,6 +1906,201 @@ impl DesktopBridgeHandler {
             .await
             .map_err(|e| AppError::InvalidArgs(format!("file manager task join error: {e}")))??;
         Ok(canonical)
+    }
+
+    /// Re-validates the daemon's staged update artifact inside `<data_dir>/updates/<version>/`
+    /// and re-verifies its exact byte size and SHA-256 on disk before in-place installation.
+    pub async fn prepare_verified_update_install(&self) -> Result<PreparedInPlaceUpdate, AppError> {
+        if !self.is_local_ipc {
+            return Err(AppError::InvalidArgs(
+                "in-place update installation is unavailable in remote thin-client mode".to_owned(),
+            ));
+        }
+
+        let client = self
+            .client
+            .read()
+            .map_err(|_| AppError::InvalidArgs("bridge client lock poisoned".to_owned()))?
+            .clone();
+        let resp = client
+            .raw_request("GET", "/api/v1/system/updates", &[], None)
+            .await?;
+        if resp.status != 200 {
+            return Err(AppError::InvalidArgs(format!(
+                "failed to query updater status (HTTP {})",
+                resp.status
+            )));
+        }
+        let snap: UpdateStatusSnapshot = serde_json::from_slice(&resp.body).map_err(|e| {
+            AppError::InvalidArgs(format!("failed to decode updater status snapshot: {e}"))
+        })?;
+
+        if !snap.pinned_key_configured {
+            return Err(AppError::InvalidArgs(
+                "pinned release Ed25519 key is not configured".to_owned(),
+            ));
+        }
+        if snap.install_method != "standalone" {
+            return Err(AppError::InvalidArgs(
+                "in-place updates are only supported for standalone installs".to_owned(),
+            ));
+        }
+        let candidate = snap.candidate.as_ref().ok_or_else(|| {
+            AppError::InvalidArgs("no verified update candidate is available".to_owned())
+        })?;
+        if !candidate.signature_verified || !candidate.is_newer_than_current {
+            return Err(AppError::InvalidArgs(
+                "no newer Ed25519-verified release is available to install".to_owned(),
+            ));
+        }
+        let downloaded = snap.downloaded.as_ref().ok_or_else(|| {
+            AppError::InvalidArgs("no verified update artifact has been downloaded yet".to_owned())
+        })?;
+        if !downloaded.verified
+            || downloaded.version != candidate.version
+            || downloaded.tag != candidate.tag
+        {
+            return Err(AppError::InvalidArgs(
+                "downloaded update metadata does not match the verified candidate".to_owned(),
+            ));
+        }
+        let current_ver = SemVer::parse(&snap.current_version)
+            .map_err(|e| AppError::InvalidArgs(format!("invalid current version: {e}")))?;
+        let target_ver = SemVer::parse(&downloaded.version)
+            .map_err(|e| AppError::InvalidArgs(format!("invalid update version: {e}")))?;
+        if target_ver <= current_ver {
+            return Err(AppError::InvalidArgs(
+                "downloaded update is not newer than the running version".to_owned(),
+            ));
+        }
+
+        let matches_manifest = candidate.artifacts.iter().any(|art| {
+            art.filename == downloaded.filename
+                && art.target == downloaded.target
+                && art.size_bytes == downloaded.size_bytes
+                && art.sha256.eq_ignore_ascii_case(&downloaded.sha256)
+        });
+        if !matches_manifest {
+            return Err(AppError::InvalidArgs(
+                "downloaded update artifact does not match signed release manifest".to_owned(),
+            ));
+        }
+
+        if !is_safe_single_segment(&downloaded.version)
+            || !is_safe_single_segment(&downloaded.filename)
+        {
+            return Err(AppError::InvalidArgs(
+                "unsafe update version or artifact filename".to_owned(),
+            ));
+        }
+
+        let lower_name = downloaded.filename.to_ascii_lowercase();
+        let supported_artifact = if cfg!(windows) {
+            downloaded.target.contains("windows") && lower_name.ends_with(".exe")
+        } else if cfg!(target_os = "linux") {
+            downloaded.target.contains("linux") && lower_name.ends_with(".appimage")
+        } else {
+            false
+        };
+        if !supported_artifact {
+            return Err(AppError::InvalidArgs(
+                "in-place update installation is not supported for this package type; open the updates folder to install manually"
+                    .to_owned(),
+            ));
+        }
+
+        let updates_dir = self.updates_dir.clone().ok_or_else(|| {
+            AppError::InvalidArgs("updates directory is unavailable in this mode".to_owned())
+        })?;
+        let version_dir = updates_dir.join(&downloaded.version);
+        let expected_file = version_dir.join(&downloaded.filename);
+        let reported_file = PathBuf::from(&downloaded.downloaded_path);
+        let expected_size = downloaded.size_bytes;
+        let expected_sha256 = downloaded.sha256.to_ascii_lowercase();
+
+        let canon_artifact = tokio::task::spawn_blocking(move || -> Result<PathBuf, AppError> {
+            let updates_meta = std::fs::symlink_metadata(&updates_dir)
+                .map_err(|e| AppError::InvalidArgs(format!("updates folder unavailable: {e}")))?;
+            if !is_real_dir(&updates_meta) {
+                return Err(AppError::InvalidArgs(
+                    "updates folder must be a real directory".to_owned(),
+                ));
+            }
+            let version_meta = std::fs::symlink_metadata(&version_dir).map_err(|e| {
+                AppError::InvalidArgs(format!("update version folder unavailable: {e}"))
+            })?;
+            if !is_real_dir(&version_meta) {
+                return Err(AppError::InvalidArgs(
+                    "update version folder must be a real directory".to_owned(),
+                ));
+            }
+            let file_meta = std::fs::symlink_metadata(&expected_file).map_err(|e| {
+                AppError::InvalidArgs(format!("staged update file unavailable: {e}"))
+            })?;
+            if !is_real_regular_file(&file_meta) {
+                return Err(AppError::InvalidArgs(
+                    "staged update file must be a regular non-symlink file".to_owned(),
+                ));
+            }
+            let canon_updates = std::fs::canonicalize(&updates_dir)?;
+            let canon_expected = std::fs::canonicalize(&expected_file)?;
+            let canon_reported = std::fs::canonicalize(&reported_file)?;
+            if canon_expected != canon_reported
+                || canon_expected == canon_updates
+                || !canon_expected.starts_with(&canon_updates)
+            {
+                return Err(AppError::InvalidArgs(
+                    "staged update path escaped the confined updates directory".to_owned(),
+                ));
+            }
+
+            let mut file = open_regular_torrent_readonly(&canon_expected)?;
+            let opened_meta = file.metadata()?;
+            if !is_real_regular_file(&opened_meta) {
+                return Err(AppError::InvalidArgs(
+                    "opened update target is not a regular file".to_owned(),
+                ));
+            }
+            let mut hasher = Sha256::new();
+            let mut buf = [0_u8; 64 * 1024];
+            let mut total_size = 0_u64;
+            loop {
+                let n = file.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                let Some(slice) = buf.get(..n) else {
+                    break;
+                };
+                hasher.update(slice);
+                total_size = total_size.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+            }
+            if total_size != expected_size {
+                return Err(AppError::InvalidArgs(format!(
+                    "staged update size mismatch: expected {expected_size} bytes, got {total_size}"
+                )));
+            }
+            let actual_sha256 = hex_encode(&hasher.finalize());
+            if actual_sha256 != expected_sha256 {
+                return Err(AppError::InvalidArgs(
+                    "staged update SHA-256 verification failed".to_owned(),
+                ));
+            }
+            Ok(canon_expected)
+        })
+        .await
+        .map_err(|e| {
+            AppError::InvalidArgs(format!("update verification task join error: {e}"))
+        })??;
+
+        Ok(PreparedInPlaceUpdate {
+            version: downloaded.version.clone(),
+            tag: downloaded.tag.clone(),
+            filename: downloaded.filename.clone(),
+            sha256: downloaded.sha256.to_ascii_lowercase(),
+            size_bytes: downloaded.size_bytes,
+            artifact_path: canon_artifact,
+        })
     }
 
     /// Parses and dispatches a `.torrent` file path or `magnet:` URI to the active bridge target.
@@ -2624,6 +2838,9 @@ pub const fn preload_bridge_script() -> &'static str {
         options: options,
         authorizeRoots: authorizeRoots !== false
       });
+    },
+    installVerifiedUpdate: function () {
+      return invokeTauri('desktop_install_verified_update', {});
     }
   };
 })();
@@ -2741,6 +2958,9 @@ pub const fn preload_bridge_script() -> &'static str {
         options: options,
         authorizeRoots: authorizeRoots !== false
       });
+    },
+    installVerifiedUpdate: function () {
+      return invokeTauri('desktop_install_verified_update', {});
     }
   };
 })();
@@ -2977,6 +3197,30 @@ fn is_real_dir(meta: &std::fs::Metadata) -> bool {
     #[cfg(not(windows))]
     let not_reparse = true;
     meta.is_dir() && !meta.file_type().is_symlink() && not_reparse
+}
+
+fn is_real_regular_file(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    let not_reparse = (std::os::windows::fs::MetadataExt::file_attributes(meta) & 0x0400) == 0;
+    #[cfg(not(windows))]
+    let not_reparse = true;
+    meta.is_file() && !meta.file_type().is_symlink() && not_reparse
+}
+
+fn is_safe_single_segment(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw == raw.trim()
+        && raw != "."
+        && raw != ".."
+        && !raw.contains("..")
+        && !raw.bytes().any(|b| {
+            b <= 0x1f
+                || b == 0x7f
+                || matches!(
+                    b,
+                    b'/' | b'\\' | b':' | b'*' | b'?' | b'"' | b'<' | b'>' | b'|'
+                )
+        })
 }
 
 fn validate_local_torrent_path_str(raw: &str) -> Result<(), AppError> {

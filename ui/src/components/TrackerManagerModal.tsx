@@ -1,5 +1,7 @@
-import React, { useEffect, useId, useRef, useState } from "react";
+import React, { useEffect, useId, useMemo, useRef, useState } from "react";
+import { revealAndEscapeBidi } from "../security/filenameSafety";
 import type { RbacCapabilities } from "../security/rbac";
+import "../styles/tracker-manager.css";
 import type { ControlTransport } from "../transport/ControlTransport";
 import type {
   ShareLimitAction,
@@ -23,6 +25,60 @@ export interface TrackerManagerModalProps {
 
 type TrackerModalTab = "summary" | "batch" | "policies";
 type BatchOpKind = "swap_domain" | "rotate_passkey" | "remove_domain";
+type DomainHealthFilter = "all" | "unregistered" | "errors" | "policy";
+
+const TAB_ORDER: readonly TrackerModalTab[] = ["summary", "batch", "policies"];
+
+function safeDisplay(raw: string): string {
+  return revealAndEscapeBidi(raw).safeDisplayName;
+}
+
+function renderSafeTrackerUrls(urlLists: string[][]): React.ReactNode {
+  const flat = urlLists.flat();
+  if (flat.length === 0) {
+    return "none";
+  }
+  return flat.map((raw, idx) => {
+    const safe = safeDisplay(raw);
+    const parts = safe.split(/(<redacted>)/g);
+    return (
+      <React.Fragment key={`${idx}-${safe}`}>
+        {idx > 0 && ", "}
+        {parts.map((part, pIdx) =>
+          part === "<redacted>" ? (
+            <span key={pIdx} className="tm-redacted-token">
+              {part}
+            </span>
+          ) : (
+            <React.Fragment key={pIdx}>{part}</React.Fragment>
+          ),
+        )}
+      </React.Fragment>
+    );
+  });
+}
+
+function formatPolicySummary(policy: TrackerDomainPolicy): string {
+  const parts: string[] = [];
+  if (policy.share_limit?.max_ratio !== undefined && policy.share_limit?.max_ratio !== null) {
+    parts.push(`Ratio ${policy.share_limit.max_ratio}`);
+  } else {
+    parts.push("No ratio cap");
+  }
+  if (
+    policy.share_limit?.max_seeding_time_ms !== undefined &&
+    policy.share_limit?.max_seeding_time_ms !== null
+  ) {
+    parts.push(`${Math.round(policy.share_limit.max_seeding_time_ms / 60_000)}m seed`);
+  }
+  if (policy.download_limit_bps !== undefined && policy.download_limit_bps !== null) {
+    parts.push(`DL ${Math.round(policy.download_limit_bps / 1024)} KiB/s`);
+  }
+  if (policy.upload_limit_bps !== undefined && policy.upload_limit_bps !== null) {
+    parts.push(`UL ${Math.round(policy.upload_limit_bps / 1024)} KiB/s`);
+  }
+  return parts.join(" · ");
+}
 
 export const TrackerManagerModal: React.FC<TrackerManagerModalProps> = ({
   open,
@@ -34,6 +90,9 @@ export const TrackerManagerModal: React.FC<TrackerManagerModalProps> = ({
   onClose,
 }) => {
   const titleId = useId();
+  const tabBaseId = useId();
+  const domainListId = useId();
+  const domainSearchId = useId();
   const fromDomainId = useId();
   const fromDomainErrId = useId();
   const toDomainId = useId();
@@ -50,6 +109,11 @@ export const TrackerManagerModal: React.FC<TrackerManagerModalProps> = ({
   const policyDlKibId = useId();
   const policyUlKibId = useId();
 
+  const tabRefs = useRef<Record<TrackerModalTab, HTMLButtonElement | null>>({
+    summary: null,
+    batch: null,
+    policies: null,
+  });
   const fromDomainRef = useRef<HTMLInputElement | null>(null);
   const toDomainRef = useRef<HTMLInputElement | null>(null);
   const newPasskeyRef = useRef<HTMLInputElement | null>(null);
@@ -61,6 +125,8 @@ export const TrackerManagerModal: React.FC<TrackerManagerModalProps> = ({
   const [summaryError, setSummaryError] = useState<string | null>(null);
   const [domains, setDomains] = useState<TrackerDomainSummaryEntry[]>([]);
   const [policies, setPolicies] = useState<TrackerDomainPolicy[]>([]);
+  const [domainQuery, setDomainQuery] = useState("");
+  const [healthFilter, setHealthFilter] = useState<DomainHealthFilter>("all");
 
   const [opKind, setOpKind] = useState<BatchOpKind>("swap_domain");
   const [fromDomain, setFromDomain] = useState(initialDomainFilter);
@@ -113,11 +179,94 @@ export const TrackerManagerModal: React.FC<TrackerManagerModalProps> = ({
     setPreviewReport(null);
     setBatchError(null);
     setBatchFieldErrors({});
+    setShowPasskey(false);
     setPolicyError(null);
     setPolicyDomainError(null);
+    setDomainQuery("");
+    setHealthFilter("all");
     void refreshData();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
+
+  const filterCounts = useMemo(() => {
+    let unregistered = 0;
+    let errors = 0;
+    let policy = 0;
+    for (const entry of domains) {
+      if (entry.unregistered_count > 0) unregistered += 1;
+      if (entry.error_count > 0) errors += 1;
+      if (entry.policy) policy += 1;
+    }
+    return {
+      all: domains.length,
+      unregistered,
+      errors,
+      policy,
+    };
+  }, [domains]);
+
+  const filteredDomains = useMemo(() => {
+    const q = domainQuery.trim().toLowerCase();
+    return domains.filter((entry) => {
+      if (healthFilter === "unregistered" && entry.unregistered_count === 0) return false;
+      if (healthFilter === "errors" && entry.error_count === 0) return false;
+      if (healthFilter === "policy" && !entry.policy) return false;
+      if (q && !entry.domain.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [domains, domainQuery, healthFilter]);
+
+  const populatePolicyEditor = (domain: string, existing?: TrackerDomainPolicy | null) => {
+    setPolicyDomain(domain);
+    setPolicyDomainError(null);
+    setPolicyError(null);
+    if (existing) {
+      setPolicyRatio(
+        existing.share_limit?.max_ratio !== undefined && existing.share_limit?.max_ratio !== null
+          ? String(existing.share_limit.max_ratio)
+          : "",
+      );
+      setPolicySeedMins(
+        existing.share_limit?.max_seeding_time_ms !== undefined &&
+          existing.share_limit?.max_seeding_time_ms !== null
+          ? String(Math.round(existing.share_limit.max_seeding_time_ms / 60_000))
+          : "",
+      );
+      setPolicyDlKib(
+        existing.download_limit_bps !== undefined && existing.download_limit_bps !== null
+          ? String(Math.round(existing.download_limit_bps / 1024))
+          : "",
+      );
+      setPolicyUlKib(
+        existing.upload_limit_bps !== undefined && existing.upload_limit_bps !== null
+          ? String(Math.round(existing.upload_limit_bps / 1024))
+          : "",
+      );
+      setPolicyMode(existing.share_limit?.mode ?? "match_any");
+      setPolicyAction(existing.share_limit?.action ?? "pause");
+    }
+  };
+
+  const handleTabKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, current: TrackerModalTab) => {
+    const idx = TAB_ORDER.indexOf(current);
+    if (idx === -1) return;
+    let nextIdx: number | null = null;
+    if (e.key === "ArrowRight") {
+      nextIdx = (idx + 1) % TAB_ORDER.length;
+    } else if (e.key === "ArrowLeft") {
+      nextIdx = (idx - 1 + TAB_ORDER.length) % TAB_ORDER.length;
+    } else if (e.key === "Home") {
+      nextIdx = 0;
+    } else if (e.key === "End") {
+      nextIdx = TAB_ORDER.length - 1;
+    }
+    if (nextIdx !== null) {
+      e.preventDefault();
+      const nextTab = TAB_ORDER[nextIdx]!;
+      setTab(nextTab);
+      tabRefs.current[nextTab]?.focus();
+    }
+  };
 
   const validateAndBuildBatchOperation = (): {
     op: TrackerBatchOperation;
@@ -327,26 +476,34 @@ export const TrackerManagerModal: React.FC<TrackerManagerModalProps> = ({
     }
   };
 
+  const totalTorrentsTagged = useMemo(
+    () => domains.reduce((acc, entry) => acc + entry.torrent_count, 0),
+    [domains],
+  );
+
   return (
     <ModalDialog
       open={open}
       labelledBy={titleId}
       onClose={onClose}
-      cardClassName="modal-card create-torrent-modal"
+      cardClassName="modal-card tracker-manager-modal"
       cardTestId="tracker-manager-modal"
     >
-      <div className="modal-header">
+      <div className="modal-header tm-header">
         <div>
-          <h2 id={titleId} className="modal-title">
-            Tracker &amp; Passkey Manager
-          </h2>
-          <p className="muted-text" style={{ marginTop: "0.2rem" }}>
+          <div className="tm-title-row">
+            <h2 id={titleId} className="modal-title">
+              Tracker &amp; Passkey Manager
+            </h2>
+            <span className="tm-eyebrow">Masked Reads</span>
+          </div>
+          <p className="tm-subtitle">
             Passkeys stay masked on reads. Preview edits before applying them across matching torrents.
           </p>
         </div>
         <button
           type="button"
-          className="btn-xs btn-ghost"
+          className="modal-close-btn"
           onClick={onClose}
           aria-label="Close Tracker Manager"
         >
@@ -354,110 +511,311 @@ export const TrackerManagerModal: React.FC<TrackerManagerModalProps> = ({
         </button>
       </div>
 
-      <div className="inspector-tabs" role="tablist" aria-label="Tracker manager sections">
-        {(
-          [
-            ["summary", `Domains (${domains.length})`],
-            ["batch", "Batch Edit & Passkeys"],
-            ["policies", `Domain Policies (${policies.length})`],
-          ] as const
-        ).map(([tabId, label]) => (
-          <button
-            key={tabId}
-            type="button"
-            role="tab"
-            aria-selected={tab === tabId}
-            className={`tab-btn ${tab === tabId ? "is-active" : ""}`}
-            onClick={() => setTab(tabId)}
-            data-testid={`tracker-tab-${tabId}`}
-          >
-            {label}
-          </button>
-        ))}
+      <div className="tm-tabs-bar">
+        <div className="tm-tabs" role="tablist" aria-label="Tracker manager sections">
+          {(
+            [
+              ["summary", "Domains", domains.length],
+              ["batch", "Batch Edit & Passkeys", null],
+              ["policies", "Domain Policies", policies.length],
+            ] as const
+          ).map(([tabId, label, count]) => (
+            <button
+              key={tabId}
+              id={`${tabBaseId}-${tabId}`}
+              ref={(el) => {
+                tabRefs.current[tabId] = el;
+              }}
+              type="button"
+              role="tab"
+              aria-selected={tab === tabId}
+              className={`tm-tab-btn ${tab === tabId ? "is-active" : ""}`}
+              onClick={() => setTab(tabId)}
+              onKeyDown={(e) => handleTabKeyDown(e, tabId)}
+              data-testid={`tracker-tab-${tabId}`}
+            >
+              <span>{label}</span>
+              {count !== null && <span className="tm-tab-count tabular-nums">({count})</span>}
+            </button>
+          ))}
+        </div>
       </div>
 
-      <div className="modal-body" style={{ display: "grid", gap: "0.9rem" }}>
-        {tab === "summary" && (
-          <div data-testid="tracker-summary-pane" style={{ display: "grid", gap: "0.65rem" }}>
-            {summaryLoading && <p className="muted-text">Loading tracker summary...</p>}
+      <datalist id={domainListId}>
+        {domains.map((entry) => (
+          <option key={entry.domain} value={entry.domain} />
+        ))}
+      </datalist>
+
+      {tab === "summary" && (
+        <div
+          className="tm-panel"
+          role="tabpanel"
+          aria-labelledby={`${tabBaseId}-summary`}
+          data-testid="tracker-summary-pane"
+        >
+          <div className="tm-scroll">
+            <div className="tm-toolbar">
+              <div className="tm-search-wrap" role="search">
+                <span className="tm-search-icon" aria-hidden="true">
+                  <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
+                    <circle cx="7" cy="7" r="5" stroke="currentColor" strokeWidth="1.5" />
+                    <path d="M11 11L14.5 14.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+                  </svg>
+                </span>
+                <input
+                  id={domainSearchId}
+                  type="search"
+                  className="tm-search-input"
+                  value={domainQuery}
+                  onChange={(e) => setDomainQuery(e.target.value)}
+                  placeholder="Filter domains..."
+                  aria-label="Filter tracker domains"
+                  autoComplete="off"
+                  spellCheck={false}
+                  data-testid="tracker-domain-search-input"
+                />
+                {domainQuery && (
+                  <button
+                    type="button"
+                    className="tm-search-clear"
+                    onClick={() => setDomainQuery("")}
+                    aria-label="Clear domain filter"
+                  >
+                    ✕
+                  </button>
+                )}
+              </div>
+
+              <div className="tm-filter-strip" role="group" aria-label="Tracker health filter">
+                {(
+                  [
+                    ["all", "All", filterCounts.all],
+                    ["unregistered", "Unregistered", filterCounts.unregistered],
+                    ["errors", "Errors", filterCounts.errors],
+                    ["policy", "Policy", filterCounts.policy],
+                  ] as const
+                ).map(([filterId, label, count]) => (
+                  <button
+                    key={filterId}
+                    type="button"
+                    className="tm-filter-chip"
+                    aria-pressed={healthFilter === filterId}
+                    onClick={() => setHealthFilter(filterId)}
+                    data-testid={`tracker-domain-filter-${filterId}`}
+                  >
+                    <span>{label}</span>
+                    <span className="tabular-nums">{count}</span>
+                  </button>
+                ))}
+              </div>
+
+              <div className="tm-toolbar-meta">
+                <span className="tabular-nums">
+                  {filteredDomains.length} of {domains.length}
+                </span>
+                <button
+                  type="button"
+                  className="btn-xs"
+                  onClick={() => void refreshData()}
+                  disabled={summaryLoading}
+                >
+                  {summaryLoading ? "Refreshing..." : "Refresh"}
+                </button>
+              </div>
+            </div>
+
             {summaryError && (
-              <p role="alert" className="field-error">
+              <p role="alert" className="tm-alert-banner">
                 {summaryError}
               </p>
             )}
-            {!summaryLoading && domains.length === 0 && (
-              <p className="muted-text">No active torrents with trackers found.</p>
-            )}
-            {domains.map((entry) => (
-              <div
-                key={entry.domain}
-                className="kv-row"
-                style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  gap: "0.75rem",
-                  padding: "0.55rem 0.7rem",
-                }}
-                data-testid={`tracker-domain-row-${entry.domain}`}
-              >
-                <div>
-                  <strong>{entry.domain}</strong>
-                  <div className="muted-text" style={{ fontSize: "0.82rem" }}>
-                    {entry.torrent_count} torrent{entry.torrent_count === 1 ? "" : "s"} ·{" "}
-                    {entry.working_count} working · {entry.unregistered_count} unregistered ·{" "}
-                    {entry.error_count} errors
-                    {entry.policy ? " · policy active" : ""}
-                  </div>
-                </div>
-                {capabilities.canManageTrackers && (
-                  <div style={{ display: "flex", gap: "0.4rem" }}>
-                    <button
-                      type="button"
-                      className="btn-xs"
-                      onClick={() => {
-                        setFromDomain(entry.domain);
-                        setPasskeyDomain(entry.domain);
-                        setRemoveDomain(entry.domain);
-                        setTab("batch");
-                      }}
-                    >
-                      Edit
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-xs"
-                      onClick={() => {
-                        setPolicyDomain(entry.domain);
-                        setTab("policies");
-                      }}
-                    >
-                      Policy
-                    </button>
-                  </div>
-                )}
-              </div>
-            ))}
-          </div>
-        )}
 
-        {tab === "batch" && (
-          <form
-            noValidate
-            onSubmit={(e) => {
-              e.preventDefault();
-              void runBatchEdit(true);
-            }}
-            style={{ display: "grid", gap: "0.85rem" }}
-            data-testid="tracker-batch-form"
-          >
+            {summaryLoading && domains.length === 0 && (
+              <div className="tm-empty-box">
+                <p className="tm-empty-copy">Loading tracker summary...</p>
+              </div>
+            )}
+
+            {!summaryLoading && domains.length === 0 && !summaryError && (
+              <div className="tm-empty-box">
+                <p className="tm-empty-copy">No active torrents with trackers found.</p>
+              </div>
+            )}
+
+            {domains.length > 0 && filteredDomains.length === 0 && (
+              <div className="tm-empty-box">
+                <p className="tm-empty-copy">No tracker domains match the current filter.</p>
+                <button
+                  type="button"
+                  className="btn-xs"
+                  onClick={() => {
+                    setDomainQuery("");
+                    setHealthFilter("all");
+                  }}
+                >
+                  Reset Filters
+                </button>
+              </div>
+            )}
+
+            {filteredDomains.length > 0 && (
+              <div className="tm-table-shell">
+                <table className="tm-domain-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">Domain</th>
+                      <th scope="col" className="is-num">
+                        Torrents
+                      </th>
+                      <th scope="col" className="is-num">
+                        Working
+                      </th>
+                      <th scope="col" className="is-num">
+                        Unreg
+                      </th>
+                      <th scope="col" className="is-num">
+                        Errors
+                      </th>
+                      <th scope="col" className="is-policy">
+                        Policy
+                      </th>
+                      {capabilities.canManageTrackers && (
+                        <th scope="col" className="is-actions">
+                          Actions
+                        </th>
+                      )}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredDomains.map((entry) => {
+                      const displayDomain = safeDisplay(entry.domain);
+                      return (
+                        <tr
+                          key={entry.domain}
+                          className="tm-domain-row"
+                          data-testid={`tracker-domain-row-${entry.domain}`}
+                        >
+                          <td data-label="Domain">
+                            <span className="tm-domain-name" dir="ltr" title={displayDomain}>
+                              {displayDomain}
+                            </span>
+                          </td>
+                          <td data-label="Torrents" className="is-num tabular-nums">
+                            {entry.torrent_count}
+                          </td>
+                          <td
+                            data-label="Working"
+                            className={`is-num tabular-nums ${
+                              entry.working_count > 0 ? "tm-metric-ok" : "tm-metric-zero"
+                            }`}
+                          >
+                            {entry.working_count}
+                          </td>
+                          <td
+                            data-label="Unregistered"
+                            className={`is-num tabular-nums ${
+                              entry.unregistered_count > 0 ? "tm-metric-warn" : "tm-metric-zero"
+                            }`}
+                          >
+                            {entry.unregistered_count}
+                          </td>
+                          <td
+                            data-label="Errors"
+                            className={`is-num tabular-nums ${
+                              entry.error_count > 0 ? "tm-metric-danger" : "tm-metric-zero"
+                            }`}
+                          >
+                            {entry.error_count}
+                          </td>
+                          <td data-label="Policy" className="is-policy">
+                            <span
+                              className={`tm-policy-state ${entry.policy ? "is-active" : "is-none"}`}
+                            >
+                              <span className="tm-dot" aria-hidden="true" />
+                              {entry.policy ? "Active" : "None"}
+                            </span>
+                          </td>
+                          {capabilities.canManageTrackers && (
+                            <td className="is-actions">
+                              <div className="tm-row-actions">
+                                <button
+                                  type="button"
+                                  className="btn-xs"
+                                  onClick={() => {
+                                    setFromDomain(entry.domain);
+                                    setPasskeyDomain(entry.domain);
+                                    setRemoveDomain(entry.domain);
+                                    setTab("batch");
+                                  }}
+                                >
+                                  Edit
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn-xs"
+                                  onClick={() => {
+                                    populatePolicyEditor(entry.domain, entry.policy);
+                                    setTab("policies");
+                                  }}
+                                >
+                                  Policy
+                                </button>
+                              </div>
+                            </td>
+                          )}
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          <div className="modal-footer tm-footer">
+            <span className="tm-footer-note tabular-nums">
+              {domains.length} domain{domains.length === 1 ? "" : "s"} · {totalTorrentsTagged} torrent
+              {totalTorrentsTagged === 1 ? "" : "s"} indexed
+            </span>
+            <div className="tm-footer-actions">
+              {capabilities.canManageTrackers && (
+                <button
+                  type="button"
+                  className="btn-compact"
+                  onClick={() => setTab("batch")}
+                >
+                  Batch Edit
+                </button>
+              )}
+              <button type="button" className="btn-compact" onClick={onClose}>
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {tab === "batch" && (
+        <form
+          noValidate
+          className="tm-panel"
+          role="tabpanel"
+          aria-labelledby={`${tabBaseId}-batch`}
+          onSubmit={(e) => {
+            e.preventDefault();
+            void runBatchEdit(true);
+          }}
+          data-testid="tracker-batch-form"
+        >
+          <div className="tm-scroll">
             {!capabilities.canManageTrackers && (
-              <p role="alert" className="field-error" data-testid="tracker-rbac-readonly-note">
+              <p role="alert" className="tm-alert-banner" data-testid="tracker-rbac-readonly-note">
                 Read-only for your current RBAC scope. Sign in with Desktop UI or Admin to modify trackers.
               </p>
             )}
 
-            <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
+            <div className="tm-op-rail" role="group" aria-label="Batch tracker operation">
               {(
                 [
                   ["swap_domain", "Swap Domain"],
@@ -468,7 +826,7 @@ export const TrackerManagerModal: React.FC<TrackerManagerModalProps> = ({
                 <button
                   key={kind}
                   type="button"
-                  className={`btn-compact ${opKind === kind ? "btn-primary" : ""}`}
+                  className="tm-op-btn"
                   aria-pressed={opKind === kind}
                   onClick={() => {
                     setOpKind(kind);
@@ -482,141 +840,272 @@ export const TrackerManagerModal: React.FC<TrackerManagerModalProps> = ({
               ))}
             </div>
 
-            {opKind === "swap_domain" && (
-              <div className="create-grid-two">
-                <div className="field-label">
-                  <label htmlFor={fromDomainId}>Existing Domain</label>
-                  <input
-                    ref={fromDomainRef}
-                    id={fromDomainId}
-                    name="from_domain"
-                    type="text"
-                    value={fromDomain}
-                    onChange={(e) => setFromDomain(e.target.value)}
-                    placeholder="old.tracker.example"
-                    aria-invalid={Boolean(batchFieldErrors.fromDomain)}
-                    aria-describedby={batchFieldErrors.fromDomain ? fromDomainErrId : undefined}
-                    data-testid="batch-from-domain-input"
-                  />
-                  {batchFieldErrors.fromDomain && (
-                    <span id={fromDomainErrId} className="field-error">
-                      {batchFieldErrors.fromDomain}
-                    </span>
-                  )}
-                </div>
-                <div className="field-label">
-                  <label htmlFor={toDomainId}>New Host (optional :port)</label>
-                  <input
-                    ref={toDomainRef}
-                    id={toDomainId}
-                    name="to_domain"
-                    type="text"
-                    value={toDomain}
-                    onChange={(e) => setToDomain(e.target.value)}
-                    placeholder="new.tracker.example"
-                    aria-invalid={Boolean(batchFieldErrors.toDomain)}
-                    aria-describedby={batchFieldErrors.toDomain ? toDomainErrId : undefined}
-                    data-testid="batch-to-domain-input"
-                  />
-                  {batchFieldErrors.toDomain && (
-                    <span id={toDomainErrId} className="field-error">
-                      {batchFieldErrors.toDomain}
-                    </span>
-                  )}
-                </div>
-              </div>
-            )}
-
-            {opKind === "rotate_passkey" && (
-              <div className="create-grid-two">
-                <div className="field-label">
-                  <label htmlFor={passkeyDomainId}>Tracker Domain Filter</label>
-                  <input
-                    id={passkeyDomainId}
-                    name="domain"
-                    type="text"
-                    value={passkeyDomain}
-                    onChange={(e) => setPasskeyDomain(e.target.value)}
-                    placeholder="tracker.example"
-                    data-testid="batch-passkey-domain-input"
-                  />
-                </div>
-                <div className="field-label">
-                  <label htmlFor={newPasskeyId}>New Passkey</label>
-                  <div style={{ display: "flex", gap: "0.4rem" }}>
+            <div className="tm-card-section">
+              {opKind === "swap_domain" && (
+                <div className="create-grid-two">
+                  <div className="field-label">
+                    <label htmlFor={fromDomainId}>Existing Domain</label>
                     <input
-                      ref={newPasskeyRef}
-                      id={newPasskeyId}
-                      name="new_passkey"
-                      type={showPasskey ? "text" : "password"}
-                      value={newPasskey}
-                      onChange={(e) => setNewPasskey(e.target.value)}
+                      ref={fromDomainRef}
+                      id={fromDomainId}
+                      name="from_domain"
+                      type="text"
+                      list={domains.length > 0 ? domainListId : undefined}
+                      className="tm-mono-input"
+                      value={fromDomain}
+                      onChange={(e) => {
+                        setFromDomain(e.target.value);
+                        if (batchFieldErrors.fromDomain) {
+                          setBatchFieldErrors((prev) => ({ ...prev, fromDomain: "" }));
+                        }
+                      }}
+                      placeholder="old.tracker.example"
                       autoComplete="off"
                       spellCheck={false}
-                      aria-invalid={Boolean(batchFieldErrors.newPasskey)}
-                      aria-describedby={batchFieldErrors.newPasskey ? newPasskeyErrId : undefined}
-                      data-testid="batch-new-passkey-input"
-                      style={{ flex: 1 }}
+                      aria-invalid={Boolean(batchFieldErrors.fromDomain)}
+                      aria-describedby={batchFieldErrors.fromDomain ? fromDomainErrId : undefined}
+                      data-testid="batch-from-domain-input"
                     />
-                    <button
-                      type="button"
-                      className="btn-xs"
-                      aria-pressed={showPasskey}
-                      onClick={() => setShowPasskey((v) => !v)}
-                      data-testid="batch-toggle-passkey-btn"
-                    >
-                      {showPasskey ? "Hide" : "Show"}
-                    </button>
+                    {batchFieldErrors.fromDomain && (
+                      <span id={fromDomainErrId} className="field-error">
+                        {batchFieldErrors.fromDomain}
+                      </span>
+                    )}
                   </div>
-                  {batchFieldErrors.newPasskey && (
-                    <span id={newPasskeyErrId} className="field-error">
-                      {batchFieldErrors.newPasskey}
+                  <div className="field-label">
+                    <label htmlFor={toDomainId}>New Host (optional :port)</label>
+                    <input
+                      ref={toDomainRef}
+                      id={toDomainId}
+                      name="to_domain"
+                      type="text"
+                      className="tm-mono-input"
+                      value={toDomain}
+                      onChange={(e) => {
+                        setToDomain(e.target.value);
+                        if (batchFieldErrors.toDomain) {
+                          setBatchFieldErrors((prev) => ({ ...prev, toDomain: "" }));
+                        }
+                      }}
+                      placeholder="new.tracker.example"
+                      autoComplete="off"
+                      spellCheck={false}
+                      aria-invalid={Boolean(batchFieldErrors.toDomain)}
+                      aria-describedby={batchFieldErrors.toDomain ? toDomainErrId : undefined}
+                      data-testid="batch-to-domain-input"
+                    />
+                    {batchFieldErrors.toDomain && (
+                      <span id={toDomainErrId} className="field-error">
+                        {batchFieldErrors.toDomain}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {opKind === "rotate_passkey" && (
+                <div className="create-grid-two">
+                  <div className="field-label">
+                    <label htmlFor={passkeyDomainId}>Tracker Domain Filter</label>
+                    <input
+                      id={passkeyDomainId}
+                      name="domain"
+                      type="text"
+                      list={domains.length > 0 ? domainListId : undefined}
+                      className="tm-mono-input"
+                      value={passkeyDomain}
+                      onChange={(e) => setPasskeyDomain(e.target.value)}
+                      placeholder="tracker.example"
+                      autoComplete="off"
+                      spellCheck={false}
+                      data-testid="batch-passkey-domain-input"
+                    />
+                  </div>
+                  <div className="field-label">
+                    <div className="tm-field-head">
+                      <label htmlFor={newPasskeyId}>New Passkey</label>
+                      <span className="tm-field-hint">
+                        {showPasskey ? "Visible in field" : "Masked"}
+                      </span>
+                    </div>
+                    <div className="tm-passkey-row">
+                      <input
+                        ref={newPasskeyRef}
+                        id={newPasskeyId}
+                        name="new_passkey"
+                        type={showPasskey ? "text" : "password"}
+                        className="tm-mono-input"
+                        value={newPasskey}
+                        onChange={(e) => {
+                          setNewPasskey(e.target.value);
+                          if (batchFieldErrors.newPasskey) {
+                            setBatchFieldErrors((prev) => ({ ...prev, newPasskey: "" }));
+                          }
+                        }}
+                        autoComplete="off"
+                        autoCorrect="off"
+                        autoCapitalize="none"
+                        spellCheck={false}
+                        aria-invalid={Boolean(batchFieldErrors.newPasskey)}
+                        aria-describedby={batchFieldErrors.newPasskey ? newPasskeyErrId : undefined}
+                        data-testid="batch-new-passkey-input"
+                      />
+                      <button
+                        type="button"
+                        className="btn-xs tm-passkey-toggle"
+                        aria-pressed={showPasskey}
+                        onClick={() => setShowPasskey((v) => !v)}
+                        data-testid="batch-toggle-passkey-btn"
+                      >
+                        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                          <path
+                            d="M1.5 8C2.8 5.2 5.2 3.8 8 3.8C10.8 3.8 13.2 5.2 14.5 8C13.2 10.8 10.8 12.2 8 12.2C5.2 12.2 2.8 10.8 1.5 8Z"
+                            stroke="currentColor"
+                            strokeWidth="1.3"
+                          />
+                          <circle cx="8" cy="8" r="2" stroke="currentColor" strokeWidth="1.3" />
+                          {showPasskey && (
+                            <path d="M3 13L13 3" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" />
+                          )}
+                        </svg>
+                        <span>{showPasskey ? "Hide" : "Show"}</span>
+                      </button>
+                    </div>
+                    {batchFieldErrors.newPasskey && (
+                      <span id={newPasskeyErrId} className="field-error">
+                        {batchFieldErrors.newPasskey}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {opKind === "remove_domain" && (
+                <div className="field-label">
+                  <label htmlFor={removeDomainId}>Tracker Domain to Remove</label>
+                  <input
+                    ref={removeDomainRef}
+                    id={removeDomainId}
+                    name="remove_domain"
+                    type="text"
+                    list={domains.length > 0 ? domainListId : undefined}
+                    className="tm-mono-input"
+                    value={removeDomain}
+                    onChange={(e) => {
+                      setRemoveDomain(e.target.value);
+                      if (batchFieldErrors.removeDomain) {
+                        setBatchFieldErrors((prev) => ({ ...prev, removeDomain: "" }));
+                      }
+                    }}
+                    placeholder="dead.tracker.example"
+                    autoComplete="off"
+                    spellCheck={false}
+                    aria-invalid={Boolean(batchFieldErrors.removeDomain)}
+                    aria-describedby={batchFieldErrors.removeDomain ? removeDomainErrId : undefined}
+                    data-testid="batch-remove-domain-input"
+                  />
+                  {batchFieldErrors.removeDomain && (
+                    <span id={removeDomainErrId} className="field-error">
+                      {batchFieldErrors.removeDomain}
                     </span>
                   )}
                 </div>
-              </div>
-            )}
+              )}
 
-            {opKind === "remove_domain" && (
-              <div className="field-label">
-                <label htmlFor={removeDomainId}>Tracker Domain to Remove</label>
-                <input
-                  ref={removeDomainRef}
-                  id={removeDomainId}
-                  name="remove_domain"
-                  type="text"
-                  value={removeDomain}
-                  onChange={(e) => setRemoveDomain(e.target.value)}
-                  placeholder="dead.tracker.example"
-                  aria-invalid={Boolean(batchFieldErrors.removeDomain)}
-                  aria-describedby={batchFieldErrors.removeDomain ? removeDomainErrId : undefined}
-                  data-testid="batch-remove-domain-input"
-                />
-                {batchFieldErrors.removeDomain && (
-                  <span id={removeDomainErrId} className="field-error">
-                    {batchFieldErrors.removeDomain}
-                  </span>
-                )}
+              <div className="tm-scope-bar">
+                <label className="inline-check">
+                  <input
+                    type="checkbox"
+                    checked={unregisteredOnly}
+                    onChange={(e) => setUnregisteredOnly(e.target.checked)}
+                    data-testid="batch-unregistered-only-checkbox"
+                  />
+                  <span>Only affect torrents currently flagged Unregistered</span>
+                </label>
+                <span className="tm-field-hint">
+                  {unregisteredOnly ? "Scoped to unregistered torrents" : "All matching torrents"}
+                </span>
               </div>
-            )}
-
-            <label className="inline-check">
-              <input
-                type="checkbox"
-                checked={unregisteredOnly}
-                onChange={(e) => setUnregisteredOnly(e.target.checked)}
-                data-testid="batch-unregistered-only-checkbox"
-              />
-              <span>Only affect torrents currently flagged Unregistered</span>
-            </label>
+            </div>
 
             {batchError && (
-              <p role="alert" className="field-error" data-testid="batch-error-alert">
+              <p role="alert" className="tm-alert-banner" data-testid="batch-error-alert">
                 {batchError}
               </p>
             )}
 
-            <div style={{ display: "flex", gap: "0.5rem" }}>
+            {previewReport && (
+              <div className="tm-preview-panel" data-testid="batch-preview-report">
+                <div className="tm-preview-head">
+                  <span className="tm-preview-title">
+                    {previewReport.dry_run ? "Dry-Run Preview" : "Applied Summary"}:{" "}
+                    <span className="tabular-nums">
+                      {previewReport.updated_torrents} updated / {previewReport.matched_torrents} matched
+                    </span>
+                  </span>
+                  <span className="tm-preview-stats tabular-nums">
+                    <span className="tm-preview-stat-accent">
+                      {previewReport.updated_torrents} changed
+                    </span>
+                    <span className="tm-preview-stat-slate">
+                      {previewReport.unchanged_torrents} unchanged
+                    </span>
+                    {previewReport.skipped_errors > 0 && (
+                      <span className="tm-preview-stat-crimson">
+                        {previewReport.skipped_errors} skipped
+                      </span>
+                    )}
+                  </span>
+                </div>
+
+                <div className="tm-diff-list">
+                  {previewReport.changes.map((c) => (
+                    <div
+                      key={c.torrent_id}
+                      className="tm-diff-row"
+                      data-testid={`batch-change-row-${c.torrent_id}`}
+                    >
+                      <div className="tm-diff-row-head">
+                        <div className="tm-diff-torrent" dir="ltr" title={safeDisplay(c.name)}>
+                          <strong className="tm-diff-id tabular-nums">#{c.torrent_id}</strong>
+                          <span>{safeDisplay(c.name)}</span>
+                        </div>
+                        <span
+                          className={`tm-diff-status ${c.changed ? "is-changed" : "is-unchanged"}`}
+                        >
+                          {c.changed ? "will change" : "unchanged"}
+                        </span>
+                      </div>
+                      <div className="tm-diff-urls">
+                        <div className="tm-diff-line is-before" dir="ltr">
+                          <span className="tm-diff-tag">Before:</span>
+                          <code className="tm-diff-url">{renderSafeTrackerUrls(c.masked_before)}</code>
+                        </div>
+                        <div
+                          className={`tm-diff-line is-after ${c.changed ? "is-changed" : "is-unchanged"}`}
+                          dir="ltr"
+                        >
+                          <span className="tm-diff-tag">After:</span>
+                          <code className="tm-diff-url">{renderSafeTrackerUrls(c.masked_after)}</code>
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="modal-footer tm-footer">
+            <span className="tm-footer-note">
+              {capabilities.canManageTrackers
+                ? "Run a dry-run preview to verify masked URL diffs before applying."
+                : "Read-only session scope."}
+            </span>
+            <div className="tm-footer-actions">
+              <button type="button" className="btn-compact" onClick={onClose}>
+                Close
+              </button>
               <button
                 type="submit"
                 className="btn-compact"
@@ -635,91 +1124,62 @@ export const TrackerManagerModal: React.FC<TrackerManagerModalProps> = ({
                 Apply Batch Edit
               </button>
             </div>
+          </div>
+        </form>
+      )}
 
-            {previewReport && (
-              <div
-                className="kv-row"
-                style={{ display: "grid", gap: "0.45rem", padding: "0.65rem" }}
-                data-testid="batch-preview-report"
-              >
-                <strong>
-                  {previewReport.dry_run ? "Dry-Run Preview" : "Applied Summary"}:{" "}
-                  {previewReport.updated_torrents} updated / {previewReport.matched_torrents} matched
-                </strong>
-                {previewReport.changes.map((c) => (
-                  <div
-                    key={c.torrent_id}
-                    style={{ fontSize: "0.82rem", borderTop: "1px solid var(--border-subtle)", paddingTop: "0.35rem" }}
-                    data-testid={`batch-change-row-${c.torrent_id}`}
-                  >
-                    <div>
-                      <strong>#{c.torrent_id}</strong> {c.name} ({c.changed ? "will change" : "unchanged"})
-                    </div>
-                    <div className="muted-text" dir="ltr">
-                      Before: {c.masked_before.flat().join(", ") || "none"}
-                    </div>
-                    <div className="muted-text" dir="ltr">
-                      After: {c.masked_after.flat().join(", ") || "none"}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </form>
-        )}
-
-        {tab === "policies" && (
-          <div style={{ display: "grid", gap: "0.85rem" }} data-testid="tracker-policies-pane">
+      {tab === "policies" && (
+        <form
+          noValidate
+          className="tm-panel"
+          role="tabpanel"
+          aria-labelledby={`${tabBaseId}-policies`}
+          onSubmit={(e) => void handleSavePolicy(e)}
+          data-testid="tracker-policy-form"
+        >
+          <div className="tm-scroll" data-testid="tracker-policies-pane">
             {policies.length > 0 && (
-              <div style={{ display: "grid", gap: "0.4rem" }}>
-                {policies.map((p) => (
-                  <div
-                    key={p.domain}
-                    className="kv-row"
-                    style={{
-                      display: "flex",
-                      justifyContent: "space-between",
-                      alignItems: "center",
-                      gap: "0.5rem",
-                      padding: "0.45rem 0.65rem",
-                    }}
-                    data-testid={`tracker-policy-row-${p.domain}`}
-                  >
-                    <div style={{ fontSize: "0.85rem" }}>
-                      <strong>{p.domain}</strong>
-                      <div className="muted-text">
-                        {p.share_limit?.max_ratio !== undefined && p.share_limit?.max_ratio !== null
-                          ? `Ratio ${p.share_limit.max_ratio}`
-                          : "No ratio cap"}
-                        {p.download_limit_bps !== undefined && p.download_limit_bps !== null
-                          ? ` · DL ${Math.round(p.download_limit_bps / 1024)} KiB/s`
-                          : ""}
-                        {p.upload_limit_bps !== undefined && p.upload_limit_bps !== null
-                          ? ` · UL ${Math.round(p.upload_limit_bps / 1024)} KiB/s`
-                          : ""}
+              <div className="tm-policy-list">
+                {policies.map((p) => {
+                  const displayDom = safeDisplay(p.domain);
+                  return (
+                    <div
+                      key={p.domain}
+                      className="tm-policy-row"
+                      data-testid={`tracker-policy-row-${p.domain}`}
+                    >
+                      <div className="tm-policy-info">
+                        <strong className="tm-policy-domain" dir="ltr" title={displayDom}>
+                          {displayDom}
+                        </strong>
+                        <span className="tm-policy-specs tabular-nums">{formatPolicySummary(p)}</span>
                       </div>
+                      {capabilities.canManageTrackers && (
+                        <div className="tm-row-actions">
+                          <button
+                            type="button"
+                            className="btn-xs"
+                            onClick={() => populatePolicyEditor(p.domain, p)}
+                          >
+                            Edit
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-xs btn-danger"
+                            onClick={() => void handleRemovePolicy(p.domain)}
+                            disabled={policySaving}
+                          >
+                            Remove
+                          </button>
+                        </div>
+                      )}
                     </div>
-                    {capabilities.canManageTrackers && (
-                      <button
-                        type="button"
-                        className="btn-xs"
-                        onClick={() => void handleRemovePolicy(p.domain)}
-                        disabled={policySaving}
-                      >
-                        Remove
-                      </button>
-                    )}
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
 
-            <form
-              noValidate
-              onSubmit={(e) => void handleSavePolicy(e)}
-              style={{ display: "grid", gap: "0.75rem" }}
-              data-testid="tracker-policy-form"
-            >
+            <div className="tm-card-section">
               <div className="field-label">
                 <label htmlFor={policyDomainId}>Tracker Domain or Wildcard</label>
                 <input
@@ -727,9 +1187,16 @@ export const TrackerManagerModal: React.FC<TrackerManagerModalProps> = ({
                   id={policyDomainId}
                   name="policy_domain"
                   type="text"
+                  list={domains.length > 0 ? domainListId : undefined}
+                  className="tm-mono-input"
                   value={policyDomain}
-                  onChange={(e) => setPolicyDomain(e.target.value)}
+                  onChange={(e) => {
+                    setPolicyDomain(e.target.value);
+                    if (policyDomainError) setPolicyDomainError(null);
+                  }}
                   placeholder="*.tracker.example"
+                  autoComplete="off"
+                  spellCheck={false}
                   aria-invalid={Boolean(policyDomainError)}
                   aria-describedby={policyDomainError ? policyDomainErrId : undefined}
                   data-testid="policy-domain-input"
@@ -750,6 +1217,7 @@ export const TrackerManagerModal: React.FC<TrackerManagerModalProps> = ({
                     type="number"
                     step="0.1"
                     min="0"
+                    className="tabular-nums"
                     value={policyRatio}
                     onChange={(e) => setPolicyRatio(e.target.value)}
                     placeholder="2.0"
@@ -763,6 +1231,7 @@ export const TrackerManagerModal: React.FC<TrackerManagerModalProps> = ({
                     name="max_seeding_mins"
                     type="number"
                     min="0"
+                    className="tabular-nums"
                     value={policySeedMins}
                     onChange={(e) => setPolicySeedMins(e.target.value)}
                     placeholder="1440"
@@ -778,6 +1247,7 @@ export const TrackerManagerModal: React.FC<TrackerManagerModalProps> = ({
                     name="dl_kib"
                     type="number"
                     min="0"
+                    className="tabular-nums"
                     value={policyDlKib}
                     onChange={(e) => setPolicyDlKib(e.target.value)}
                     placeholder="0"
@@ -790,6 +1260,7 @@ export const TrackerManagerModal: React.FC<TrackerManagerModalProps> = ({
                     name="ul_kib"
                     type="number"
                     min="0"
+                    className="tabular-nums"
                     value={policyUlKib}
                     onChange={(e) => setPolicyUlKib(e.target.value)}
                     placeholder="512"
@@ -823,41 +1294,45 @@ export const TrackerManagerModal: React.FC<TrackerManagerModalProps> = ({
                 </div>
               </div>
 
-              <label className="inline-check">
-                <input
-                  type="checkbox"
-                  checked={applyExisting}
-                  onChange={(e) => setApplyExisting(e.target.checked)}
-                />
-                <span>Apply immediately to existing matching torrents</span>
-              </label>
-
-              {policyError && (
-                <p role="alert" className="field-error">
-                  {policyError}
-                </p>
-              )}
-
-              <div>
-                <button
-                  type="submit"
-                  className="btn-primary"
-                  disabled={policySaving || !capabilities.canManageTrackers}
-                  data-testid="policy-save-btn"
-                >
-                  {policySaving ? "Saving..." : "Save Domain Policy"}
-                </button>
+              <div className="tm-scope-bar">
+                <label className="inline-check">
+                  <input
+                    type="checkbox"
+                    checked={applyExisting}
+                    onChange={(e) => setApplyExisting(e.target.checked)}
+                  />
+                  <span>Apply immediately to existing matching torrents</span>
+                </label>
               </div>
-            </form>
-          </div>
-        )}
-      </div>
+            </div>
 
-      <div className="modal-footer">
-        <button type="button" className="btn-compact" onClick={onClose}>
-          Close
-        </button>
-      </div>
+            {policyError && (
+              <p role="alert" className="tm-alert-banner">
+                {policyError}
+              </p>
+            )}
+          </div>
+
+          <div className="modal-footer tm-footer">
+            <span className="tm-footer-note tabular-nums">
+              {policies.length} active polic{policies.length === 1 ? "y" : "ies"}
+            </span>
+            <div className="tm-footer-actions">
+              <button type="button" className="btn-compact" onClick={onClose}>
+                Close
+              </button>
+              <button
+                type="submit"
+                className="btn-primary"
+                disabled={policySaving || !capabilities.canManageTrackers}
+                data-testid="policy-save-btn"
+              >
+                {policySaving ? "Saving..." : "Save Domain Policy"}
+              </button>
+            </div>
+          </div>
+        </form>
+      )}
     </ModalDialog>
   );
 };

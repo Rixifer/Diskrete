@@ -136,7 +136,7 @@ describe("Group 7: 3-Tier Context-Aware Safety, Local SHA-256/OS Scan & Luxuriou
     const shell = screen.getByTestId("app-shell");
     expect(shell).toHaveAttribute("data-theme", "obsidian");
     expect(document.documentElement).toHaveAttribute("data-theme", "obsidian");
-    expect(shell).toHaveAttribute("data-accent", "cyan");
+    expect(shell).toHaveAttribute("data-accent", "gold");
     expect(shell).toHaveAttribute("data-density", "compact");
     expect(screen.getByRole("columnheader", { name: /Actions/i })).toBeInTheDocument();
     expect(screen.queryByTestId("accent-swatch-emerald")).not.toBeInTheDocument();
@@ -159,7 +159,7 @@ describe("Group 7: 3-Tier Context-Aware Safety, Local SHA-256/OS Scan & Luxuriou
     await user.click(screen.getByTestId("density-toggle-compact"));
     expect(shell).toHaveAttribute("data-density", "compact");
 
-    await user.click(screen.getByTestId("sidebar-filter-all"));
+    await user.click(screen.getByRole("button", { name: "Downloads" }));
     expect(screen.getByRole("columnheader", { name: /Actions/i })).toBeInTheDocument();
   });
 

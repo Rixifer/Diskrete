@@ -1,4 +1,5 @@
 import React, { useEffect, useRef } from "react";
+import "../styles/modal-primitive.css";
 
 export interface ModalDialogProps {
   open: boolean;

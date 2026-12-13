@@ -1,0 +1,913 @@
+/* Diskrete PhonePairingModal: Engraved Obsidian & Antique Gold
+ * Scoped strictly to .phone-pairing-modal and its inner pairing / RBAC workspace.
+ */
+
+dialog.modal-dialog.modal-card.phone-pairing-modal {
+  max-width: min(880px, calc(100vw - 24px));
+  max-height: 90vh;
+  max-height: 90dvh;
+  padding: 0;
+  overflow: hidden;
+  background: var(--tri-wash-surface), var(--surface);
+  background-repeat: no-repeat;
+}
+
+dialog.modal-dialog.modal-card.phone-pairing-modal[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.phone-pairing-modal .pairing-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* Header */
+.phone-pairing-modal .pairing-modal-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 18px 22px 14px;
+  margin-bottom: 0;
+  border-bottom: 1px solid rgba(var(--accent-rgb), 0.14);
+  flex-shrink: 0;
+}
+
+.phone-pairing-modal .pairing-eyebrow {
+  display: block;
+  margin-bottom: 4px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--accent);
+}
+
+.phone-pairing-modal .pairing-modal-header h2 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.25;
+  color: var(--text-strong);
+}
+
+.phone-pairing-modal .pairing-modal-header .muted-text {
+  margin: 4px 0 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+/* Scrollable Body */
+.phone-pairing-modal .pairing-locked-body,
+.phone-pairing-modal .pairing-modal-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px 22px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}
+
+/* Two-Column Desktop Split */
+.phone-pairing-modal .pairing-sections {
+  display: grid;
+  grid-template-columns: minmax(0, 1.18fr) minmax(0, 0.92fr);
+  gap: 14px;
+  align-items: start;
+}
+
+.phone-pairing-modal .pairing-section-card {
+  position: relative;
+  padding: 16px;
+  border-radius: var(--radius-card-sm);
+  border: 1px solid var(--rim-gold);
+  background: var(--surface-1);
+  box-shadow: var(--shadow-tile);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.phone-pairing-modal .pairing-section-head {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.phone-pairing-modal .pairing-section-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.phone-pairing-modal .pairing-section-head h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  color: var(--text-strong);
+}
+
+.phone-pairing-modal .pairing-section-head .muted-text {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+
+.phone-pairing-modal .pairing-ttl-pill,
+.phone-pairing-modal .pairing-token-count {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 9px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-inset);
+  border: 1px solid var(--border);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+/* Revolut-Inspired RBAC Scope Comparison Grid */
+.phone-pairing-modal .pairing-field-block {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.phone-pairing-modal .pairing-field-label {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.phone-pairing-modal .pairing-role-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px;
+}
+
+.phone-pairing-modal .pairing-role-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 9px 11px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border);
+  background: var(--surface-inset);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color var(--dur-micro, 140ms) var(--ease-snappy, cubic-bezier(0.2, 0.9, 0.3, 1)),
+    border-color var(--dur-micro, 140ms) var(--ease-snappy, cubic-bezier(0.2, 0.9, 0.3, 1)),
+    transform var(--dur-micro, 140ms) var(--ease-snappy, cubic-bezier(0.2, 0.9, 0.3, 1));
+}
+
+.phone-pairing-modal .pairing-role-card:first-child {
+  grid-column: 1 / -1;
+}
+
+.phone-pairing-modal .pairing-role-card:hover {
+  background: var(--surface-2);
+  border-color: var(--border-strong);
+}
+
+.phone-pairing-modal .pairing-role-card:active {
+  transform: scale(0.99);
+}
+
+.phone-pairing-modal .pairing-role-card.is-selected {
+  border-color: var(--rim-gold-active);
+  background: var(--glow-row-selected);
+  box-shadow: inset 0 1px 0 rgba(var(--accent-rgb), 0.16);
+}
+
+.phone-pairing-modal .pairing-role-radio {
+  width: 14px;
+  height: 14px;
+  margin-top: 2px;
+  border-radius: 50%;
+  border: 1.5px solid var(--muted-soft);
+  flex-shrink: 0;
+  transition: border-color var(--dur-micro, 140ms) var(--ease-snappy, cubic-bezier(0.2, 0.9, 0.3, 1));
+}
+
+.phone-pairing-modal .pairing-role-card.is-selected .pairing-role-radio {
+  border-color: var(--accent);
+  background: radial-gradient(circle, var(--accent) 44%, transparent 50%);
+}
+
+.phone-pairing-modal .pairing-role-content {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.phone-pairing-modal .pairing-role-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.phone-pairing-modal .pairing-role-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-strong);
+  line-height: 1.25;
+}
+
+.phone-pairing-modal .pairing-role-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: var(--radius-pill);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+  border: 1px solid rgba(var(--accent-rgb), 0.28);
+}
+
+.phone-pairing-modal .pairing-role-tag.is-warn {
+  background: rgba(224, 180, 88, 0.14);
+  color: var(--warn);
+  border-color: rgba(224, 180, 88, 0.32);
+}
+
+.phone-pairing-modal .pairing-role-desc {
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--muted);
+}
+
+/* Luminous Brushed Antique-Gold Primary CTA */
+.phone-pairing-modal .pairing-generate-btn.btn-primary {
+  width: 100%;
+  min-height: 38px;
+  padding: 8px 16px;
+  background: var(--cta-gold-bg);
+  color: var(--accent-ink);
+  border: 1px solid rgba(229, 203, 137, 0.55);
+  border-radius: var(--radius-pill);
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 246, 224, 0.42);
+}
+
+.phone-pairing-modal .pairing-generate-btn.btn-primary:hover:not(:disabled) {
+  background: var(--cta-gold-bg);
+  filter: brightness(1.07);
+  border-color: rgba(229, 203, 137, 0.72);
+  box-shadow: 0 2px 8px rgba(var(--accent-rgb), 0.25), inset 0 1px 0 rgba(255, 246, 224, 0.55);
+}
+
+/* Opal-Inspired Centered QR Focus Card */
+.phone-pairing-modal .qr-ticket-box {
+  margin-top: 2px;
+  padding: 14px;
+  border-radius: 16px;
+  border: 1px solid var(--rim-gold);
+  background: var(--surface);
+  box-shadow: var(--shadow-tile);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  animation: diskrete-blur-reveal 220ms var(--ease-spring, cubic-bezier(0.22, 1, 0.36, 1)) both;
+}
+
+.phone-pairing-modal .pairing-endpoint-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px;
+  max-width: 100%;
+  overflow-x: auto;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--surface-inset);
+}
+
+.phone-pairing-modal .pairing-endpoint-tab {
+  position: relative;
+  min-height: 26px;
+  padding: 4px 12px;
+  border-radius: var(--radius-pill);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color var(--dur-micro, 140ms) var(--ease-snappy, cubic-bezier(0.2, 0.9, 0.3, 1)),
+    border-color var(--dur-micro, 140ms) var(--ease-snappy, cubic-bezier(0.2, 0.9, 0.3, 1)),
+    color var(--dur-micro, 140ms) var(--ease-snappy, cubic-bezier(0.2, 0.9, 0.3, 1));
+}
+
+.phone-pairing-modal .pairing-endpoint-tab:hover {
+  color: var(--text);
+}
+
+.phone-pairing-modal .pairing-endpoint-tab.is-active,
+.phone-pairing-modal .pairing-endpoint-tab[aria-selected="true"] {
+  background: var(--surface-2);
+  border-color: var(--rim-gold-top);
+  color: var(--text-strong);
+  box-shadow: var(--shadow-tile);
+}
+
+.phone-pairing-modal .qr-focus-stage {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+}
+
+/* Specular Dark-Glass Bezel Framing Pure-White Quiet Zone */
+.phone-pairing-modal .qr-bezel {
+  padding: 7px;
+  border-radius: 18px;
+  background:
+    linear-gradient(
+      180deg,
+      rgba(var(--accent-rgb), 0.16) 0%,
+      rgba(var(--accent-rgb), 0.04) 100%
+    ),
+    var(--surface-1);
+  border: 1px solid var(--rim-gold-top);
+  box-shadow: var(--shadow-tile);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.phone-pairing-modal .qr-quiet-plate {
+  background: #ffffff;
+  padding: 10px;
+  border-radius: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 0;
+}
+
+.phone-pairing-modal .qr-svg-frame {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  border: none;
+  border-radius: 4px;
+}
+
+/* Live Tabular Countdown & Expiry Bar */
+.phone-pairing-modal .qr-countdown-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  max-width: 248px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: var(--surface-inset);
+  border: 1px solid var(--border);
+}
+
+.phone-pairing-modal .qr-countdown {
+  font-size: 12px;
+  font-weight: 500;
+  text-align: center;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.phone-pairing-modal .qr-countdown-line {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+}
+
+.phone-pairing-modal .qr-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--ok);
+}
+
+.phone-pairing-modal .qr-countdown-card.is-warning .qr-status-dot {
+  background: var(--warn);
+}
+
+.phone-pairing-modal .qr-countdown-card.is-expired .qr-status-dot {
+  background: var(--crimson-text);
+}
+
+.phone-pairing-modal .qr-countdown-card .error-text {
+  color: var(--crimson-text);
+  font-size: 12px;
+}
+
+.phone-pairing-modal .qr-countdown-track {
+  width: 100%;
+  height: 3px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-2);
+  overflow: hidden;
+}
+
+.phone-pairing-modal .qr-countdown-fill {
+  height: 100%;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  transition: width var(--dur-meter, 350ms) var(--ease-spring, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+.phone-pairing-modal .qr-countdown-card.is-warning .qr-countdown-fill {
+  background: var(--warn);
+}
+
+.phone-pairing-modal .qr-countdown-card.is-expired .qr-countdown-fill {
+  background: var(--crimson-text);
+}
+
+/* Recessed SPKI & URL Metadata Well */
+.phone-pairing-modal .qr-meta-well {
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface-inset);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.phone-pairing-modal .qr-meta-well .kv-row {
+  padding: 0 0 8px;
+  border-bottom: 1px solid var(--border);
+  gap: 4px;
+}
+
+.phone-pairing-modal .qr-meta-well .kv-row:last-child {
+  padding-bottom: 0;
+  border-bottom: none;
+}
+
+.phone-pairing-modal .kv-key {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.phone-pairing-modal .spki-fp-wrap {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text);
+  display: flex;
+  flex-wrap: wrap;
+  line-height: 1.55;
+}
+
+.phone-pairing-modal .spki-byte {
+  display: inline-block;
+  white-space: nowrap;
+}
+
+.phone-pairing-modal .pairing-url-well {
+  display: block;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text);
+  overflow-wrap: anywhere;
+  word-break: normal;
+  max-height: 68px;
+  overflow-y: auto;
+}
+
+/* Tactile Copy Confirmation Button */
+.phone-pairing-modal .pairing-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 64px;
+  min-height: 26px;
+  padding: 3px 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--surface-1);
+  color: var(--text);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.phone-pairing-modal .pairing-copy-btn:hover:not(:disabled) {
+  background: var(--surface-2);
+  border-color: var(--rim-gold-top);
+}
+
+.phone-pairing-modal .pairing-copy-btn.is-copied {
+  border-color: rgba(78, 196, 147, 0.5);
+  background: rgba(78, 196, 147, 0.14);
+  color: var(--ok);
+}
+
+/* Empty QR Placeholder Focus Card */
+.phone-pairing-modal .qr-empty-focus {
+  padding: 18px 14px;
+  border-radius: 16px;
+  border: 1px dashed var(--rim-gold);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 8px;
+}
+
+.phone-pairing-modal .qr-empty-reticle {
+  width: 58px;
+  height: 58px;
+  border-radius: 14px;
+  border: 1px solid var(--rim-gold);
+  background: var(--surface-inset);
+  color: var(--accent);
+  opacity: 0.85;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.phone-pairing-modal .qr-empty-title {
+  margin: 2px 0 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.phone-pairing-modal .qr-empty-desc {
+  margin: 0;
+  max-width: 34ch;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.phone-pairing-modal .qr-empty-pin {
+  width: 100%;
+  margin-top: 4px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-inset);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  text-align: left;
+}
+
+/* Access Tokens Pane */
+.phone-pairing-modal .token-mint-panel {
+  padding: 11px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface-inset);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.phone-pairing-modal .pairing-token-controls {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  margin-top: 0;
+  gap: 8px;
+}
+
+.phone-pairing-modal .pairing-token-controls select {
+  width: 100%;
+  min-width: 0;
+  height: 36px;
+  padding: 0 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12.5px;
+}
+
+.phone-pairing-modal .pairing-token-controls select:hover {
+  border-color: var(--border-strong);
+}
+
+.phone-pairing-modal .pairing-create-token-btn {
+  width: 100%;
+  min-height: 36px;
+  padding: 0 14px;
+  border-radius: var(--radius-pill);
+  border-color: var(--rim-gold-top);
+  background: var(--surface-2);
+  color: var(--text-strong);
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  justify-content: center;
+}
+
+.phone-pairing-modal .pairing-create-token-btn:hover:not(:disabled) {
+  background: var(--surface-3);
+  border-color: var(--rim-gold-active);
+}
+
+.phone-pairing-modal .token-scope-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.phone-pairing-modal .token-scope-summary {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+
+.phone-pairing-modal .token-perm-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.phone-pairing-modal .token-perm-chip {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-1);
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--muted);
+}
+
+/* Minted Secret Banner */
+.phone-pairing-modal .minted-secret-banner {
+  margin: 0;
+  padding: 11px 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(78, 196, 147, 0.36);
+  background: rgba(78, 196, 147, 0.1);
+  color: var(--text-strong);
+  gap: 8px;
+}
+
+.phone-pairing-modal .pairing-secret-well {
+  display: block;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid rgba(78, 196, 147, 0.28);
+  background: var(--surface-inset);
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-strong);
+}
+
+/* Active Tokens List */
+.phone-pairing-modal .token-list-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.phone-pairing-modal .token-list-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.phone-pairing-modal .token-list-hint {
+  font-size: 11px;
+  color: var(--muted-soft);
+}
+
+.phone-pairing-modal .token-list {
+  gap: 7px;
+  max-height: 310px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}
+
+.phone-pairing-modal .token-empty-row {
+  padding: 14px 12px;
+  border-radius: 12px;
+  border: 1px dashed var(--border);
+  background: var(--surface-inset);
+  text-align: center;
+  font-size: 12px;
+}
+
+.phone-pairing-modal .token-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface-inset);
+  transition: border-color var(--dur-micro, 140ms) var(--ease-snappy, cubic-bezier(0.2, 0.9, 0.3, 1));
+}
+
+.phone-pairing-modal .token-row:hover {
+  border-color: var(--border-strong);
+}
+
+.phone-pairing-modal .token-row-main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+
+.phone-pairing-modal .token-row-id-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.phone-pairing-modal .token-id-code {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-strong);
+  overflow-wrap: anywhere;
+}
+
+.phone-pairing-modal .badge-scope {
+  border-color: rgba(var(--accent-rgb), 0.36);
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+}
+
+.phone-pairing-modal .token-row-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.phone-pairing-modal .token-meta-sep {
+  color: var(--muted-soft);
+}
+
+.phone-pairing-modal .token-revoke-btn.btn-danger {
+  min-height: 28px;
+  padding: 4px 11px;
+  border-radius: var(--radius-pill);
+  border: 1px solid rgba(200, 34, 50, 0.38);
+  background: transparent;
+  color: var(--crimson-text);
+  font-size: 11.5px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.phone-pairing-modal .token-revoke-btn.btn-danger:hover:not(:disabled) {
+  background: var(--crimson-soft);
+  border-color: rgba(229, 88, 102, 0.58);
+}
+
+/* Error Banner */
+.phone-pairing-modal .pairing-error-banner {
+  margin: 0;
+  padding: 10px 13px;
+  border-radius: var(--radius-control);
+  border: 1px solid rgba(200, 34, 50, 0.44);
+  background: var(--crimson-soft);
+  color: #f8d4d8;
+  font-size: 12.5px;
+  line-height: 1.42;
+}
+
+/* Daylight Theme Support */
+:root[data-theme="daylight"] .phone-pairing-modal .pairing-role-tag {
+  color: var(--accent-strong);
+}
+
+:root[data-theme="daylight"] .phone-pairing-modal .badge-scope {
+  color: var(--accent-strong);
+}
+
+:root[data-theme="daylight"] .phone-pairing-modal .qr-bezel {
+  background: var(--surface-2);
+  border-color: var(--rim-gold-top);
+}
+
+:root[data-theme="daylight"] .phone-pairing-modal .minted-secret-banner {
+  background: #ecfdf5;
+  border-color: rgba(4, 120, 87, 0.32);
+  color: #065f46;
+}
+
+:root[data-theme="daylight"] .phone-pairing-modal .pairing-secret-well {
+  background: #ffffff;
+  border-color: rgba(4, 120, 87, 0.24);
+  color: #065f46;
+}
+
+:root[data-theme="daylight"] .phone-pairing-modal .pairing-error-banner {
+  background: rgba(185, 28, 28, 0.08);
+  border-color: rgba(185, 28, 28, 0.36);
+  color: #7f1d1d;
+}
+
+:root[data-theme="daylight"] .phone-pairing-modal .pairing-copy-btn.is-copied {
+  background: #ecfdf5;
+  border-color: rgba(4, 120, 87, 0.4);
+  color: var(--ok);
+}
+
+/* Responsive Narrow Viewport Collapse */
+@media (max-width: 780px) {
+  .phone-pairing-modal .pairing-sections {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 520px) {
+  .phone-pairing-modal .pairing-modal-header {
+    padding: 16px 16px 12px;
+  }
+
+  .phone-pairing-modal .pairing-locked-body,
+  .phone-pairing-modal .pairing-modal-body {
+    padding: 14px 16px 18px;
+  }
+
+  .phone-pairing-modal .pairing-role-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .phone-pairing-modal .pairing-token-controls {
+    flex-direction: column;
+    align-items: stretch;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .phone-pairing-modal .qr-ticket-box {
+    animation: none;
+  }
+
+  .phone-pairing-modal .qr-countdown-fill,
+  .phone-pairing-modal .pairing-role-card,
+  .phone-pairing-modal .pairing-endpoint-tab {
+    transition: none;
+  }
+}

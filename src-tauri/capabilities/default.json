@@ -19,6 +19,7 @@
     "allow-desktop-set-close-to-tray",
     "allow-desktop-pick-import-source",
     "allow-desktop-preview-migration",
-    "allow-desktop-execute-migration"
+    "allow-desktop-execute-migration",
+    "allow-desktop-install-verified-update"
   ]
 }

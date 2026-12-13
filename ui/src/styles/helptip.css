@@ -1,0 +1,263 @@
+/* Diskrete HelpTip Trigger & Portaled Popover (Engraved Obsidian & Antique Gold) */
+
+.help-tip-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  vertical-align: middle;
+}
+
+.help-tip-wrap button.help-tip-trigger,
+button.help-tip-trigger {
+  width: 18px;
+  height: 18px;
+  min-width: 18px;
+  min-height: 18px;
+  padding: 0;
+  margin: 0;
+  flex-shrink: 0;
+  border-radius: var(--radius-pill);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  color: rgba(var(--accent-rgb), 0.82);
+  background: var(--surface-inset);
+  border: 1px solid rgba(var(--accent-rgb), 0.24);
+  box-shadow: inset 0 1px 0 rgba(218, 192, 130, 0.08);
+  cursor: pointer;
+  transition:
+    color var(--dur-micro) var(--ease-snappy),
+    background-color var(--dur-micro) var(--ease-snappy),
+    border-color var(--dur-micro) var(--ease-snappy),
+    transform var(--dur-micro) var(--ease-snappy);
+}
+
+.help-tip-wrap button.help-tip-trigger:hover:not(:disabled),
+.help-tip-wrap button.help-tip-trigger:focus-visible,
+.help-tip-wrap button.help-tip-trigger.is-open,
+button.help-tip-trigger:hover:not(:disabled),
+button.help-tip-trigger:focus-visible,
+button.help-tip-trigger.is-open {
+  color: var(--accent-bright);
+  background: var(--accent-soft);
+  border-color: rgba(var(--accent-rgb), 0.56);
+}
+
+.help-tip-wrap button.help-tip-trigger:active:not(:disabled),
+button.help-tip-trigger:active:not(:disabled) {
+  transform: scale(0.94);
+}
+
+.help-tip-wrap button.help-tip-trigger:focus-visible,
+button.help-tip-trigger:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Portaled Dark-Glass Popover (+ PrivacyStatusPill / Sidebar KV compatibility) */
+.help-tip-popover,
+.help-tip-popover.privacy-pill-tooltip,
+.help-tip-popover.sb-kv-tooltip {
+  position: fixed;
+  z-index: 80;
+  width: min(308px, 84vw);
+  padding: 12px 14px;
+  border-radius: var(--radius-card-sm);
+  border: 1px solid var(--rim-gold-top);
+  background:
+    linear-gradient(
+      180deg,
+      rgba(var(--accent-rgb), 0.075) 0%,
+      rgba(var(--accent-rgb), 0.02) 22%,
+      rgba(var(--accent-rgb), 0) 52%
+    ),
+    #121216;
+  box-shadow: var(--shadow-popover);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-weight: 400;
+  line-height: 1.48;
+  text-transform: none;
+  letter-spacing: normal;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  transform-origin: top left;
+  animation: diskrete-popover-in 160ms var(--ease-spring) both;
+}
+
+.help-tip-popover.is-align-right {
+  transform-origin: top right;
+}
+
+/* Preserve above-trigger vertical offset independently of diskrete-popover-in transform */
+.help-tip-popover[data-placement="above"],
+.help-tip-popover[style*="translateY(-100%)"] {
+  translate: 0 -100%;
+  transform-origin: bottom left;
+}
+
+.help-tip-popover[data-placement="above"].is-align-right,
+.help-tip-popover[style*="translateY(-100%)"].is-align-right {
+  transform-origin: bottom right;
+}
+
+.help-tip-popover:not(.is-portaled) {
+  position: absolute;
+  top: calc(100% + 8px);
+  left: 0;
+}
+
+.help-tip-popover:not(.is-portaled).is-align-right {
+  left: auto;
+  right: 0;
+}
+
+.help-tip-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1.3;
+  letter-spacing: -0.005em;
+  color: var(--text);
+}
+
+.help-tip-body {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.48;
+  color: #c7bfb0;
+}
+
+.help-tip-items,
+.help-tip-list {
+  margin: 2px 0 0;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--surface-inset);
+  border: 1px solid rgba(var(--accent-rgb), 0.14);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.help-tip-item,
+.help-tip-list-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.help-tip-item dt,
+.help-tip-list-item dt {
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--accent);
+}
+
+.help-tip-item dd,
+.help-tip-list-item dd {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.42;
+  color: #c7bfb0;
+}
+
+.help-tip-why {
+  margin: 0;
+  padding-top: 8px;
+  border-top: 1px solid rgba(var(--accent-rgb), 0.14);
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.help-tip-why strong {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.help-tip-rec {
+  margin: 0;
+  padding-top: 8px;
+  border-top: 1px solid rgba(var(--accent-rgb), 0.14);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.42;
+  color: var(--accent-bright);
+}
+
+/* Alternate Dark Themes */
+:root[data-theme="graphite"] .help-tip-popover,
+.app-shell[data-theme="graphite"] .help-tip-popover,
+:root[data-theme="midnight"] .help-tip-popover,
+.app-shell[data-theme="midnight"] .help-tip-popover {
+  background:
+    linear-gradient(
+      180deg,
+      rgba(var(--accent-rgb), 0.075) 0%,
+      rgba(var(--accent-rgb), 0.02) 22%,
+      rgba(var(--accent-rgb), 0) 52%
+    ),
+    var(--surface-2);
+}
+
+/* Daylight Theme Support */
+:root[data-theme="daylight"] .help-tip-wrap button.help-tip-trigger,
+:root[data-theme="daylight"] button.help-tip-trigger,
+.app-shell[data-theme="daylight"] .help-tip-wrap button.help-tip-trigger {
+  background: var(--surface-1);
+  border-color: var(--rim-gold);
+  color: var(--accent);
+  box-shadow: none;
+}
+
+:root[data-theme="daylight"] .help-tip-wrap button.help-tip-trigger:hover:not(:disabled),
+:root[data-theme="daylight"] .help-tip-wrap button.help-tip-trigger:focus-visible,
+:root[data-theme="daylight"] .help-tip-wrap button.help-tip-trigger.is-open,
+:root[data-theme="daylight"] button.help-tip-trigger:hover:not(:disabled),
+:root[data-theme="daylight"] button.help-tip-trigger:focus-visible,
+:root[data-theme="daylight"] button.help-tip-trigger.is-open {
+  color: var(--accent-strong);
+  background: var(--accent-soft);
+  border-color: var(--rim-gold-active);
+}
+
+:root[data-theme="daylight"] .help-tip-popover,
+:root[data-theme="daylight"] .help-tip-popover.privacy-pill-tooltip,
+:root[data-theme="daylight"] .help-tip-popover.sb-kv-tooltip,
+.app-shell[data-theme="daylight"] .help-tip-popover {
+  background:
+    linear-gradient(
+      180deg,
+      rgba(var(--accent-rgb), 0.07) 0%,
+      rgba(var(--accent-rgb), 0) 40%
+    ),
+    #ffffff;
+  border-color: var(--rim-gold-top);
+  color: var(--text);
+}
+
+:root[data-theme="daylight"] .help-tip-body,
+:root[data-theme="daylight"] .help-tip-item dd,
+:root[data-theme="daylight"] .help-tip-list-item dd {
+  color: var(--muted);
+}
+
+:root[data-theme="daylight"] .help-tip-rec {
+  color: var(--accent-strong);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .help-tip-wrap button.help-tip-trigger,
+  button.help-tip-trigger,
+  .help-tip-popover {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

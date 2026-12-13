@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   analyzeTorrentSafety,
   inspectFilenameSafety,
@@ -7,6 +7,11 @@ import {
   type FilenameSafetyReport,
 } from "../security/filenameSafety";
 import type { RbacCapabilities } from "../security/rbac";
+import {
+  DEFAULT_INSPECTOR_HEIGHT_PX,
+  MAX_INSPECTOR_HEIGHT_PX,
+  MIN_INSPECTOR_HEIGHT_PX,
+} from "../state/uiPreferences";
 import type { ControlTransport } from "../transport/ControlTransport";
 import type {
   FileEntryView,
@@ -47,6 +52,86 @@ const FILE_CATEGORY_PILLS: Array<{ id: FileCategoryFilter; label: string }> = [
 ];
 
 const INITIAL_VISIBLE_FILES_CAP = 200;
+const MINI_RING_RADIUS = 16.5;
+const MINI_RING_CIRC = 2 * Math.PI * MINI_RING_RADIUS;
+
+function renderInspectorStateIcon(stateClassName: string): React.ReactNode {
+  switch (stateClassName) {
+    case "state-downloading":
+      return (
+        <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
+          <path
+            d="M8 2.5v8.2m0 0-3-3m3 3 3-3M3.5 13.2h9"
+            stroke="currentColor"
+            strokeWidth="1.65"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </svg>
+      );
+    case "state-seeding":
+      return (
+        <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
+          <path
+            d="M8 12.8V4.6m0 0-3 3m3-3 3 3M3.5 2.8h9"
+            stroke="currentColor"
+            strokeWidth="1.65"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </svg>
+      );
+    case "state-quarantined":
+    case "state-error":
+      return (
+        <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
+          <path
+            d="M8 2.2 13 4.3v3.5c0 3-2 5.4-5 6.2-3-.8-5-3.2-5-6.2V4.3L8 2.2Z"
+            stroke="currentColor"
+            strokeWidth="1.5"
+            strokeLinejoin="round"
+          />
+          <path
+            d="M8 5.6v3.1m0 2h.01"
+            stroke="currentColor"
+            strokeWidth="1.6"
+            strokeLinecap="round"
+          />
+        </svg>
+      );
+    case "state-select-files":
+      return (
+        <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
+          <rect x="2.5" y="2.8" width="11" height="10.4" rx="2.2" stroke="currentColor" strokeWidth="1.5" />
+          <path
+            d="M5.2 6.4h5.6M5.2 9.4h3.8"
+            stroke="currentColor"
+            strokeWidth="1.5"
+            strokeLinecap="round"
+          />
+        </svg>
+      );
+    case "state-completed":
+      return (
+        <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
+          <circle cx="8" cy="8" r="5.6" stroke="currentColor" strokeWidth="1.5" />
+          <path
+            d="m5.6 8.1 1.6 1.6 3.2-3.4"
+            stroke="currentColor"
+            strokeWidth="1.55"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </svg>
+      );
+    default:
+      return (
+        <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
+          <path d="M6 4.4v7.2M10 4.4v7.2" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+        </svg>
+      );
+  }
+}
 
 export interface InspectorPanelProps {
   torrent: TorrentView | null;
@@ -57,6 +142,8 @@ export interface InspectorPanelProps {
   localScannerName?: string | null;
   stagingDir?: string;
   approvedSaveRoots?: string[];
+  heightPx?: number;
+  onResizeHeight?: (nextHeightPx: number) => void;
   onClusterRelocated?: () => void;
   onPause: (id: number) => void;
   onResume: (id: number) => void;
@@ -77,6 +164,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   localScannerName,
   stagingDir,
   approvedSaveRoots,
+  heightPx = DEFAULT_INSPECTOR_HEIGHT_PX,
+  onResizeHeight,
   onClusterRelocated,
   onPause,
   onResume,
@@ -115,6 +204,13 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   const [filesCategory, setFilesCategory] = useState<FileCategoryFilter>("all");
   const [filesShowLimit, setFilesShowLimit] = useState(INITIAL_VISIBLE_FILES_CAP);
   const [collapsedDirs, setCollapsedDirs] = useState<Set<string>>(() => new Set());
+  const [liveHeight, setLiveHeight] = useState(heightPx);
+  const [isResizing, setIsResizing] = useState(false);
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  useEffect(() => {
+    setLiveHeight(heightPx);
+  }, [heightPx]);
 
   useEffect(() => {
     setFilesInfo(null);
@@ -319,7 +415,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     const raw = err instanceof Error ? err.message : fallback;
     const lower = raw.toLowerCase();
     if (lower.includes("429") || lower.includes("rate_limited") || lower.includes("rate limit")) {
-      return "Inspection/scanner is currently busy — please wait a moment and try again.";
+      return "Inspection/scanner is currently busy. Please wait a moment and try again.";
     }
     return raw;
   };
@@ -367,50 +463,191 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     }
   };
 
+  const pctRatio = Math.max(0, Math.min(1, torrent.progress_ppm / 1_000_000));
+  const pctWhole = Math.round(pctRatio * 100);
+  const miniRingOffset = MINI_RING_CIRC * (1 - (torrent.progress_ppm > 0 ? Math.max(0.04, pctRatio) : 0));
+  const miniRingStroke =
+    displayState.className === "state-quarantined" || displayState.className === "state-error"
+      ? "var(--crimson-text)"
+      : displayState.className === "state-seeding" || displayState.className === "state-completed"
+        ? "var(--slate-text)"
+        : "var(--accent-bright)";
+  const clampHeight = (raw: number) =>
+    Math.max(MIN_INSPECTOR_HEIGHT_PX, Math.min(MAX_INSPECTOR_HEIGHT_PX, Math.round(raw)));
+
+  const handleStartResize = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const startY = e.clientY;
+    const startH = liveHeight;
+    let latestH = startH;
+    setIsResizing(true);
+
+    const onMove = (ev: PointerEvent) => {
+      latestH = clampHeight(startH + (startY - ev.clientY));
+      setLiveHeight(latestH);
+    };
+    const onUp = () => {
+      setIsResizing(false);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      onResizeHeight?.(latestH);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  };
+
+  const tabItems: Array<[InspectorTab, string]> = [
+    ["overview", "Overview"],
+    [
+      "files",
+      `Files & Stream${filesInfo ? ` (${filesInfo.files.filter((f) => !f.is_pad).length})` : ""}`,
+    ],
+    ["peers", "Peers"],
+    ["trackers", `Trackers${torrent.has_unregistered_tracker ? " (!)" : ""}`],
+    ["pieces", "Pieces"],
+  ];
+
   return (
-    <aside className="inspector-panel" aria-label="Torrent Inspector" data-testid="inspector-panel">
-      <div className="inspector-header">
-        <div className="inspector-head-text">
-          <div className="inspector-title-row">
-            <h2 className="inspector-title" dir="ltr">
-              {torrentNameSafety.safeDisplayName}
-            </h2>
-          </div>
-          <div className="inspector-subtitle">
-            {displayState.label} · {pctText} · #{torrent.id}
-          </div>
-        </div>
-        {onClose && (
-          <button type="button" className="btn-xs btn-ghost" onClick={onClose} aria-label="Close Inspector">
-            ✕
-          </button>
-        )}
+    <aside
+      className={`inspector-panel is-bottom-console ${isResizing ? "is-resizing" : ""}`}
+      aria-label="Torrent Inspector"
+      data-testid="inspector-panel"
+      style={{ "--inspector-height": `${liveHeight}px` } as React.CSSProperties}
+    >
+      <div
+        role="separator"
+        tabIndex={0}
+        aria-orientation="horizontal"
+        aria-label="Resize torrent inspector"
+        aria-valuemin={MIN_INSPECTOR_HEIGHT_PX}
+        aria-valuemax={MAX_INSPECTOR_HEIGHT_PX}
+        aria-valuenow={liveHeight}
+        data-testid="inspector-resize-handle"
+        className="inspector-resize-handle"
+        onPointerDown={handleStartResize}
+        onKeyDown={(e) => {
+          if (e.key === "ArrowUp") {
+            e.preventDefault();
+            const next = clampHeight(liveHeight + 20);
+            setLiveHeight(next);
+            onResizeHeight?.(next);
+          } else if (e.key === "ArrowDown") {
+            e.preventDefault();
+            const next = clampHeight(liveHeight - 20);
+            setLiveHeight(next);
+            onResizeHeight?.(next);
+          }
+        }}
+      >
+        <span className="inspector-resize-pill" aria-hidden="true" />
       </div>
 
-      <div className="inspector-tabs" role="tablist" aria-label="Inspector sections">
-        {(
-          [
-            ["overview", "Overview"],
-            [
-              "files",
-              `Files & Stream${filesInfo ? ` (${filesInfo.files.filter((f) => !f.is_pad).length})` : ""}`,
-            ],
-            ["peers", "Peers"],
-            ["trackers", `Trackers${torrent.has_unregistered_tracker ? " (!)" : ""}`],
-            ["pieces", "Pieces"],
-          ] as const
-        ).map(([tabId, label]) => (
-          <button
-            key={tabId}
-            type="button"
-            role="tab"
-            aria-selected={activeTab === tabId}
-            className={`tab-btn ${activeTab === tabId ? "is-active" : ""}`}
-            onClick={() => setActiveTab(tabId)}
-          >
-            {label}
-          </button>
-        ))}
+      <div className="inspector-header">
+        <div className="inspector-head-left">
+          <div className="inspector-mini-ring" aria-hidden="true">
+            <svg viewBox="0 0 38 38">
+              <circle
+                cx="19"
+                cy="19"
+                r={MINI_RING_RADIUS}
+                fill="none"
+                stroke="rgba(200, 168, 98, 0.16)"
+                strokeWidth="2.4"
+              />
+              <circle
+                className="inspector-mini-ring-arc"
+                cx="19"
+                cy="19"
+                r={MINI_RING_RADIUS}
+                fill="none"
+                stroke={miniRingStroke}
+                strokeWidth="2.4"
+                strokeLinecap="round"
+                strokeDasharray={MINI_RING_CIRC}
+                strokeDashoffset={miniRingOffset}
+                transform="rotate(-90 19 19)"
+              />
+            </svg>
+            <span
+              className={`inspector-mini-ring-pct tabular-nums${pctWhole >= 100 ? " is-three-digit" : ""}`}
+            >
+              {pctWhole}%
+            </span>
+          </div>
+
+          <div className="inspector-head-text">
+            <h2
+              className="inspector-title"
+              dir="ltr"
+              title={torrentNameSafety.safeDisplayName}
+            >
+              {torrentNameSafety.safeDisplayName}
+            </h2>
+            <div className="inspector-subtitle tabular-nums">
+              <span className={`state-pill ${displayState.className}`} title={displayState.hint}>
+                <span className="state-pill-icon">{renderInspectorStateIcon(displayState.className)}</span>
+                <span>{displayState.label}</span>
+              </span>
+              <span aria-hidden="true">·</span>
+              <span>{pctText}</span>
+              <span aria-hidden="true">·</span>
+              <span>#{torrent.id}</span>
+            </div>
+          </div>
+        </div>
+
+        <div className="inspector-head-right">
+          <div className="inspector-tabs" role="tablist" aria-label="Inspector sections">
+            {tabItems.map(([tabId, label], idx) => (
+              <button
+                key={tabId}
+                ref={(el) => {
+                  tabRefs.current[idx] = el;
+                }}
+                type="button"
+                role="tab"
+                aria-selected={activeTab === tabId}
+                data-testid={`inspector-tab-${tabId}`}
+                className={`tab-btn ${activeTab === tabId ? "is-active" : ""}`}
+                onClick={() => setActiveTab(tabId)}
+                onKeyDown={(e) => {
+                  if (e.key === "ArrowRight") {
+                    e.preventDefault();
+                    const nextIdx = (idx + 1) % tabItems.length;
+                    const nextItem = tabItems[nextIdx];
+                    if (nextItem) {
+                      setActiveTab(nextItem[0]);
+                      tabRefs.current[nextIdx]?.focus();
+                    }
+                  } else if (e.key === "ArrowLeft") {
+                    e.preventDefault();
+                    const prevIdx = (idx - 1 + tabItems.length) % tabItems.length;
+                    const prevItem = tabItems[prevIdx];
+                    if (prevItem) {
+                      setActiveTab(prevItem[0]);
+                      tabRefs.current[prevIdx]?.focus();
+                    }
+                  }
+                }}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          {onClose && (
+            <button
+              type="button"
+              className="inspector-close-btn"
+              onClick={onClose}
+              data-testid="inspector-close-btn"
+              aria-label="Close Inspector"
+              title="Close Inspector (Esc)"
+            >
+              ✕
+            </button>
+          )}
+        </div>
       </div>
 
       <div className="inspector-body">
@@ -440,7 +677,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   summary={
                     inStagingFolder
                       ? "Completed downloads are held in staging and checked before moving to your library."
-                      : "Safety checks flagged this download. Because no separate staging folder is active, its files are already in your save folder — review or delete them before opening."
+                      : "Safety checks flagged this download. Because no separate staging folder is active, its files are already in your save folder: review or delete them before opening."
                   }
                   recommended="Delete files unless you expected this warning."
                 />
@@ -801,11 +1038,14 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         )}
 
         {activeTab === "overview" && (
-          <div className="inspector-grid">
-            <div className="metric-cards-2x2">
+          <div className="inspector-overview-split">
+            <div className="metric-cards-2x2 tabular-nums">
               <div className="metric-card">
                 <span className="metric-card-label">Progress</span>
                 <strong className="metric-card-value">{pctText}</strong>
+                <div className="metric-micro-track" aria-hidden="true">
+                  <div className="metric-micro-fill" style={{ width: `${Math.round(pctRatio * 100)}%` }} />
+                </div>
                 <span className="metric-card-sub">
                   {torrent.is_finished
                     ? "Completed"
@@ -813,13 +1053,35 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       ? "Paused"
                       : metadataPending
                         ? "Fetching metadata"
-                        : `ETA ${etaText}`}
+                        : `ETA ${etaText} · ${torrent.num_have}/${torrent.num_pieces} pcs`}
                 </span>
               </div>
               <div className="metric-card">
                 <span className="metric-card-label">Speed</span>
-                <strong className="metric-card-value">↓ {formatSpeed(effectiveDlRate)}</strong>
-                <span className="metric-card-sub">↑ {formatSpeed(effectiveUlRate)}</span>
+                <strong className="metric-card-value">
+                  {effectiveDlRate > 0
+                    ? `↓ ${formatSpeed(effectiveDlRate)}`
+                    : effectiveUlRate > 0
+                      ? `↑ ${formatSpeed(effectiveUlRate)}`
+                      : "Idle"}
+                </strong>
+                <div className="metric-micro-track" aria-hidden="true">
+                  <div
+                    className={`metric-micro-fill${effectiveDlRate === 0 && effectiveUlRate > 0 ? " is-slate" : ""}`}
+                    style={{ width: effectiveDlRate > 0 ? "68%" : effectiveUlRate > 0 ? "44%" : "0%" }}
+                  />
+                </div>
+                <span className="metric-card-sub">
+                  {effectiveDlRate > 0
+                    ? effectiveUlRate > 0
+                      ? `↑ ${formatSpeed(effectiveUlRate)}`
+                      : "Downloading"
+                    : effectiveUlRate > 0
+                      ? "Seeding"
+                      : torrent.paused || torrent.awaiting_file_selection
+                        ? "Paused"
+                        : "No active transfer"}
+                </span>
               </div>
               <div className="metric-card">
                 <span className="metric-card-label">Size</span>
@@ -838,102 +1100,152 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               </div>
             </div>
 
-            <div className="kv-row">
-              <span className="kv-key">Session transferred</span>
-              <span className="kv-val">
-                ↓ {formatBytes(torrent.downloaded_delta)} · ↑ {formatBytes(torrent.uploaded_delta)}
-              </span>
+            <div className="inspector-meta-well tabular-nums">
+              <div className="kv-row">
+                <div className="kv-row-head">
+                  <span className="kv-key">Save folder</span>
+                  <button
+                    type="button"
+                    className="btn-xs"
+                    onClick={() => {
+                      const bridge = typeof window !== "undefined" ? window.__BT_DESKTOP_BRIDGE__ : undefined;
+                      const safeSavePath = revealAndEscapeBidi(torrent.save_path).safeDisplayName;
+                      if (bridge?.revealPath) {
+                        void bridge.revealPath(torrent.save_path).then(
+                          () => onNotify?.(`Opened ${safeSavePath}`, "info"),
+                          (err: unknown) => {
+                            const msg = err instanceof Error ? err.message : String(err);
+                            onNotify?.(`Could not open folder: ${msg}`, "warn");
+                          },
+                        );
+                      } else {
+                        if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+                          void navigator.clipboard.writeText(torrent.save_path);
+                        }
+                        onNotify?.(`Folder path copied: ${safeSavePath}`, "info");
+                      }
+                    }}
+                  >
+                    {typeof window !== "undefined" && window.__BT_DESKTOP_BRIDGE__?.revealPath
+                      ? "Show in Folder"
+                      : "Copy Path"}
+                  </button>
+                </div>
+                <code className="kv-val mono-wrap" dir="ltr">
+                  {revealAndEscapeBidi(torrent.save_path).safeDisplayName}
+                </code>
+              </div>
+
+              <div className="kv-row">
+                <div className="kv-row-head">
+                  <span className="kv-key">Files</span>
+                  <button
+                    type="button"
+                    className="btn-xs inspector-quick-files-btn"
+                    data-testid="inspector-overview-browse-files-btn"
+                    disabled={!capabilities.canReadFilesOrStream}
+                    onClick={() => setActiveTab("files")}
+                  >
+                    Browse files &amp; streaming →
+                  </button>
+                </div>
+              </div>
+
+              <div className="kv-row">
+                <div className="kv-row-head">
+                  <span className="kv-key kv-key-with-help">
+                    <span>Sequential Streaming</span>
+                    <HelpTip
+                      topic="Sequential Streaming"
+                      summary="Downloads pieces in playback order from start to finish."
+                      recommended="Turn on to watch video before the download completes."
+                    />
+                  </span>
+                  <div className="kv-val">
+                    <label className="inline-check">
+                      <input
+                        type="checkbox"
+                        checked={effectiveSequential}
+                        disabled={!capabilities.canModifyTorrentOptions || sequentialPending}
+                        onChange={() => void handleToggleSequential()}
+                      />
+                      <span>
+                        {effectiveSequential ? "Download in order (streaming)" : "Standard (fastest)"}
+                      </span>
+                    </label>
+                  </div>
+                </div>
+              </div>
+
+              <div className="kv-row">
+                <div className="kv-row-head">
+                  <span className="kv-key">Session transferred</span>
+                  <span className="kv-val">
+                    ↓ {formatBytes(torrent.downloaded_delta)} · ↑ {formatBytes(torrent.uploaded_delta)}
+                  </span>
+                </div>
+              </div>
+
+              <details className="inspector-tech-details" data-testid="inspector-tech-details">
+                <summary className="inspector-tech-summary">
+                  <span>Technical details</span>
+                  <span className="inspector-tech-chevron" aria-hidden="true">
+                    ▾
+                  </span>
+                </summary>
+                <div className="inspector-tech-body">
+                  <div className="kv-row">
+                    <div className="kv-row-head">
+                      <span className="kv-key">Info hash (v1)</span>
+                      <button
+                        type="button"
+                        className="btn-xs"
+                        onClick={() => {
+                          if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+                            void navigator.clipboard.writeText(torrent.info_hash_v1);
+                          }
+                          onNotify?.("Info hash copied to clipboard", "success");
+                        }}
+                      >
+                        Copy
+                      </button>
+                    </div>
+                    <code className="kv-val mono-wrap">{torrent.info_hash_v1}</code>
+                  </div>
+                  {torrent.info_hash_v2 && (
+                    <div className="kv-row">
+                      <div className="kv-row-head">
+                        <span className="kv-key">Info hash (v2)</span>
+                        <button
+                          type="button"
+                          className="btn-xs"
+                          onClick={() => {
+                            if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+                              void navigator.clipboard.writeText(torrent.info_hash_v2!);
+                            }
+                            onNotify?.("Info hash (v2) copied to clipboard", "success");
+                          }}
+                        >
+                          Copy
+                        </button>
+                      </div>
+                      <code className="kv-val mono-wrap">{torrent.info_hash_v2}</code>
+                    </div>
+                  )}
+                  <div className="kv-row">
+                    <div className="kv-row-head">
+                      <span className="kv-key">Tracker privacy</span>
+                      <span className="kv-val">
+                        {torrent.is_private
+                          ? "Private tracker (DHT & peer exchange disabled)"
+                          : "Public torrent (standard peer discovery)"}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              </details>
             </div>
 
-            <div className="kv-row">
-              <div className="kv-row-head">
-                <span className="kv-key">Info hash (v1)</span>
-                <button
-                  type="button"
-                  className="btn-xs"
-                  onClick={() => {
-                    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-                      void navigator.clipboard.writeText(torrent.info_hash_v1);
-                    }
-                    onNotify?.("Info hash copied to clipboard", "success");
-                  }}
-                >
-                  Copy
-                </button>
-              </div>
-              <code className="kv-val mono-wrap">{torrent.info_hash_v1}</code>
-            </div>
-            {torrent.info_hash_v2 && (
-              <div className="kv-row">
-                <span className="kv-key">Info hash (v2)</span>
-                <code className="kv-val mono-wrap">{torrent.info_hash_v2}</code>
-              </div>
-            )}
-            <div className="kv-row">
-              <div className="kv-row-head">
-                <span className="kv-key">Save folder</span>
-                <button
-                  type="button"
-                  className="btn-xs"
-                  onClick={() => {
-                    const bridge = typeof window !== "undefined" ? window.__BT_DESKTOP_BRIDGE__ : undefined;
-                    const safeSavePath = revealAndEscapeBidi(torrent.save_path).safeDisplayName;
-                    if (bridge?.revealPath) {
-                      void bridge.revealPath(torrent.save_path).then(
-                        () => onNotify?.(`Opened ${safeSavePath}`, "info"),
-                        (err: unknown) => {
-                          const msg = err instanceof Error ? err.message : String(err);
-                          onNotify?.(`Could not open folder: ${msg}`, "warn");
-                        },
-                      );
-                    } else {
-                      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-                        void navigator.clipboard.writeText(torrent.save_path);
-                      }
-                      onNotify?.(`Folder path copied: ${safeSavePath}`, "info");
-                    }
-                  }}
-                >
-                  {typeof window !== "undefined" && window.__BT_DESKTOP_BRIDGE__?.revealPath
-                    ? "Show in Folder"
-                    : "Copy Path"}
-                </button>
-              </div>
-              <code className="kv-val mono-wrap" dir="ltr">
-                {revealAndEscapeBidi(torrent.save_path).safeDisplayName}
-              </code>
-            </div>
-            <div className="kv-row">
-              <span className="kv-key">Tracker privacy</span>
-              <span className="kv-val">
-                {torrent.is_private
-                  ? "Private tracker (DHT & peer exchange disabled)"
-                  : "Public torrent (standard peer discovery)"}
-              </span>
-            </div>
-            <div className="kv-row">
-              <span className="kv-key kv-key-with-help">
-                <span>Sequential Streaming</span>
-                <HelpTip
-                  topic="Sequential Streaming"
-                  summary="Downloads pieces in playback order from start to finish."
-                  recommended="Turn on to watch video before the download completes."
-                />
-              </span>
-              <div className="kv-val">
-                <label className="inline-check">
-                  <input
-                    type="checkbox"
-                    checked={effectiveSequential}
-                    disabled={!capabilities.canModifyTorrentOptions || sequentialPending}
-                    onChange={() => void handleToggleSequential()}
-                  />
-                  <span>
-                    {effectiveSequential ? "Download in order (streaming)" : "Standard (fastest)"}
-                  </span>
-                </label>
-              </div>
-            </div>
             <ClusterSafetySection
               torrent={torrent}
               transport={transport}
@@ -1103,7 +1415,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       >
                         {!inspected.exists ? (
                           <span className="muted-text">
-                            Not saved to disk yet — wait for pieces to finish downloading.
+                            Not saved to disk yet. Wait for pieces to finish downloading.
                           </span>
                         ) : (
                           <>
@@ -1278,7 +1590,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         )}
 
         {activeTab === "peers" && (
-          <div className="inspector-grid">
+          <div className="inspector-wide-grid tabular-nums">
             <div className="kv-row">
               <span className="kv-key">Connected peers</span>
               <span className="kv-val">{torrent.connected_peers}</span>
@@ -1314,8 +1626,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               <span className="kv-key">Peer discovery</span>
               <span className="kv-val">
                 {torrent.is_private
-                  ? "Private torrent — DHT, peer exchange, and local discovery disabled."
-                  : "Public torrent — trackers, DHT, and peer exchange use your active network route."}
+                  ? "Private torrent: DHT, peer exchange, and local discovery disabled."
+                  : "Public torrent: trackers, DHT, and peer exchange use your active network route."}
               </span>
             </div>
           </div>
@@ -1395,38 +1707,51 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         )}
 
         {activeTab === "pieces" && (
-          <div className="inspector-grid">
-            <div className="kv-row">
-              <span className="kv-key">Total pieces</span>
-              <span className="kv-val">{torrent.num_pieces}</span>
+          <div className="files-tab tabular-nums">
+            <div className="inspector-pieces-card">
+              <div className="inspector-pieces-bar-head">
+                <span>Piece completion</span>
+                <strong>
+                  {torrent.num_have} / {torrent.num_pieces} verified ({pctText})
+                </strong>
+              </div>
+              <div className="inspector-pieces-track" aria-hidden="true">
+                <div className="inspector-pieces-fill" style={{ width: `${Math.round(pctRatio * 100)}%` }} />
+              </div>
             </div>
-            <div className="kv-row">
-              <span className="kv-key">Verified pieces</span>
-              <span className="kv-val">{torrent.num_have}</span>
-            </div>
-            <div className="kv-row">
-              <span className="kv-key">Saved to disk</span>
-              <span className="kv-val">{torrent.num_flushed}</span>
-            </div>
-            <div className="kv-row">
-              <span className="kv-key">Piece size</span>
-              <span className="kv-val">
-                {filesInfo ? formatBytes(filesInfo.piece_length) : "Loading..."}
-              </span>
-            </div>
-            <div className="kv-row">
-              <span className="kv-key">Priority stream pieces</span>
-              <span className="kv-val">
-                {filesInfo && filesInfo.header_pieces.length > 0
-                  ? filesInfo.header_pieces.join(", ")
-                  : "None"}
-              </span>
-            </div>
-            <div className="kv-row">
-              <span className="kv-key">Verification</span>
-              <span className="kv-val">
-                {torrent.info_hash_v2 ? "SHA-256 (v2) + SHA-1" : "SHA-1 with auto-ban"}
-              </span>
+            <div className="inspector-wide-grid">
+              <div className="kv-row">
+                <span className="kv-key">Total pieces</span>
+                <span className="kv-val">{torrent.num_pieces}</span>
+              </div>
+              <div className="kv-row">
+                <span className="kv-key">Verified pieces</span>
+                <span className="kv-val">{torrent.num_have}</span>
+              </div>
+              <div className="kv-row">
+                <span className="kv-key">Saved to disk</span>
+                <span className="kv-val">{torrent.num_flushed}</span>
+              </div>
+              <div className="kv-row">
+                <span className="kv-key">Piece size</span>
+                <span className="kv-val">
+                  {filesInfo ? formatBytes(filesInfo.piece_length) : "Loading..."}
+                </span>
+              </div>
+              <div className="kv-row">
+                <span className="kv-key">Priority stream pieces</span>
+                <span className="kv-val">
+                  {filesInfo && filesInfo.header_pieces.length > 0
+                    ? filesInfo.header_pieces.join(", ")
+                    : "None"}
+                </span>
+              </div>
+              <div className="kv-row">
+                <span className="kv-key">Verification</span>
+                <span className="kv-val">
+                  {torrent.info_hash_v2 ? "SHA-256 (v2) + SHA-1" : "SHA-1 with auto-ban"}
+                </span>
+              </div>
             </div>
           </div>
         )}

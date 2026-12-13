@@ -1,10 +1,69 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
-  <rect width="128" height="128" fill="#181b20" />
-  <g transform="translate(67.0 64) scale(0.76) translate(-64 -64)">
-    <rect x="20" y="16.8" width="20.8" height="36.8" rx="6.4" fill="#3199c9" />
-    <rect x="20" y="74.4" width="20.8" height="36.8" rx="6.4" fill="#3199c9" />
-    <rect x="20" y="56.8" width="24.8" height="14.4" rx="4.8" fill="#eceff4" />
-    <path d="M46.4 16.8 H61.6 A47.2 47.2 0 0 1 108.4 60.4 H86.8 A25.6 25.6 0 0 0 61.6 38 H46.4 Z" fill="#36b3eb" />
-    <path d="M46.4 111.2 H61.6 A47.2 47.2 0 0 0 108.4 67.6 H86.8 A25.6 25.6 0 0 1 61.6 90 H46.4 Z" fill="#36b3eb" />
+  <defs>
+    <linearGradient id="plateGrad" x1="12%" y1="6%" x2="88%" y2="96%">
+      <stop offset="0%" stop-color="#101115" />
+      <stop offset="52%" stop-color="#070709" />
+      <stop offset="100%" stop-color="#040405" />
+    </linearGradient>
+
+    <radialGradient id="crimsonGlow" cx="0.16" cy="0.12" r="0.64">
+      <stop offset="0%" stop-color="#c82232" stop-opacity="0.24" />
+      <stop offset="48%" stop-color="#c82232" stop-opacity="0.06" />
+      <stop offset="100%" stop-color="#c82232" stop-opacity="0" />
+    </radialGradient>
+
+    <radialGradient id="goldGlow" cx="0.52" cy="0.08" r="0.56">
+      <stop offset="0%" stop-color="#c8a862" stop-opacity="0.16" />
+      <stop offset="52%" stop-color="#c8a862" stop-opacity="0.045" />
+      <stop offset="100%" stop-color="#c8a862" stop-opacity="0" />
+    </radialGradient>
+
+    <radialGradient id="slateGlow" cx="0.86" cy="0.88" r="0.64">
+      <stop offset="0%" stop-color="#547a92" stop-opacity="0.24" />
+      <stop offset="48%" stop-color="#547a92" stop-opacity="0.06" />
+      <stop offset="100%" stop-color="#547a92" stop-opacity="0" />
+    </radialGradient>
+
+    <linearGradient id="spineGoldGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#e5cb89" />
+      <stop offset="52%" stop-color="#c8a862" />
+      <stop offset="100%" stop-color="#7d622c" />
+    </linearGradient>
+
+    <linearGradient id="upperBowlGrad" x1="15%" y1="0%" x2="95%" y2="100%">
+      <stop offset="0%" stop-color="#fbf6ea" />
+      <stop offset="68%" stop-color="#ede5d4" />
+      <stop offset="100%" stop-color="#c9beaa" />
+    </linearGradient>
+
+    <linearGradient id="lowerBowlGrad" x1="10%" y1="0%" x2="95%" y2="100%">
+      <stop offset="0%" stop-color="#ede5d4" />
+      <stop offset="55%" stop-color="#ede5d4" />
+      <stop offset="100%" stop-color="#c9beaa" />
+    </linearGradient>
+
+    <filter id="markDrop" x="-20%" y="-20%" width="140%" height="145%">
+      <feDropShadow dx="0" dy="1.4" stdDeviation="2.0" flood-color="#000000" flood-opacity="0.58" />
+    </filter>
+  </defs>
+
+  <rect width="128" height="128" fill="url(#plateGrad)" />
+  <rect width="128" height="128" fill="url(#crimsonGlow)" />
+  <rect width="128" height="128" fill="url(#goldGlow)" />
+  <rect width="128" height="128" fill="url(#slateGlow)" />
+
+  <g transform="translate(64.5 64) scale(2.82) translate(-16.3 -16)" filter="url(#markDrop)">
+    <path
+      d="M6.2 3.8 H8.4 C9.06 3.8 9.6 4.34 9.6 5.0 V27.0 C9.6 27.66 9.06 28.2 8.4 28.2 H6.2 C5.54 28.2 5.0 27.66 5.0 27.0 V5.0 C5.0 4.34 5.54 3.8 6.2 3.8 Z"
+      fill="url(#spineGoldGrad)"
+    />
+    <path
+      d="M11.4 3.8 H15.6 C22.5 3.8 27.25 8.35 27.6 15.05 H22.55 C22.15 10.6 19.45 7.9 15.4 7.9 H11.4 Z"
+      fill="url(#upperBowlGrad)"
+    />
+    <path
+      d="M11.4 28.2 H15.6 C22.5 28.2 27.25 23.65 27.6 16.95 H22.55 C22.15 21.4 19.45 24.1 15.4 24.1 H11.4 Z"
+      fill="url(#lowerBowlGrad)"
+    />
   </g>
 </svg>

@@ -77,6 +77,7 @@ export interface TransportSessionContext {
   basePath: string;
   approvedSaveRoots: string[];
   allowStandardRemoteDeleteFiles: boolean;
+  canApplyInPlaceUpdate?: boolean;
   spkiFingerprintHex?: string;
 }
 
@@ -103,6 +104,7 @@ export interface DesktopBridgeEnvironment {
   basePath?: string;
   approvedSaveRoots?: string[];
   allowStandardRemoteDeleteFiles?: boolean;
+  canApplyInPlaceUpdate?: boolean;
 }
 
 export interface DesktopBridgeRequest {
@@ -145,6 +147,7 @@ export interface BtDesktopBridge {
     options: MigrationScanOptions,
     authorizeRoots: boolean,
   ) => Promise<MigrationExecutionReport>;
+  installVerifiedUpdate?: () => Promise<void>;
 }
 
 declare global {

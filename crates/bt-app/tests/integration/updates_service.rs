@@ -1095,3 +1095,213 @@ async fn updates_service_enforces_six_scope_rbac_matrix_and_zero_background_task
     let report = daemon.shutdown().await;
     assert!(report.within_3s_budget);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn updates_service_background_stages_standalone_and_detects_prestaged_artifacts() {
+    let tmp = TempUpdateDir::new();
+    let data_dir = tmp.0.join("data");
+    must(std::fs::create_dir_all(&data_dir), "mkdir data_dir");
+
+    let harness = SimNetHarness::new(0x0050_57A6);
+    let cli_ip = IpAddr::V4(Ipv4Addr::new(10, 91, 0, 2));
+    let srv_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 91));
+    harness.add_interface("cli", vec![cli_ip]);
+    harness.add_interface("srv", vec![srv_ip]);
+
+    let identity = must(LanTlsIdentity::generate(srv_ip, None), "LanTlsIdentity");
+    let client_tls = must(
+        StrictTlsConfig::with_pinned_spki_sha256(identity.spki_sha256),
+        "pinned TLS",
+    );
+    let srv_tr = harness.transport(
+        CompartmentPolicy::Clearnet {
+            dns_policy: DnsPolicy::InterfaceDnsOnly,
+        },
+        "srv",
+        client_tls.clone(),
+    );
+    let listener = must(srv_tr.listen_tcp(443).await, "listen 443");
+
+    let signing_key = SigningKey::from_bytes(&[0x73_u8; 32]);
+    let pubkey_hex = hex_encode(signing_key.verifying_key().as_bytes());
+    let exe_payload = b"verified-inno-setup-exe-payload-0.9.0".to_vec();
+    let (_, m09_bytes, m09_sig) = signed_manifest_and_sig(
+        &signing_key,
+        "0.9.0",
+        Some(20),
+        "x86_64-pc-windows-msvc",
+        "Diskrete_0.9.0_x64-setup.exe",
+        &exe_payload,
+    );
+
+    let routes = Arc::new(Mutex::new(BTreeMap::from([
+        (
+            "/release-manifest.json".to_owned(),
+            MockRouteReply::Bytes(m09_bytes),
+        ),
+        (
+            "/release-manifest.json.sig".to_owned(),
+            MockRouteReply::Bytes(m09_sig),
+        ),
+        (
+            "/Diskrete_0.9.0_x64-setup.exe".to_owned(),
+            MockRouteReply::Bytes(exe_payload.clone()),
+        ),
+    ])));
+    let captured_headers: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let srv_task =
+        spawn_https_release_server(listener, identity, Arc::clone(&routes), captured_headers);
+
+    let cli_tr = Arc::new(harness.transport(
+        CompartmentPolicy::Clearnet {
+            dns_policy: DnsPolicy::InterfaceDnsOnly,
+        },
+        "cli",
+        client_tls.clone(),
+    ));
+    let vault_key = must(VaultKey::generate(), "vault key");
+    let state = Arc::new(must(
+        SqliteStateStore::open(StateStoreConfig::with_key(
+            data_dir.join("state.db"),
+            vault_key,
+        )),
+        "open sqlite",
+    ));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+    // 1. Package-manager installs discover updates in background without downloading artifacts.
+    let pkg_updater = bt_app::ReleaseUpdater::new(
+        Arc::clone(&cli_tr) as Arc<dyn NetTransport>,
+        client_tls.clone(),
+        Arc::clone(&state) as Arc<dyn StateStore>,
+        data_dir.clone(),
+        UpdateConfig::default(),
+        None,
+        shutdown_rx.clone(),
+    );
+    pkg_updater.set_pinned_pubkey_hex(Some(pubkey_hex.clone()));
+    pkg_updater.set_current_version("0.3.3");
+    pkg_updater.set_target_triple("x86_64-pc-windows-msvc");
+    pkg_updater.set_install_environment(bt_app::InstallEnvironment {
+        install_method: "package_manager",
+        package_manager_hint: Some("Update via OS package manager".to_owned()),
+    });
+    pkg_updater.set_background_interval_override(Some(Duration::from_millis(20)));
+    let _ = must(
+        bt_api::UpdateService::update_config(
+            &*pkg_updater,
+            UpdateConfigPatch {
+                auto_check_enabled: Some(true),
+                manifest_url: Some("https://203.0.113.91/release-manifest.json".to_owned()),
+                ..UpdateConfigPatch::default()
+            },
+            RbacScope::Admin,
+        )
+        .await,
+        "enable package_manager background check",
+    );
+    for _ in 0..40 {
+        if pkg_updater.snapshot().candidate.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(pkg_updater.snapshot().candidate.is_some());
+    assert!(
+        pkg_updater.snapshot().downloaded.is_none(),
+        "package_manager channel must not stage standalone artifacts"
+    );
+    pkg_updater.stop_background_task();
+
+    // 2. Standalone installs automatically download and verify the artifact in the background.
+    let standalone_updater = bt_app::ReleaseUpdater::new(
+        Arc::clone(&cli_tr) as Arc<dyn NetTransport>,
+        client_tls.clone(),
+        Arc::clone(&state) as Arc<dyn StateStore>,
+        data_dir.clone(),
+        UpdateConfig::default(),
+        None,
+        shutdown_rx.clone(),
+    );
+    standalone_updater.set_pinned_pubkey_hex(Some(pubkey_hex.clone()));
+    standalone_updater.set_current_version("0.3.3");
+    standalone_updater.set_target_triple("x86_64-pc-windows-msvc");
+    standalone_updater.set_install_environment(bt_app::InstallEnvironment {
+        install_method: "standalone",
+        package_manager_hint: None,
+    });
+    standalone_updater.set_background_interval_override(Some(Duration::from_millis(20)));
+    let _ = must(
+        bt_api::UpdateService::update_config(
+            &*standalone_updater,
+            UpdateConfigPatch {
+                auto_check_enabled: Some(true),
+                manifest_url: Some("https://203.0.113.91/release-manifest.json".to_owned()),
+                ..UpdateConfigPatch::default()
+            },
+            RbacScope::Admin,
+        )
+        .await,
+        "enable standalone background staging",
+    );
+    for _ in 0..50 {
+        if standalone_updater.snapshot().downloaded.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let staged_snap = standalone_updater.snapshot();
+    let dl = staged_snap
+        .downloaded
+        .unwrap_or_else(|| panic!("expected background-staged verified artifact"));
+    assert!(dl.verified);
+    assert_eq!(dl.version, "0.9.0");
+    assert_eq!(dl.filename, "Diskrete_0.9.0_x64-setup.exe");
+    assert_eq!(
+        must(std::fs::read(&dl.downloaded_path), "read staged exe"),
+        exe_payload
+    );
+    standalone_updater.stop_background_task();
+
+    // 3. A fresh updater instance checking against the same data_dir detects the pre-staged artifact.
+    let fresh_updater = bt_app::ReleaseUpdater::new(
+        Arc::new(harness.transport(
+            CompartmentPolicy::Clearnet {
+                dns_policy: DnsPolicy::InterfaceDnsOnly,
+            },
+            "cli",
+            client_tls.clone(),
+        )) as Arc<dyn NetTransport>,
+        client_tls,
+        state as Arc<dyn StateStore>,
+        data_dir,
+        UpdateConfig {
+            auto_check_enabled: false,
+            check_interval_hours: 24,
+            manifest_url: Some("https://203.0.113.91/release-manifest.json".to_owned()),
+        },
+        None,
+        shutdown_rx,
+    );
+    fresh_updater.set_pinned_pubkey_hex(Some(pubkey_hex));
+    fresh_updater.set_current_version("0.3.3");
+    fresh_updater.set_target_triple("x86_64-pc-windows-msvc");
+    fresh_updater.set_install_environment(bt_app::InstallEnvironment {
+        install_method: "standalone",
+        package_manager_hint: None,
+    });
+    let checked = must(
+        bt_api::UpdateService::check_now(&*fresh_updater).await,
+        "check_now with pre-staged artifact",
+    );
+    let prestaged = checked
+        .downloaded
+        .unwrap_or_else(|| panic!("expected check_now to detect already-verified artifact"));
+    assert!(prestaged.verified);
+    assert!(prestaged.already_downloaded);
+    assert_eq!(prestaged.filename, "Diskrete_0.9.0_x64-setup.exe");
+
+    let _ = shutdown_tx.send(true);
+    srv_task.abort();
+}

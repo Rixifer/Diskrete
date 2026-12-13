@@ -1,0 +1,311 @@
+/* Diskrete Engraved Obsidian & Antique Gold — Design Tokens
+ * Shared across all views and waves. Do not edit inside parallel --targeted waves.
+ */
+
+:root {
+  color-scheme: dark;
+  --color-scheme: dark;
+
+  /* Core OLED Obsidian & Dark Glass Surfaces */
+  --bg: #050506;
+  --sidebar-bg: #08080a;
+  --surface: #0b0b0d;
+  --surface-1: #101014;
+  --surface-2: #16161c;
+  --surface-3: #1e1e26;
+  --surface-inset: #070709;
+
+  /* Typography Ink */
+  --text: #ede5d4;
+  --text-strong: #f6efe0;
+  --muted: #98938a;
+  --muted-soft: #6f6a61;
+  --brand-ink-hi: #fbf6ea;
+  --brand-ink-base: #ede5d4;
+  --brand-ink-lo: #c9beaa;
+  --brand-sheen-peak: #fff9eb;
+
+  /* Flagship Antique Gold Accent */
+  --accent: #c8a862;
+  --accent-rgb: 200, 168, 98;
+  --accent-strong: #9f8040;
+  --accent-bright: #e5cb89;
+  --accent-deep: #7d622c;
+  --accent-ink: #0b0a09;
+  --accent-soft: rgba(200, 168, 98, 0.14);
+  --accent-glow: rgba(200, 168, 98, 0.24);
+  --cta-gold-bg: linear-gradient(90deg, #7d622c 0%, #c8a862 52%, #e5cb89 100%);
+
+  /* Semantic & Atmospheric Ink */
+  --crimson: #c82232;
+  --crimson-text: #e55866;
+  --crimson-soft: rgba(200, 34, 50, 0.14);
+  --slate: #547a92;
+  --slate-text: #7fa7bf;
+  --slate-soft: rgba(84, 122, 146, 0.16);
+  --ok: #4ec493;
+  --warn: #e0b458;
+  --danger: #e55866;
+
+  /* Specular Rims & Hairlines */
+  --border: rgba(200, 168, 98, 0.14);
+  --border-strong: rgba(218, 192, 130, 0.26);
+  --rim-gold: rgba(200, 168, 98, 0.16);
+  --rim-gold-top: rgba(218, 192, 130, 0.30);
+  --rim-gold-active: rgba(200, 168, 98, 0.48);
+  --rim-specular: rgba(229, 203, 137, 0.14);
+
+  /* Radii */
+  --radius-card: 22px;
+  --radius-card-sm: 16px;
+  --radius-control: 12px;
+  --radius-pill: 9999px;
+
+  /* OLED-Safe Tight Contact Shadows (< 20px blur to avoid sRGB banding) */
+  --shadow-tile: 0 1px 2px rgba(0, 0, 0, 0.44), 0 3px 6px -2px rgba(0, 0, 0, 0.36), inset 0 1px 0 var(--rim-specular);
+  --shadow-popover: 0 0 0 1px rgba(0, 0, 0, 0.62), 0 4px 10px -2px rgba(0, 0, 0, 0.66), inset 0 1px 0 var(--rim-specular);
+  --shadow-elevated: 0 0 0 1px rgba(0, 0, 0, 0.64), 0 2px 4px rgba(0, 0, 0, 0.52), 0 6px 10px -3px rgba(0, 0, 0, 0.54), inset 0 1px 0 var(--rim-specular);
+
+  /* Directional Top Washes & Normal-Blend Micro-Dither */
+  --surface-dither: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+  --glow-surface-top:
+    linear-gradient(
+      180deg,
+      rgba(var(--accent-rgb), 0.08) 0%,
+      rgba(var(--accent-rgb), 0.025) 14%,
+      rgba(var(--accent-rgb), 0) 32%
+    ),
+    linear-gradient(180deg, var(--surface-1) 0%, var(--surface) 100%);
+  /* Smooth Tri-Tone Atmospheric Gradients (Crimson -> Antique Gold -> Weathered Slate Blue) */
+  --tri-wash-canvas:
+    radial-gradient(58% 36% at 14% 0%, rgba(200, 34, 50, 0.11) 0%, rgba(200, 34, 50, 0.038) 42%, transparent 78%),
+    radial-gradient(54% 34% at 50% -4%, rgba(var(--accent-rgb), 0.10) 0%, rgba(var(--accent-rgb), 0.032) 48%, transparent 80%),
+    radial-gradient(58% 36% at 88% 0%, rgba(84, 122, 146, 0.12) 0%, rgba(84, 122, 146, 0.04) 44%, transparent 78%);
+  --tri-wash-hero:
+    radial-gradient(92% 76% at 10% 0%, rgba(200, 34, 50, 0.26) 0%, rgba(200, 34, 50, 0.11) 36%, rgba(200, 34, 50, 0.025) 66%, transparent 88%),
+    radial-gradient(78% 66% at 52% -4%, rgba(var(--accent-rgb), 0.22) 0%, rgba(var(--accent-rgb), 0.085) 42%, rgba(var(--accent-rgb), 0.018) 70%, transparent 90%),
+    radial-gradient(92% 76% at 92% 4%, rgba(84, 122, 146, 0.25) 0%, rgba(84, 122, 146, 0.10) 38%, rgba(84, 122, 146, 0.022) 68%, transparent 88%);
+  --tri-wash-hero-wide:
+    radial-gradient(64% 118% at 10% -8%, rgba(200, 34, 50, 0.24) 0%, rgba(200, 34, 50, 0.095) 40%, rgba(200, 34, 50, 0.02) 70%, transparent 90%),
+    radial-gradient(58% 108% at 49% -10%, rgba(var(--accent-rgb), 0.21) 0%, rgba(var(--accent-rgb), 0.078) 44%, rgba(var(--accent-rgb), 0.015) 72%, transparent 92%),
+    radial-gradient(66% 118% at 92% -6%, rgba(84, 122, 146, 0.24) 0%, rgba(84, 122, 146, 0.095) 40%, rgba(84, 122, 146, 0.02) 70%, transparent 90%);
+  --tri-wash-surface:
+    radial-gradient(50% 34% at 14% 0%, rgba(200, 34, 50, 0.085) 0%, rgba(200, 34, 50, 0.025) 46%, transparent 82%),
+    radial-gradient(54% 36% at 50% -2%, rgba(var(--accent-rgb), 0.095) 0%, rgba(var(--accent-rgb), 0.028) 48%, transparent 84%),
+    radial-gradient(50% 34% at 86% 0%, rgba(84, 122, 146, 0.09) 0%, rgba(84, 122, 146, 0.026) 46%, transparent 82%);
+  --glow-row-selected:
+    linear-gradient(
+      90deg,
+      rgba(var(--accent-rgb), 0.13) 0%,
+      rgba(var(--accent-rgb), 0.055) 28%,
+      rgba(var(--accent-rgb), 0) 72%
+    ),
+    var(--surface-1);
+  --glow-row-selected-hover:
+    linear-gradient(
+      90deg,
+      rgba(var(--accent-rgb), 0.16) 0%,
+      rgba(var(--accent-rgb), 0.075) 30%,
+      rgba(var(--accent-rgb), 0) 76%
+    ),
+    var(--surface-2);
+
+  /* Typography */
+  --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, Ubuntu, Cantarell, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --font-display: "Palatino Linotype", "Book Antiqua", Georgia, serif;
+
+  --scrollbar-thumb: #4b473f;
+  --scrollbar-track: transparent;
+}
+
+/* Alternate Workspace Themes */
+:root[data-theme="graphite"],
+.app-shell[data-theme="graphite"],
+.pair-intake-shell[data-theme="graphite"],
+[data-theme="graphite"] {
+  --bg: #141312;
+  --sidebar-bg: #191816;
+  --surface: #1e1c1a;
+  --surface-1: #252320;
+  --surface-2: #2d2a26;
+  --surface-3: #37332e;
+  --surface-inset: #100f0e;
+  --border: rgba(237, 229, 212, 0.10);
+  --border-strong: rgba(237, 229, 212, 0.18);
+  --text: #ede5d4;
+  --muted: #a69f92;
+}
+
+:root[data-theme="midnight"],
+.app-shell[data-theme="midnight"],
+.pair-intake-shell[data-theme="midnight"],
+[data-theme="midnight"] {
+  --bg: #0c111d;
+  --sidebar-bg: #101727;
+  --surface: #131c2e;
+  --surface-1: #182339;
+  --surface-2: #1f2d48;
+  --surface-3: #273859;
+  --surface-inset: #090d16;
+  --border: rgba(148, 184, 235, 0.14);
+  --border-strong: rgba(148, 184, 235, 0.24);
+  --text: #eef3fb;
+  --muted: #8fa3c2;
+  --brand-ink-hi: #f8fbff;
+  --brand-ink-base: #eef3fb;
+  --brand-ink-lo: #c1d0e8;
+}
+
+:root[data-theme="daylight"],
+.app-shell[data-theme="daylight"],
+.pair-intake-shell[data-theme="daylight"],
+[data-theme="daylight"] {
+  color-scheme: light;
+  --color-scheme: light;
+  --bg: #f6f4ef;
+  --sidebar-bg: #edeae2;
+  --surface: #ffffff;
+  --surface-1: #f8f6f1;
+  --surface-2: #efeae0;
+  --surface-3: #e3ddd0;
+  --surface-inset: #fbfaf7;
+  --border: rgba(28, 25, 23, 0.11);
+  --border-strong: rgba(28, 25, 23, 0.21);
+  --rim-gold: rgba(138, 106, 42, 0.22);
+  --rim-gold-top: rgba(138, 106, 42, 0.34);
+  --rim-gold-active: rgba(138, 106, 42, 0.56);
+  --rim-specular: rgba(255, 255, 255, 0.72);
+  --shadow-tile: 0 1px 2px rgba(15, 23, 42, 0.06), 0 3px 8px -2px rgba(15, 23, 42, 0.07), inset 0 1px 0 var(--rim-specular);
+  --shadow-popover: 0 0 0 1px rgba(15, 23, 42, 0.08), 0 6px 14px -3px rgba(15, 23, 42, 0.14), inset 0 1px 0 var(--rim-specular);
+  --shadow-elevated: 0 0 0 1px rgba(15, 23, 42, 0.08), 0 6px 14px -3px rgba(15, 23, 42, 0.12), inset 0 1px 0 var(--rim-specular);
+  --text: #171512;
+  --text-strong: #0d0c0a;
+  --muted: #5c574e;
+  --muted-soft: #787166;
+  --brand-ink-hi: #302b24;
+  --brand-ink-base: #171512;
+  --brand-ink-lo: #0b0a08;
+  --brand-sheen-peak: #ffffff;
+  --crimson-text: #b91c2c;
+  --slate-text: #2f5c78;
+  --ok: #047857;
+  --warn: #a16207;
+  --danger: #b91c2c;
+  --scrollbar-thumb: #9b9588;
+  --tri-wash-canvas:
+    radial-gradient(58% 36% at 14% 0%, rgba(185, 28, 44, 0.06) 0%, rgba(185, 28, 44, 0.02) 42%, transparent 78%),
+    radial-gradient(54% 34% at 50% -4%, rgba(var(--accent-rgb), 0.06) 0%, rgba(var(--accent-rgb), 0.02) 48%, transparent 80%),
+    radial-gradient(58% 36% at 88% 0%, rgba(47, 92, 120, 0.07) 0%, rgba(47, 92, 120, 0.022) 44%, transparent 78%);
+  --tri-wash-hero:
+    radial-gradient(92% 76% at 10% 0%, rgba(185, 28, 44, 0.11) 0%, rgba(185, 28, 44, 0.04) 40%, transparent 82%),
+    radial-gradient(78% 66% at 52% -4%, rgba(var(--accent-rgb), 0.10) 0%, rgba(var(--accent-rgb), 0.036) 44%, transparent 84%),
+    radial-gradient(92% 76% at 92% 4%, rgba(47, 92, 120, 0.12) 0%, rgba(47, 92, 120, 0.042) 42%, transparent 82%);
+  --tri-wash-hero-wide:
+    radial-gradient(64% 118% at 10% -8%, rgba(185, 28, 44, 0.10) 0%, rgba(185, 28, 44, 0.035) 42%, transparent 84%),
+    radial-gradient(58% 108% at 49% -10%, rgba(var(--accent-rgb), 0.09) 0%, rgba(var(--accent-rgb), 0.032) 46%, transparent 86%),
+    radial-gradient(66% 118% at 92% -6%, rgba(47, 92, 120, 0.11) 0%, rgba(47, 92, 120, 0.04) 42%, transparent 84%);
+  --tri-wash-surface:
+    radial-gradient(50% 34% at 14% 0%, rgba(185, 28, 44, 0.045) 0%, rgba(185, 28, 44, 0.012) 46%, transparent 82%),
+    radial-gradient(54% 36% at 50% -2%, rgba(var(--accent-rgb), 0.045) 0%, rgba(var(--accent-rgb), 0.012) 48%, transparent 84%),
+    radial-gradient(50% 34% at 86% 0%, rgba(47, 92, 120, 0.05) 0%, rgba(47, 92, 120, 0.014) 46%, transparent 82%);
+}
+
+/* Selectable Accents */
+:root[data-accent="gold"],
+.app-shell[data-accent="gold"],
+.pair-intake-shell[data-accent="gold"] {
+  --accent: #c8a862;
+  --accent-rgb: 200, 168, 98;
+  --accent-strong: #9f8040;
+  --accent-bright: #e5cb89;
+  --accent-deep: #7d622c;
+  --accent-ink: #0b0a09;
+  --accent-soft: rgba(200, 168, 98, 0.14);
+  --accent-glow: rgba(200, 168, 98, 0.24);
+  --cta-gold-bg: linear-gradient(90deg, #7d622c 0%, #c8a862 52%, #e5cb89 100%);
+}
+
+:root[data-accent="cyan"],
+.app-shell[data-accent="cyan"],
+.pair-intake-shell[data-accent="cyan"] {
+  --accent: #38bdf8;
+  --accent-rgb: 56, 189, 248;
+  --accent-strong: #0369a1;
+  --accent-bright: #7dd3fc;
+  --accent-deep: #075985;
+  --accent-ink: #06131c;
+  --accent-soft: rgba(56, 189, 248, 0.14);
+  --accent-glow: rgba(56, 189, 248, 0.24);
+  --cta-gold-bg: linear-gradient(90deg, #0369a1 0%, #38bdf8 100%);
+}
+
+:root[data-accent="emerald"],
+.app-shell[data-accent="emerald"],
+.pair-intake-shell[data-accent="emerald"] {
+  --accent: #34d399;
+  --accent-rgb: 52, 211, 153;
+  --accent-strong: #047857;
+  --accent-bright: #6ee7b7;
+  --accent-deep: #065f46;
+  --accent-ink: #051811;
+  --accent-soft: rgba(52, 211, 153, 0.14);
+  --accent-glow: rgba(52, 211, 153, 0.24);
+  --cta-gold-bg: linear-gradient(90deg, #047857 0%, #34d399 100%);
+}
+
+:root[data-accent="violet"],
+.app-shell[data-accent="violet"],
+.pair-intake-shell[data-accent="violet"] {
+  --accent: #a78bfa;
+  --accent-rgb: 167, 139, 250;
+  --accent-strong: #6d28d9;
+  --accent-bright: #c4b5fd;
+  --accent-deep: #5b21b6;
+  --accent-ink: #0f0a1d;
+  --accent-soft: rgba(167, 139, 250, 0.15);
+  --accent-glow: rgba(167, 139, 250, 0.24);
+  --cta-gold-bg: linear-gradient(90deg, #6d28d9 0%, #a78bfa 100%);
+}
+
+:root[data-accent="amber"],
+.app-shell[data-accent="amber"],
+.pair-intake-shell[data-accent="amber"] {
+  --accent: #fbbf24;
+  --accent-rgb: 251, 191, 36;
+  --accent-strong: #b45309;
+  --accent-bright: #fcd34d;
+  --accent-deep: #92400e;
+  --accent-ink: #171004;
+  --accent-soft: rgba(251, 191, 36, 0.14);
+  --accent-glow: rgba(251, 191, 36, 0.24);
+  --cta-gold-bg: linear-gradient(90deg, #b45309 0%, #fbbf24 100%);
+}
+
+:root[data-accent="rose"],
+.app-shell[data-accent="rose"],
+.pair-intake-shell[data-accent="rose"] {
+  --accent: #fb7185;
+  --accent-rgb: 251, 113, 133;
+  --accent-strong: #be123c;
+  --accent-bright: #fda4af;
+  --accent-deep: #9f1239;
+  --accent-ink: #1b060a;
+  --accent-soft: rgba(251, 113, 133, 0.14);
+  --accent-glow: rgba(251, 113, 133, 0.24);
+  --cta-gold-bg: linear-gradient(90deg, #be123c 0%, #fb7185 100%);
+}
+
+:root[data-theme="daylight"][data-accent="gold"],
+.app-shell[data-theme="daylight"][data-accent="gold"],
+.pair-intake-shell[data-theme="daylight"][data-accent="gold"],
+[data-theme="daylight"][data-accent="gold"] {
+  --accent: #8f6c27;
+  --accent-rgb: 143, 108, 39;
+  --accent-strong: #6e511b;
+  --accent-bright: #b88e3d;
+  --accent-ink: #ffffff;
+  --accent-soft: rgba(143, 108, 39, 0.12);
+  --accent-glow: rgba(143, 108, 39, 0.22);
+  --cta-gold-bg: linear-gradient(90deg, #74551d 0%, #a57e33 100%);
+}

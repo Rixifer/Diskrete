@@ -3145,6 +3145,301 @@ pub fn reveal_in_file_manager(canonical_path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Target location for applying a verified in-place desktop update.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InPlaceUpdateTarget {
+    #[cfg(windows)]
+    WindowsInnoInstallDir(String),
+    #[cfg(target_os = "linux")]
+    LinuxAppImagePath(PathBuf),
+    #[cfg(not(any(windows, target_os = "linux")))]
+    Unsupported,
+}
+
+#[cfg(windows)]
+fn sanitize_windows_inno_dir(dir: &Path) -> std::io::Result<String> {
+    let clean = sanitize_windows_reveal_path(dir, false)?;
+    if clean.bytes().any(|b| b == b'%') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "install directory contains '%' expansion characters",
+        ));
+    }
+    let trimmed = clean.trim_end_matches(['\\', '/']);
+    let bytes = trimmed.as_bytes();
+    // Require a non-root local drive directory (at least `C:\x`, never bare `C:`).
+    if bytes.len() <= 2
+        || bytes.get(1) != Some(&b':')
+        || !matches!(bytes.get(2), Some(b'\\' | b'/'))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "install directory cannot be a bare drive root",
+        ));
+    }
+    let normalized = trimmed.replace('/', "\\").to_ascii_lowercase();
+    if normalized.contains("\\windowsapps\\") || normalized.ends_with("\\windowsapps") {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "store-managed WindowsApps installs cannot be updated in place",
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+#[cfg(target_os = "linux")]
+fn validate_linux_appimage_target(raw_path: &Path) -> std::io::Result<PathBuf> {
+    let raw = raw_path.to_str().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "APPIMAGE path must be valid UTF-8",
+        )
+    })?;
+    if raw.is_empty()
+        || !raw_path.is_absolute()
+        || raw_path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        || raw
+            .bytes()
+            .any(|b| b == 0 || b == b'\r' || b == b'\n' || b < 0x20 || b == 0x7f)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "APPIMAGE path must be an absolute path without traversal or control characters",
+        ));
+    }
+    let meta = std::fs::symlink_metadata(raw_path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "APPIMAGE target must be a regular non-symlink file",
+        ));
+    }
+    let Some(parent) = raw_path.parent() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "APPIMAGE path missing parent directory",
+        ));
+    };
+    let parent_meta = std::fs::symlink_metadata(parent)?;
+    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "APPIMAGE parent must be a real directory",
+        ));
+    }
+    Ok(raw_path.to_path_buf())
+}
+
+/// Resolves the host's in-place update destination if the current installation channel supports it.
+pub fn resolve_in_place_update_target() -> std::io::Result<InPlaceUpdateTarget> {
+    #[cfg(windows)]
+    {
+        let exe = std::env::current_exe()?;
+        let parent = exe.parent().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "current executable has no parent directory",
+            )
+        })?;
+        let clean_dir = sanitize_windows_inno_dir(parent)?;
+        if !Path::new(&clean_dir).is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "resolved install directory does not exist",
+            ));
+        }
+        Ok(InPlaceUpdateTarget::WindowsInnoInstallDir(clean_dir))
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let raw = std::env::var_os("APPIMAGE").ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "in-place Linux update requires running from an AppImage",
+            )
+        })?;
+        if raw.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "APPIMAGE environment variable is empty",
+            ));
+        }
+        let path = validate_linux_appimage_target(Path::new(&raw))?;
+        Ok(InPlaceUpdateTarget::LinuxAppImagePath(path))
+    }
+
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "in-place update apply is unsupported on this platform",
+        ))
+    }
+}
+
+/// Returns `true` if the current host process supports one-click in-place update application.
+#[must_use]
+pub fn supports_in_place_update_apply() -> bool {
+    resolve_in_place_update_target().is_ok()
+}
+
+#[cfg(target_os = "linux")]
+struct TempFileCleanupGuard(Option<PathBuf>);
+
+#[cfg(target_os = "linux")]
+impl TempFileCleanupGuard {
+    fn defuse(&mut self) {
+        self.0 = None;
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for TempFileCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.0 {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// Applies an already-verified update artifact in place and spawns the updated app without a shell.
+pub fn apply_verified_in_place_update(
+    verified_artifact: &Path,
+    target: &InPlaceUpdateTarget,
+) -> std::io::Result<()> {
+    let art_meta = std::fs::symlink_metadata(verified_artifact)?;
+    if art_meta.file_type().is_symlink() || !art_meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "verified update artifact must be a regular non-symlink file",
+        ));
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        use std::process::Stdio;
+
+        let InPlaceUpdateTarget::WindowsInnoInstallDir(install_dir) = target;
+        let clean_exe = sanitize_windows_reveal_path(verified_artifact, true)?;
+        if clean_exe.bytes().any(|b| b == b'%') {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "installer path contains '%' expansion characters",
+            ));
+        }
+        if !clean_exe.to_ascii_lowercase().ends_with(".exe") {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Windows in-place update artifact must be an .exe installer",
+            ));
+        }
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        let mut cmd = std::process::Command::new(&clean_exe);
+        cmd.arg("/VERYSILENT")
+            .arg("/SUPPRESSMSGBOXES")
+            .arg("/NORESTART")
+            .arg("/SP-")
+            .arg("/CLOSEAPPLICATIONS")
+            .raw_arg(format!("/DIR=\"{install_dir}\""))
+            .arg("/LAUNCHAFTER=1")
+            .creation_flags(CREATE_NEW_PROCESS_GROUP)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let _child = cmd.spawn()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::fs::OpenOptionsExt as _;
+        use std::process::Stdio;
+
+        let InPlaceUpdateTarget::LinuxAppImagePath(appimage_path) = target;
+        let valid_ext = verified_artifact
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.to_ascii_lowercase().ends_with(".appimage"));
+        if !valid_ext {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Linux in-place update artifact must be an .AppImage",
+            ));
+        }
+        let validated_target = validate_linux_appimage_target(appimage_path)?;
+        let parent = validated_target.parent().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "AppImage target missing parent directory",
+            )
+        })?;
+        let mut src = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(OPEN_NOFOLLOW_NONBLOCK)
+            .open(verified_artifact)?;
+        let opened_meta = src.metadata()?;
+        if !opened_meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "verified update artifact must be a regular file",
+            ));
+        }
+
+        let tmp_name = format!(".diskrete-update-{}.tmp", std::process::id());
+        let tmp_path = parent.join(tmp_name);
+        let _ = std::fs::remove_file(&tmp_path);
+        let mut guard = TempFileCleanupGuard(Some(tmp_path.clone()));
+        let mut dst = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o755)
+            .open(&tmp_path)?;
+
+        let mut buf = [0_u8; 64 * 1024];
+        loop {
+            let n = src.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            if let Some(slice) = buf.get(..n) {
+                dst.write_all(slice)?;
+            }
+        }
+        dst.flush()?;
+        dst.sync_all()?;
+        drop(dst);
+        drop(src);
+
+        std::fs::rename(&tmp_path, &validated_target)?;
+        guard.defuse();
+
+        let _child = std::process::Command::new(&validated_target)
+            .env_remove("APPIMAGE")
+            .env_remove("APPDIR")
+            .env_remove("ARGV0")
+            .env_remove("OWD")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        Ok(())
+    }
+
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = target;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "in-place update apply is unsupported on this platform",
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4040,6 +4335,61 @@ mod tests {
         );
         assert!(resolve_unix_reveal_dir(Path::new("relative/dir"), false).is_err());
         assert!(resolve_unix_reveal_dir(Path::new("/tmp/bad\npath"), false).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_inno_dir_sanitizer_accepts_spaced_install_dir_and_rejects_unsafe_paths() {
+        assert_eq!(
+            sanitize_windows_inno_dir(Path::new(
+                r"\\?\C:\Users\Josh\AppData\Local\Programs\Diskrete\"
+            ))
+            .ok()
+            .as_deref(),
+            Some(r"C:\Users\Josh\AppData\Local\Programs\Diskrete")
+        );
+        assert_eq!(
+            sanitize_windows_inno_dir(Path::new(r"C:\Program Files\Diskrete App"))
+                .ok()
+                .as_deref(),
+            Some(r"C:\Program Files\Diskrete App")
+        );
+        for bad in [
+            r"C:\",
+            r"\\?\C:\",
+            r"\\?\UNC\attacker\share\Diskrete",
+            r"\\attacker\share\Diskrete",
+            r#"C:\Users\bad"dir\Diskrete"#,
+            r"C:\Users\%APPDATA%\Diskrete",
+            r"C:\Program Files\WindowsApps\org.diskrete.desktop_0.3.3.0_x64",
+        ] {
+            assert!(
+                sanitize_windows_inno_dir(Path::new(bad)).is_err(),
+                "must reject unsafe Inno install dir '{bad}'"
+            );
+        }
+    }
+
+    #[cfg(all(not(miri), target_os = "linux"))]
+    #[test]
+    fn linux_appimage_target_validation_accepts_regular_file_and_rejects_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let base = confined_scratch_dir("appimage-target");
+        let appimage = base.join("Diskrete_0.3.3_amd64.AppImage");
+        std::fs::write(&appimage, b"appimage-bytes").unwrap_or_else(|e| panic!("write: {e}"));
+        assert_eq!(
+            validate_linux_appimage_target(&appimage).ok().as_deref(),
+            Some(appimage.as_path())
+        );
+
+        let link = base.join("link.AppImage");
+        symlink(&appimage, &link).unwrap_or_else(|e| panic!("symlink: {e}"));
+        assert!(validate_linux_appimage_target(&link).is_err());
+        assert!(validate_linux_appimage_target(Path::new("relative.AppImage")).is_err());
+        assert!(validate_linux_appimage_target(Path::new("/tmp/../etc/bad.AppImage")).is_err());
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

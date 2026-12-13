@@ -1,4 +1,5 @@
 import React, { useEffect, useId, useState } from "react";
+import "../styles/first-run-wizard.css";
 import type { RbacCapabilities } from "../security/rbac";
 import { cloneSettings } from "../state/settingsStore";
 import type { ControlTransport } from "../transport/ControlTransport";
@@ -25,10 +26,22 @@ export interface FirstRunWizardProps {
   onDismiss: () => void;
 }
 
-const STEP_META: Array<{ id: 1 | 2 | 3; label: string }> = [
-  { id: 1, label: "Network Route" },
-  { id: 2, label: "Privacy & Obfuscation" },
-  { id: 3, label: "Folders & Self-Test" },
+const STEP_META: Array<{ id: 1 | 2 | 3; label: string; subtitle: string }> = [
+  {
+    id: 1,
+    label: "Network Route",
+    subtitle: "Select how Diskrete routes torrent and tracker traffic.",
+  },
+  {
+    id: 2,
+    label: "Privacy & Obfuscation",
+    subtitle: "Tune peer fingerprint stealth, obfuscation, and private-swarm lockdown.",
+  },
+  {
+    id: 3,
+    label: "Folders & Self-Test",
+    subtitle: "Choose download confinement folders and verify your privacy posture.",
+  },
 ];
 
 const ROUTE_OPTIONS: Array<{
@@ -71,6 +84,65 @@ function summarizeDraftRoute(draft: AppSettings): string {
   }
 }
 
+function formatDnsLabel(policy: DnsPolicyMode): string {
+  switch (policy) {
+    case "interface_dns_only":
+      return "Tunnel DNS Only";
+    case "bound_doh":
+      return "Encrypted DoH";
+    case "bound_dot":
+      return "Encrypted DoT";
+    case "proxy_remote_only":
+      return "Proxy Remote DNS";
+  }
+}
+
+function renderRouteIcon(mode: CompartmentMode): React.ReactNode {
+  switch (mode) {
+    case "vpn_interface":
+      return (
+        <svg viewBox="0 0 16 16" width="15" height="15" fill="none" aria-hidden="true">
+          <path
+            d="M8 1.75L3 3.75v4.1c0 3.05 2.13 5.58 5 6.4 2.87-.82 5-3.35 5-6.4v-4.1L8 1.75z"
+            stroke="currentColor"
+            strokeWidth="1.35"
+            strokeLinejoin="round"
+          />
+          <path
+            d="M6.1 8.1l1.3 1.3 2.6-2.7"
+            stroke="currentColor"
+            strokeWidth="1.35"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </svg>
+      );
+    case "socks5_proxy":
+      return (
+        <svg viewBox="0 0 16 16" width="15" height="15" fill="none" aria-hidden="true">
+          <circle cx="8" cy="8" r="5.5" stroke="currentColor" strokeWidth="1.3" />
+          <ellipse cx="8" cy="8" rx="2.6" ry="5.5" stroke="currentColor" strokeWidth="1.2" />
+          <path d="M2.8 8h10.4" stroke="currentColor" strokeWidth="1.2" />
+        </svg>
+      );
+    case "clearnet":
+      return (
+        <svg viewBox="0 0 16 16" width="15" height="15" fill="none" aria-hidden="true">
+          <path
+            d="M8 2.3L14 13H2L8 2.3z"
+            stroke="currentColor"
+            strokeWidth="1.3"
+            strokeLinejoin="round"
+          />
+          <path d="M8 6.4v3.1" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" />
+          <circle cx="8" cy="11.3" r="0.7" fill="currentColor" />
+        </svg>
+      );
+    case "i2p_sam":
+      return null;
+  }
+}
+
 export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
   open,
   initialSettings,
@@ -87,6 +159,7 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
   const [dirtyInWizard, setDirtyInWizard] = useState(false);
   const [newRoot, setNewRoot] = useState("");
   const [saving, setSaving] = useState(false);
+  const [testingLeak, setTestingLeak] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [leakReport, setLeakReport] = useState<LeakSelfTestReport | null>(null);
   const titleId = useId();
@@ -147,8 +220,15 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
 
   const handleTriggerWizardLeakTest = async () => {
     setErrorMsg(null);
-    const rep = await onRunLeakTest(draft);
-    setLeakReport(rep);
+    setTestingLeak(true);
+    try {
+      const rep = await onRunLeakTest(draft);
+      setLeakReport(rep);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Leak self-test failed");
+    } finally {
+      setTestingLeak(false);
+    }
   };
 
   const handlePickDefaultFolder = async () => {
@@ -232,7 +312,11 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
     }
   };
 
-  const currentStepTitle = STEP_META.find((s) => s.id === step)?.label ?? "";
+  const currentStepMeta = STEP_META.find((s) => s.id === step) ?? {
+    id: 1,
+    label: "Network Route",
+    subtitle: "Select how Diskrete routes torrent and tracker traffic.",
+  };
 
   const renderDnsSelect = () => (
     <label className="field-label">
@@ -262,39 +346,44 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
       open={open}
       labelledBy={titleId}
       onClose={onDismiss}
-      cardClassName="modal-card modal-wizard-b"
+      cardClassName="modal-card modal-wizard-b first-run-wizard-dialog"
       cardTestId="first-run-wizard"
     >
-      <div className="wizard-progress-bars" role="navigation" aria-label="Wizard progress">
-        {STEP_META.map((item) => (
-          <button
-            key={item.id}
-            type="button"
-            className={`wizard-progress-seg ${
-              step === item.id ? "is-active" : step > item.id ? "is-completed" : ""
-            }`}
-            aria-label={`${item.id}. ${item.label}`}
-            aria-current={step === item.id ? "step" : undefined}
-            onClick={() => setStep(item.id)}
-          >
-            <span className="wizard-progress-track" aria-hidden="true" />
+      <header className="wizard-hero-header">
+        <nav className="wizard-progress-bars" aria-label="Wizard progress">
+          {STEP_META.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              className={`wizard-progress-seg ${
+                step === item.id ? "is-active" : step > item.id ? "is-completed" : ""
+              }`}
+              aria-label={`${item.id}. ${item.label}`}
+              aria-current={step === item.id ? "step" : undefined}
+              onClick={() => setStep(item.id)}
+            >
+              <span className="wizard-progress-track" aria-hidden="true">
+                <span className="wizard-progress-fill" />
+              </span>
+            </button>
+          ))}
+        </nav>
+
+        <div className="wizard-b-header">
+          <div className="wizard-header-copy">
+            <span className="wizard-eyebrow tabular-nums">
+              Step {step} of 3 · {currentStepMeta.label}
+            </span>
+            <h2 id={titleId}>Privacy &amp; Network Setup</h2>
+            <p className="wizard-b-sub">{currentStepMeta.subtitle}</p>
+          </div>
+          <button type="button" className="btn-xs wizard-skip-btn" onClick={onDismiss}>
+            Skip for Now
           </button>
-        ))}
-      </div>
-
-      <div className="wizard-b-header">
-        <div>
-          <h2 id={titleId}>Privacy &amp; Network Setup</h2>
-          <p className="wizard-b-sub">
-            Step {step} of 3 · {currentStepTitle}
-          </p>
         </div>
-        <button type="button" className="btn-xs btn-ghost wizard-skip-btn" onClick={onDismiss}>
-          Skip for Now
-        </button>
-      </div>
+      </header>
 
-      <div className="modal-body">
+      <div className="modal-body wizard-scroll-body">
         {!capabilities.canManageAdminSettings && (
           <div className="warn-banner">
             You&apos;re signed in with restricted access. Network route settings require Admin access;
@@ -309,7 +398,7 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
             aria-label="Network Route"
             data-testid="wizard-step-1"
           >
-            {ROUTE_OPTIONS.map((opt) => {
+            {ROUTE_OPTIONS.map((opt, idx) => {
               const selected = draft.compartmentMode === opt.mode;
               const isDetectHealthy = Boolean(bestVpn);
               const needsRecommendedApply =
@@ -319,7 +408,10 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
               return (
                 <div
                   key={opt.mode}
-                  className={`wizard-option-card ${selected ? "is-selected" : ""}`}
+                  style={{ "--stagger-index": idx } as React.CSSProperties}
+                  className={`wizard-option-card wizard-stagger-card ${
+                    selected ? "is-selected" : ""
+                  } ${opt.mode === "clearnet" ? "is-exposed-option" : ""}`}
                 >
                   <label className="wizard-opt-head">
                     <span className="wizard-opt-left">
@@ -332,6 +424,9 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
                         className="wizard-radio-input"
                       />
                       <span className="wizard-radio-circle" aria-hidden="true" />
+                      <span className="wizard-opt-icon" aria-hidden="true">
+                        {renderRouteIcon(opt.mode)}
+                      </span>
                       <span className="wizard-opt-copy">
                         <span className="wizard-opt-title">{opt.title}</span>
                         <span className="wizard-opt-sub">{opt.subtitle}</span>
@@ -357,10 +452,11 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
                             data-testid="wizard-auto-detect-card"
                           >
                             <span className="wizard-detect-text">
+                              <span className="wizard-detect-dot" aria-hidden="true" />
                               {bestVpn ? (
-                                <>
+                                <span>
                                   Detected adapter: <code>{bestVpn.name}</code>
-                                </>
+                                </span>
                               ) : detectedInterfaces.length > 0 ? (
                                 `Found ${detectedInterfaces.length} adapter(s); none identified as a VPN tunnel.`
                               ) : (
@@ -394,11 +490,15 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
                               <span>VPN Interface Name</span>
                               <input
                                 type="text"
+                                className="wizard-mono-input"
                                 aria-label="VPN Interface Name"
                                 list={detectedInterfaces.length > 0 ? adapterListId : undefined}
                                 value={draft.vpnInterfaceName}
                                 onChange={(e) => updateField("vpnInterfaceName", e.target.value)}
                                 placeholder="wg-vpn0"
+                                autoCorrect="off"
+                                autoCapitalize="none"
+                                spellCheck={false}
                               />
                               {detectedInterfaces.length > 0 && (
                                 <datalist id={adapterListId}>
@@ -449,14 +549,19 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
                               <span>SOCKS5 Host</span>
                               <input
                                 type="text"
+                                className="wizard-mono-input"
                                 value={draft.socks5Host}
                                 onChange={(e) => updateField("socks5Host", e.target.value)}
+                                autoCorrect="off"
+                                autoCapitalize="none"
+                                spellCheck={false}
                               />
                             </label>
                             <label className="field-label">
                               <span>SOCKS5 Port</span>
                               <input
                                 type="number"
+                                className="tabular-nums"
                                 value={draft.socks5Port}
                                 onChange={(e) =>
                                   updateField("socks5Port", Number(e.target.value) || 0)
@@ -487,8 +592,12 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
                             <span>I2P Bridge Address</span>
                             <input
                               type="text"
+                              className="wizard-mono-input"
                               value={draft.i2pSamEndpoint}
                               onChange={(e) => updateField("i2pSamEndpoint", e.target.value)}
+                              autoCorrect="off"
+                              autoCapitalize="none"
+                              spellCheck={false}
                             />
                           </label>
                           {renderDnsSelect()}
@@ -519,7 +628,10 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
 
         {step === 2 && (
           <div className="wizard-panel" data-testid="wizard-step-2">
-            <label className="wizard-toggle-card">
+            <label
+              className="wizard-toggle-card wizard-stagger-card"
+              style={{ "--stagger-index": 0 } as React.CSSProperties}
+            >
               <span className="wizard-toggle-copy">
                 <span className="wizard-toggle-title-row">
                   <span className="wizard-opt-title">Stealth Fingerprint Mode</span>
@@ -542,7 +654,10 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
               />
             </label>
 
-            <div className="wizard-section-card">
+            <div
+              className="wizard-section-card wizard-stagger-card"
+              style={{ "--stagger-index": 1 } as React.CSSProperties}
+            >
               <label className="field-label">
                 <span className="field-label-head">
                   <span>Peer Traffic Obfuscation (MSE/PE)</span>
@@ -566,7 +681,10 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
               </label>
             </div>
 
-            <label className="wizard-toggle-card">
+            <label
+              className="wizard-toggle-card wizard-stagger-card"
+              style={{ "--stagger-index": 2 } as React.CSSProperties}
+            >
               <span className="wizard-toggle-copy">
                 <span className="wizard-toggle-title-row">
                   <span className="wizard-opt-title">Private-Torrent Lockdown</span>
@@ -592,15 +710,22 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
 
         {step === 3 && (
           <div className="wizard-panel" data-testid="wizard-step-3">
-            <div className="wizard-section-card">
+            <div
+              className="wizard-section-card wizard-stagger-card"
+              style={{ "--stagger-index": 0 } as React.CSSProperties}
+            >
               <label className="field-label">
                 <span>Default Save Path</span>
                 <div className="inline-add-row">
                   <input
                     type="text"
+                    className="wizard-mono-input"
                     aria-label="Default Save Path"
                     value={draft.defaultSavePath}
                     onChange={(e) => updateField("defaultSavePath", e.target.value)}
+                    autoCorrect="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
                   />
                   {transport.pickDirectory && (
                     <button
@@ -638,10 +763,14 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
                   <div className="inline-add-row">
                     <input
                       type="text"
+                      className="wizard-mono-input"
                       aria-label="New Approved Save Root"
                       placeholder="/media/anime"
                       value={newRoot}
                       onChange={(e) => setNewRoot(e.target.value)}
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
                     />
                     <button type="button" className="btn-compact" onClick={handleAddRoot}>
                       Add Folder
@@ -664,7 +793,10 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
               </div>
             </div>
 
-            <div className="wizard-section-card wizard-selftest-box">
+            <div
+              className="wizard-section-card wizard-selftest-box wizard-stagger-card"
+              style={{ "--stagger-index": 1 } as React.CSSProperties}
+            >
               <div className="wizard-selftest-head">
                 <div>
                   <div className="wizard-opt-title">Verify Privacy Setup Before Downloading</div>
@@ -673,12 +805,51 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
                 <button
                   type="button"
                   className="btn-compact"
+                  disabled={testingLeak}
                   onClick={() => void handleTriggerWizardLeakTest()}
                   data-testid="wizard-run-leak-test-btn"
                 >
-                  Run Leak Self-Test
+                  {testingLeak ? "Testing..." : "Run Leak Self-Test"}
                 </button>
               </div>
+
+              <div className="wizard-summary-grid">
+                <div className="wizard-summary-tile">
+                  <span className="wizard-summary-k">Kill-Switch</span>
+                  <span
+                    className={`wizard-summary-v ${
+                      draft.compartmentMode === "clearnet" || !draft.strictKillSwitch
+                        ? "is-warn"
+                        : "is-ok"
+                    }`}
+                  >
+                    {draft.compartmentMode === "vpn_interface"
+                      ? draft.strictKillSwitch
+                        ? "Fail-closed ON"
+                        : "Disabled"
+                      : draft.compartmentMode === "socks5_proxy"
+                        ? "Proxy bounded"
+                        : "Off (Exposed)"}
+                  </span>
+                </div>
+                <div className="wizard-summary-tile">
+                  <span className="wizard-summary-k">DNS Policy</span>
+                  <span className="wizard-summary-v">{formatDnsLabel(draft.dnsPolicy)}</span>
+                </div>
+                <div className="wizard-summary-tile">
+                  <span className="wizard-summary-k">Stealth Mode</span>
+                  <span className="wizard-summary-v">
+                    {draft.stealthMode ? "Active" : "Standard"}
+                  </span>
+                </div>
+                <div className="wizard-summary-tile">
+                  <span className="wizard-summary-k">Private Lockdown</span>
+                  <span className="wizard-summary-v">
+                    {draft.bep27PrivateLockdown ? "Enforced" : "Relaxed"}
+                  </span>
+                </div>
+              </div>
+
               {leakReport && (
                 <div className="wizard-leak-result" data-testid="wizard-leak-result">
                   <span

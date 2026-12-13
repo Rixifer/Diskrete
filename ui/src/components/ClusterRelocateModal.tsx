@@ -1,3 +1,4 @@
+import "../styles/cluster-relocate.css";
 import React, { useEffect, useId, useRef, useState } from "react";
 import { revealAndEscapeBidi } from "../security/filenameSafety";
 import type { RbacCapabilities } from "../security/rbac";
@@ -84,7 +85,11 @@ export const ClusterRelocateModal: React.FC<ClusterRelocateModalProps> = ({
     setResult(null);
   }, [open, torrent.id]);
 
-  const siblingCount = cluster?.linked_siblings.length ?? 0;
+  const siblings = cluster?.linked_siblings ?? [];
+  const siblingCount = siblings.length;
+  const totalMembers = siblingCount + 1;
+  const sharedFileCount = cluster?.shared_files.length ?? 0;
+  const sharedBytes = cluster?.total_shared_bytes ?? 0;
   const safeTorrentName = revealAndEscapeBidi(torrent.name);
   const safeSavePath = revealAndEscapeBidi(torrent.save_path);
 
@@ -139,27 +144,45 @@ export const ClusterRelocateModal: React.FC<ClusterRelocateModalProps> = ({
   };
 
   const describedByIds = [destHelpId, destError ? destErrId : null].filter(Boolean).join(" ");
+  const normalizedDest = dest.trim();
 
   return (
     <ModalDialog
       open={open}
       labelledBy={titleId}
       onClose={onClose}
-      cardClassName="modal-card modal-wide"
+      cardClassName="modal-card modal-wide cluster-relocate-modal"
       cardTestId="cluster-relocate-modal"
     >
       <div className="modal-header">
         <div>
+          <span className="cluster-relocate-eyebrow">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path
+                d="M2 4.5C2 3.67 2.67 3 3.5 3H6.4L7.7 4.5H12.5C13.33 4.5 14 5.17 14 6V11.5C14 12.33 13.33 13 12.5 13H3.5C2.67 13 2 12.33 2 11.5V4.5Z"
+                stroke="currentColor"
+                strokeWidth="1.35"
+              />
+              <path
+                d="M6.2 9H10.2M8.7 7.3L10.4 9L8.7 10.7"
+                stroke="currentColor"
+                strokeWidth="1.35"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+            Linked Cluster Operation
+          </span>
           <h1 id={titleId} className="modal-title">
             Relocate Torrent Cluster
           </h1>
-          <p className="muted-text">
+          <p className="modal-subtitle">
             Moves all linked sibling torrents atomically to an approved folder while preserving hardlinks.
           </p>
         </div>
         <button
           type="button"
-          className="btn-xs btn-ghost"
+          className="modal-close-btn"
           onClick={onClose}
           aria-label="Close Relocate Cluster"
         >
@@ -167,55 +190,161 @@ export const ClusterRelocateModal: React.FC<ClusterRelocateModalProps> = ({
         </button>
       </div>
 
-      <div className="modal-body">
+      <div className="modal-body cluster-relocate-body">
         {!capabilities.canManageAutomation ? (
-          <div role="alert" className="error-banner" data-testid="cluster-relocate-rbac-denied">
-            Cluster relocation requires Desktop UI or Admin access.
-          </div>
-        ) : (
           <>
-            <div className="create-result-card" data-testid="cluster-relocate-summary">
-              <div className="kv-row">
-                <span className="kv-key">Target Torrent</span>
-                <span className="kv-val" dir="ltr">
-                  #{torrent.id} · {safeTorrentName.safeDisplayName}
-                  {safeTorrentName.bidiMarkers.length > 0 && (
-                    <span className="badge badge-danger">BiDi</span>
-                  )}
-                </span>
-              </div>
-              <div className="kv-row">
-                <span className="kv-key">Current Save Folder</span>
-                <code className="kv-val mono-wrap" dir="ltr">
-                  {safeSavePath.safeDisplayName}
-                </code>
-              </div>
-              <div className="kv-row">
-                <span className="kv-key">Cluster Members</span>
-                <span className="kv-val">
-                  {siblingCount + 1} torrent{siblingCount === 0 ? "" : "s"} ({siblingCount} linked
-                  sibling{siblingCount === 1 ? "" : "s"})
-                </span>
+            <div role="alert" className="error-banner" data-testid="cluster-relocate-rbac-denied">
+              Cluster relocation requires Desktop UI or Admin access.
+            </div>
+            <div className="modal-footer cluster-relocate-footer">
+              <div className="cluster-footer-actions">
+                <button type="button" className="cluster-relocate-cancel" onClick={onClose}>
+                  Close
+                </button>
               </div>
             </div>
+          </>
+        ) : (
+          <>
+            <section className="cluster-relocate-summary" data-testid="cluster-relocate-summary">
+              <div className="cluster-impact-strip">
+                <div className="cluster-impact-tile">
+                  <span className="cluster-impact-label">Cluster Members</span>
+                  <span className="cluster-impact-value tabular-nums">
+                    {totalMembers} torrent{totalMembers === 1 ? "" : "s"}
+                  </span>
+                  <span className="cluster-impact-sub tabular-nums">
+                    {siblingCount === 0
+                      ? "Standalone torrent"
+                      : `${siblingCount} linked sibling${siblingCount === 1 ? "" : "s"}`}
+                  </span>
+                </div>
+
+                <div className="cluster-impact-tile">
+                  <span className="cluster-impact-label">Shared Hardlinks</span>
+                  <span className="cluster-impact-value tabular-nums">
+                    {cluster ? formatBytes(sharedBytes) : "Pending"}
+                  </span>
+                  <span
+                    className={`cluster-impact-sub tabular-nums${
+                      cluster?.has_same_path_overlap ? " is-crimson" : ""
+                    }`}
+                  >
+                    {cluster?.has_same_path_overlap
+                      ? "Same-path overlap detected"
+                      : `${sharedFileCount} shared file${sharedFileCount === 1 ? "" : "s"}`}
+                  </span>
+                </div>
+
+                <div className="cluster-impact-tile">
+                  <span className="cluster-impact-label">Transfer Strategy</span>
+                  <span className="cluster-impact-value">
+                    {forceCrossVolumeCopy ? "Cross-volume copy" : "Atomic link move"}
+                  </span>
+                  <span className="cluster-impact-sub">
+                    {forceCrossVolumeCopy ? "Verified copy + rename" : "Hardlinks stay intact"}
+                  </span>
+                </div>
+              </div>
+
+              <div className="cluster-context-well">
+                <div className="cluster-context-row">
+                  <span className="cluster-context-key">Target Torrent</span>
+                  <span className="cluster-context-val tabular-nums" dir="ltr">
+                    #{torrent.id} · {safeTorrentName.safeDisplayName}
+                    {safeTorrentName.bidiMarkers.length > 0 && (
+                      <span className="badge badge-danger">BiDi</span>
+                    )}
+                  </span>
+                </div>
+                <div className="cluster-context-row">
+                  <span className="cluster-context-key">Current Save Folder</span>
+                  <code className="cluster-context-path" dir="ltr">
+                    {safeSavePath.safeDisplayName}
+                    {safeSavePath.bidiMarkers.length > 0 && (
+                      <span className="badge badge-danger">BiDi</span>
+                    )}
+                  </code>
+                </div>
+              </div>
+            </section>
+
+            {siblings.length > 0 ? (
+              <section
+                className="cluster-siblings-panel"
+                aria-label="Affected sibling torrents"
+                data-testid="cluster-relocate-siblings"
+              >
+                <div className="cluster-siblings-head">
+                  <span className="cluster-siblings-title">Affected Sibling Torrents</span>
+                  <span className="cluster-siblings-count tabular-nums">
+                    {siblings.length} linked
+                  </span>
+                </div>
+                <ul className="cluster-siblings-scroll">
+                  {siblings.map((sib) => {
+                    const sibName = revealAndEscapeBidi(sib.name);
+                    const sibPath = revealAndEscapeBidi(sib.save_path);
+                    const hasBidi =
+                      sibName.bidiMarkers.length > 0 || sibPath.bidiMarkers.length > 0;
+                    return (
+                      <li key={sib.torrent_id} className="cluster-sibling-card">
+                        <div className="cluster-sibling-main">
+                          <span className="cluster-sibling-name tabular-nums" dir="ltr">
+                            #{sib.torrent_id} {sibName.safeDisplayName}
+                            {hasBidi && <span className="badge badge-danger">BiDi</span>}
+                          </span>
+                          <span className="cluster-sibling-path" dir="ltr">
+                            {sibPath.safeDisplayName}
+                          </span>
+                        </div>
+                        <div className="cluster-sibling-meta tabular-nums">
+                          <span className="cluster-sibling-metrics">
+                            {sib.shared_file_count} file{sib.shared_file_count === 1 ? "" : "s"} ·{" "}
+                            {formatBytes(sib.shared_bytes)}
+                          </span>
+                          {sib.same_path_overlap && (
+                            <span className="cluster-overlap-tag">Same path</span>
+                          )}
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </section>
+            ) : (
+              <p className="cluster-standalone-note">
+                {cluster
+                  ? "No linked sibling torrents detected; only this torrent will be moved."
+                  : "Linked sibling inspection is not loaded; the engine will still relocate any linked members atomically."}
+              </p>
+            )}
 
             <form
               noValidate
               onSubmit={(e) => void handleSubmit(e)}
-              className="lifecycle-form"
+              className="cluster-relocate-form"
               data-testid="cluster-relocate-form"
             >
-              <div className="field-label">
-                <label htmlFor={destId}>
-                  Destination Folder <span aria-hidden="true">*</span>
-                </label>
-                <div className="create-path-row">
+              <div className="cluster-dest-well">
+                <div className="cluster-dest-label-row">
+                  <label htmlFor={destId} className="cluster-dest-label">
+                    Destination Folder{" "}
+                    <span className="cluster-dest-req" aria-hidden="true">
+                      *
+                    </span>
+                  </label>
+                  <span className="cluster-dest-badge">Approved save roots</span>
+                </div>
+
+                <div className="cluster-dest-input-row">
                   <input
                     ref={destInputRef}
                     id={destId}
                     name="dest"
                     type="text"
                     required
+                    className="cluster-dest-input"
                     value={dest}
                     placeholder={approvedSaveRoots[0] ?? "/downloads/library"}
                     autoComplete="off"
@@ -239,7 +368,7 @@ export const ClusterRelocateModal: React.FC<ClusterRelocateModalProps> = ({
                   {transport.pickDirectory && (
                     <button
                       type="button"
-                      className="btn-compact"
+                      className="btn-compact cluster-dest-browse"
                       onClick={() => void handleBrowse()}
                       data-testid="cluster-relocate-browse-btn"
                     >
@@ -247,57 +376,75 @@ export const ClusterRelocateModal: React.FC<ClusterRelocateModalProps> = ({
                     </button>
                   )}
                 </div>
-                <span id={destHelpId} className="muted-text">
+
+                {approvedSaveRoots.length > 0 && (
+                  <div className="cluster-root-chips-row">
+                    {approvedSaveRoots.map((root) => {
+                      const isSelected = normalizedDest === root;
+                      return (
+                        <button
+                          key={root}
+                          type="button"
+                          className={`cluster-root-chip${isSelected ? " is-selected" : ""}`}
+                          dir="ltr"
+                          onClick={() => {
+                            setDest(root);
+                            setDestTouched(true);
+                            setDestError(null);
+                          }}
+                        >
+                          {revealAndEscapeBidi(root).safeDisplayName}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                <span id={destHelpId} className="cluster-dest-help">
                   Must remain inside an approved save folder
                   {approvedSaveRoots.length > 0
                     ? `: ${approvedSaveRoots.map((r) => revealAndEscapeBidi(r).safeDisplayName).join(", ")}`
                     : "."}
                 </span>
-                {approvedSaveRoots.length > 0 && (
-                  <div className="cluster-root-chips">
-                    {approvedSaveRoots.map((root) => (
-                      <button
-                        key={root}
-                        type="button"
-                        className="btn-xs"
-                        dir="ltr"
-                        onClick={() => {
-                          setDest(root);
-                          setDestTouched(true);
-                          setDestError(null);
-                        }}
-                      >
-                        {revealAndEscapeBidi(root).safeDisplayName}
-                      </button>
-                    ))}
-                  </div>
-                )}
+
                 {destError && (
                   <span
                     id={destErrId}
-                    className="field-error"
+                    className="cluster-dest-error"
                     data-testid="cluster-relocate-dest-error"
                   >
+                    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <circle cx="8" cy="8" r="6.25" stroke="currentColor" strokeWidth="1.4" />
+                      <path
+                        d="M8 4.8V8.4M8 10.9H8.01"
+                        stroke="currentColor"
+                        strokeWidth="1.5"
+                        strokeLinecap="round"
+                      />
+                    </svg>
                     {destError}
                   </span>
                 )}
               </div>
 
-              <div className="field-label">
-                <label className="inline-check" htmlFor={crossVolId}>
-                  <input
-                    id={crossVolId}
-                    name="force_cross_volume_copy"
-                    type="checkbox"
-                    checked={forceCrossVolumeCopy}
-                    onChange={(e) => setForceCrossVolumeCopy(e.target.checked)}
-                    data-testid="cluster-relocate-cross-volume-checkbox"
-                  />
-                  <span>
+              <label className="cluster-option-card" htmlFor={crossVolId}>
+                <input
+                  id={crossVolId}
+                  name="force_cross_volume_copy"
+                  type="checkbox"
+                  checked={forceCrossVolumeCopy}
+                  onChange={(e) => setForceCrossVolumeCopy(e.target.checked)}
+                  data-testid="cluster-relocate-cross-volume-checkbox"
+                />
+                <span className="cluster-option-copy">
+                  <span className="cluster-option-title">
                     Allow verified copy + rename across volumes (force cross-volume copy)
                   </span>
-                </label>
-              </div>
+                  <span className="cluster-option-hint">
+                    Required only when destination resides on a different filesystem or drive.
+                  </span>
+                </span>
+              </label>
 
               {submitError && (
                 <div role="alert" className="error-banner" data-testid="cluster-relocate-error">
@@ -305,105 +452,134 @@ export const ClusterRelocateModal: React.FC<ClusterRelocateModalProps> = ({
                 </div>
               )}
 
-              <div className="lifecycle-actions-row">
-                <button
-                  type="submit"
-                  className="btn-primary btn-compact"
-                  disabled={submitting || !transport.relocateTorrentCluster}
-                  data-testid="cluster-relocate-submit-btn"
+              {result && (
+                <div
+                  role="status"
+                  className="cluster-relocate-result"
+                  data-testid="cluster-relocate-result"
                 >
-                  {submitting ? "Relocating..." : "Relocate Cluster"}
-                </button>
-              </div>
-            </form>
+                  <div className="cluster-result-header">
+                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <circle cx="8" cy="8" r="6.25" stroke="currentColor" strokeWidth="1.4" />
+                      <path
+                        d="M5.2 8.2L7.1 10.1L10.9 6.1"
+                        stroke="currentColor"
+                        strokeWidth="1.5"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                    </svg>
+                    <strong className="cluster-result-title tabular-nums" dir="ltr">
+                      Moved {result.moved_members.length} torrent(s) to{" "}
+                      {revealAndEscapeBidi(result.destination).safeDisplayName}
+                    </strong>
+                  </div>
 
-            {result && (
-              <div
-                role="status"
-                className="success-banner lifecycle-form"
-                data-testid="cluster-relocate-result"
-              >
-                <strong dir="ltr">
-                  Moved {result.moved_members.length} torrent(s) to{" "}
-                  {revealAndEscapeBidi(result.destination).safeDisplayName}
-                </strong>
-                <div className="migration-summary-badges" data-testid="cluster-relocate-stats">
-                  <span
-                    className="badge badge-neutral"
-                    data-testid="cluster-relocate-same-vol-linked"
+                  <div
+                    className="cluster-result-stats tabular-nums"
+                    data-testid="cluster-relocate-stats"
                   >
-                    Same-volume linked: {result.same_volume_linked}
-                  </span>
-                  <span
-                    className="badge badge-neutral"
-                    data-testid="cluster-relocate-same-vol-renamed"
-                  >
-                    Same-volume renamed: {result.same_volume_renamed}
-                  </span>
-                  <span
-                    className="badge badge-neutral"
-                    data-testid="cluster-relocate-cross-vol-copied"
-                  >
-                    Cross-volume copied: {result.cross_volume_copied}
-                  </span>
-                  {result.cross_volume_linked > 0 && (
-                    <span className="badge badge-neutral">
-                      Cross-volume linked: {result.cross_volume_linked}
+                    <span
+                      className="cluster-result-stat"
+                      data-testid="cluster-relocate-same-vol-linked"
+                    >
+                      Same-volume linked: {result.same_volume_linked}
                     </span>
-                  )}
-                  {result.bytes_copied > 0 && (
-                    <span className="badge badge-neutral">
-                      Copied: {formatBytes(result.bytes_copied)}
+                    <span
+                      className="cluster-result-stat"
+                      data-testid="cluster-relocate-same-vol-renamed"
+                    >
+                      Same-volume renamed: {result.same_volume_renamed}
                     </span>
+                    <span
+                      className="cluster-result-stat"
+                      data-testid="cluster-relocate-cross-vol-copied"
+                    >
+                      Cross-volume copied: {result.cross_volume_copied}
+                    </span>
+                    {result.cross_volume_linked > 0 && (
+                      <span className="cluster-result-stat">
+                        Cross-volume linked: {result.cross_volume_linked}
+                      </span>
+                    )}
+                    {result.bytes_copied > 0 && (
+                      <span className="cluster-result-stat">
+                        Copied: {formatBytes(result.bytes_copied)}
+                      </span>
+                    )}
+                  </div>
+
+                  {result.moved_members.length > 0 && (
+                    <div className="cluster-members-wrap">
+                      <table
+                        className="cluster-members-table tabular-nums"
+                        data-testid="cluster-relocate-members"
+                      >
+                        <thead>
+                          <tr>
+                            <th scope="col">Torrent</th>
+                            <th scope="col">Previous Path</th>
+                            <th scope="col">New Path</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {result.moved_members.map((member) => {
+                            const mName = revealAndEscapeBidi(member.name);
+                            const mOld = revealAndEscapeBidi(member.old_save_path);
+                            const mNew = revealAndEscapeBidi(member.new_save_path);
+                            const hasRowBidi =
+                              mName.bidiMarkers.length > 0 ||
+                              mOld.bidiMarkers.length > 0 ||
+                              mNew.bidiMarkers.length > 0;
+                            return (
+                              <tr key={member.torrent_id}>
+                                <td dir="ltr">
+                                  #{member.torrent_id} {mName.safeDisplayName}{" "}
+                                  {hasRowBidi && (
+                                    <span className="badge badge-danger">BiDi</span>
+                                  )}
+                                </td>
+                                <td className="migration-item-path" dir="ltr">
+                                  {mOld.safeDisplayName}
+                                </td>
+                                <td className="migration-item-path" dir="ltr">
+                                  {mNew.safeDisplayName}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
                   )}
                 </div>
+              )}
 
-                {result.moved_members.length > 0 && (
-                  <div className="migration-preview-table-wrap">
-                    <table className="migration-preview-table" data-testid="cluster-relocate-members">
-                      <thead>
-                        <tr>
-                          <th scope="col">Torrent</th>
-                          <th scope="col">Previous Path</th>
-                          <th scope="col">New Path</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {result.moved_members.map((member) => {
-                          const mName = revealAndEscapeBidi(member.name);
-                          const mOld = revealAndEscapeBidi(member.old_save_path);
-                          const mNew = revealAndEscapeBidi(member.new_save_path);
-                          return (
-                            <tr key={member.torrent_id}>
-                              <td dir="ltr">
-                                #{member.torrent_id} {mName.safeDisplayName}{" "}
-                                {mName.bidiMarkers.length > 0 && (
-                                  <span className="badge badge-danger">BiDi</span>
-                                )}
-                              </td>
-                              <td className="migration-item-path" dir="ltr">
-                                {mOld.safeDisplayName}
-                              </td>
-                              <td className="migration-item-path" dir="ltr">
-                                {mNew.safeDisplayName}
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
+              <div className="modal-footer cluster-relocate-footer">
+                <span className="cluster-footer-note">
+                  Atomic move across all linked members
+                </span>
+                <div className="cluster-footer-actions">
+                  <button
+                    type="button"
+                    className="cluster-relocate-cancel"
+                    onClick={onClose}
+                  >
+                    {result ? "Done" : "Cancel"}
+                  </button>
+                  <button
+                    type="submit"
+                    className="btn-primary cluster-relocate-submit"
+                    disabled={submitting || !transport.relocateTorrentCluster}
+                    data-testid="cluster-relocate-submit-btn"
+                  >
+                    {submitting ? "Relocating..." : "Relocate Cluster"}
+                  </button>
+                </div>
               </div>
-            )}
+            </form>
           </>
         )}
-      </div>
-
-      <div className="modal-footer">
-        <button type="button" className="btn-compact" onClick={onClose}>
-          Close
-        </button>
       </div>
     </ModalDialog>
   );

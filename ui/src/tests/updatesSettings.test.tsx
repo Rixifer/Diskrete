@@ -491,4 +491,154 @@ describe("Verified Updater Settings UI", () => {
       body: { artifact_filename: "diskrete-0.4.0-x86_64.msi" },
     });
   });
+
+  it("supports one-click Update and restart plus Restart to update in Settings and sidebar when supported", async () => {
+    const user = userEvent.setup();
+    const exeName = `Diskrete_0.4.0_x64-setup.exe`;
+    const installVerifiedUpdate = vi.fn(async () => undefined);
+    const revealPath = vi.fn(async (_p: string) => undefined);
+    window.__BT_DESKTOP_BRIDGE__ = {
+      request: vi.fn(),
+      subscribeDeltaSync: vi.fn().mockReturnValue(() => undefined),
+      revealPath,
+      installVerifiedUpdate,
+    };
+
+    try {
+      const candidateSnap = makeCandidateSnapshot({
+        candidate: {
+          version: "0.4.0",
+          tag: "v0.4.0",
+          published_at: "2026-12-09T12:00:00Z",
+          seq: 4,
+          expires_at: null,
+          is_newer_than_current: true,
+          signature_verified: true,
+          manifest_sha256: "a".repeat(64),
+          recommended_artifact: {
+            target: "x86_64-pc-windows-msvc",
+            filename: exeName,
+            sha256: "b".repeat(64),
+            size_bytes: 13 * 1024 * 1024,
+          },
+          artifacts: [
+            {
+              target: "x86_64-pc-windows-msvc",
+              filename: exeName,
+              sha256: "b".repeat(64),
+              size_bytes: 13 * 1024 * 1024,
+            },
+          ],
+        },
+        downloaded: null,
+      });
+
+      const downloadReport = {
+        version: "0.4.0",
+        tag: "v0.4.0",
+        target: "x86_64-pc-windows-msvc",
+        filename: exeName,
+        sha256: "b".repeat(64),
+        size_bytes: 13 * 1024 * 1024,
+        downloaded_path: `C:\\Users\\demo\\AppData\\Local\\Diskrete\\updates\\0.4.0\\${exeName}`,
+        verified: true,
+        already_downloaded: false,
+      };
+
+      const transport = new MockControlTransport({
+        scope: "DesktopUi",
+        updateSnapshot: candidateSnap,
+        downloadUpdateResult: downloadReport,
+      });
+
+      const { unmount } = render(
+        <UpdatesSettingsSection
+          transport={transport}
+          capabilities={getRbacCapabilities("DesktopUi")}
+          canApplyInPlaceUpdate={true}
+        />,
+      );
+
+      await waitFor(() => {
+        expect(screen.getByTestId("updates-install-now-btn")).toBeInTheDocument();
+      });
+      expect(screen.getByTestId("updates-install-now-btn")).toHaveTextContent("Update and restart");
+      expect(screen.getByTestId("updates-download-btn")).toHaveTextContent("Download only");
+
+      await user.click(screen.getByTestId("updates-install-now-btn"));
+      await waitFor(() => {
+        expect(transport.downloadUpdateSpy).toHaveBeenCalledWith({
+          artifact_filename: exeName,
+        });
+        expect(installVerifiedUpdate).toHaveBeenCalledTimes(1);
+      });
+      unmount();
+
+      // When the verified installer is already staged, both Settings and the sidebar offer Restart to update.
+      installVerifiedUpdate.mockClear();
+      const stagedSnap: UpdateStatusSnapshot = {
+        ...candidateSnap,
+        downloaded: { ...downloadReport, already_downloaded: true },
+      };
+      const stagedTransport = new MockControlTransport({
+        scope: "DesktopUi",
+        updateSnapshot: stagedSnap,
+      });
+
+      const { unmount: unmountStaged } = render(
+        <UpdatesSettingsSection
+          transport={stagedTransport}
+          capabilities={getRbacCapabilities("DesktopUi")}
+          canApplyInPlaceUpdate={true}
+        />,
+      );
+      await waitFor(() => {
+        expect(screen.getByTestId("updates-restart-apply-btn")).toBeInTheDocument();
+      });
+      expect(screen.getByTestId("updates-reveal-folder-btn")).toBeInTheDocument();
+      await user.click(screen.getByTestId("updates-restart-apply-btn"));
+      await waitFor(() => {
+        expect(installVerifiedUpdate).toHaveBeenCalledTimes(1);
+      });
+      unmountStaged();
+
+      // Sidebar in App shows compact "Restart to update (0.4.0)" when staged and invokes installVerifiedUpdate.
+      installVerifiedUpdate.mockClear();
+      const { unmount: unmountApp } = render(
+        <App
+          transport={stagedTransport}
+          initialSettings={DEFAULT_APP_SETTINGS}
+          initialWizardOpen={false}
+          initialView="torrents"
+        />,
+      );
+      const sidebarRestartBtn = await screen.findByTestId("sidebar-restart-update-btn");
+      expect(sidebarRestartBtn).toHaveTextContent("Restart to update (0.4.0)");
+      await user.click(sidebarRestartBtn);
+      await waitFor(() => {
+        expect(installVerifiedUpdate).toHaveBeenCalledTimes(1);
+      });
+      unmountApp();
+
+      // When canApplyInPlaceUpdate is false (e.g. .deb/.rpm/remote), in-place restart controls stay hidden.
+      const { unmount: unmountUnsupported } = render(
+        <UpdatesSettingsSection
+          transport={stagedTransport}
+          capabilities={getRbacCapabilities("DesktopUi")}
+          canApplyInPlaceUpdate={false}
+        />,
+      );
+      await waitFor(() => {
+        expect(screen.getByTestId("updates-downloaded-card")).toBeInTheDocument();
+      });
+      expect(screen.queryByTestId("updates-install-now-btn")).toBeNull();
+      expect(screen.queryByTestId("updates-restart-apply-btn")).toBeNull();
+      expect(screen.getByTestId("updates-download-btn")).toHaveTextContent(
+        "Download verified installer",
+      );
+      unmountUnsupported();
+    } finally {
+      delete window.__BT_DESKTOP_BRIDGE__;
+    }
+  });
 });

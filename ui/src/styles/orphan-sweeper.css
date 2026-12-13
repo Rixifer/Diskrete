@@ -1,0 +1,1026 @@
+/* Diskrete Wave 4: OrphanSweeperModal — Engraved Obsidian & Antique Gold
+ * Scoped strictly under .orphan-sweeper-dialog so shared modal/lifecycle rules stay untouched.
+ */
+
+dialog.modal-dialog.modal-card.modal-wide.orphan-sweeper-dialog {
+  --os-gold-text: var(--accent-bright);
+  --os-warn-bg: rgba(224, 180, 88, 0.09);
+  --os-warn-border: rgba(224, 180, 88, 0.34);
+  --os-crimson-bg: rgba(200, 34, 50, 0.1);
+  --os-crimson-border: rgba(200, 34, 50, 0.44);
+  --os-ok-bg: rgba(78, 196, 147, 0.09);
+  --os-ok-border: rgba(78, 196, 147, 0.34);
+
+  max-width: min(860px, calc(100vw - 24px));
+  max-height: 90vh;
+  max-height: 90dvh;
+  padding: 0;
+  overflow: hidden;
+  background: var(--tri-wash-surface), var(--surface);
+  background-repeat: no-repeat;
+}
+
+dialog.modal-dialog.modal-card.modal-wide.orphan-sweeper-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+:root[data-theme="daylight"] dialog.modal-dialog.modal-card.modal-wide.orphan-sweeper-dialog,
+.app-shell[data-theme="daylight"] dialog.modal-dialog.modal-card.modal-wide.orphan-sweeper-dialog {
+  --os-gold-text: var(--accent-strong);
+  --os-warn-bg: rgba(161, 98, 7, 0.07);
+  --os-warn-border: rgba(161, 98, 7, 0.32);
+  --os-crimson-bg: rgba(185, 28, 44, 0.065);
+  --os-crimson-border: rgba(185, 28, 44, 0.38);
+  --os-ok-bg: rgba(4, 120, 87, 0.07);
+  --os-ok-border: rgba(4, 120, 87, 0.32);
+}
+
+/* Header */
+.orphan-sweeper-dialog .orphan-modal-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 18px 22px 14px;
+  margin-bottom: 0;
+  border-bottom: 1px solid rgba(var(--accent-rgb), 0.14);
+  flex-shrink: 0;
+}
+
+.orphan-sweeper-dialog .orphan-eyebrow {
+  display: block;
+  margin-bottom: 4px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--os-gold-text);
+}
+
+.orphan-sweeper-dialog .orphan-modal-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.25;
+  color: var(--text-strong);
+}
+
+.orphan-sweeper-dialog .orphan-modal-header .muted-text {
+  margin: 4px 0 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.orphan-sweeper-dialog .orphan-close-icon {
+  width: 12px;
+  height: 12px;
+  display: block;
+}
+
+/* Scrollable Modal Body */
+.orphan-sweeper-dialog .orphan-modal-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px 22px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}
+
+/* Scan Scope Configuration Well */
+.orphan-sweeper-dialog .orphan-scope-well {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card-sm);
+  box-shadow: var(--shadow-tile);
+}
+
+.orphan-sweeper-dialog .orphan-well-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.orphan-sweeper-dialog .orphan-well-title {
+  margin: 0;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.orphan-sweeper-dialog .orphan-well-hint {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.orphan-sweeper-dialog .orphan-scope-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.orphan-sweeper-dialog .orphan-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.orphan-sweeper-dialog .orphan-field label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.orphan-sweeper-dialog .orphan-field input[type="text"] {
+  width: 100%;
+  box-sizing: border-box;
+  background: var(--surface-inset);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-control);
+  padding: 8px 11px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-strong);
+  color-scheme: var(--color-scheme, dark);
+  transition:
+    border-color var(--dur-micro, 140ms) var(--ease-snappy, ease),
+    background-color var(--dur-micro, 140ms) var(--ease-snappy, ease);
+}
+
+.orphan-sweeper-dialog .orphan-field input[type="text"]:hover {
+  border-color: var(--rim-gold-top);
+}
+
+.orphan-sweeper-dialog .orphan-field input[type="text"]::placeholder {
+  color: var(--muted-soft);
+}
+
+.orphan-sweeper-dialog .orphan-field input[aria-invalid="true"] {
+  border-color: var(--crimson-text);
+}
+
+.orphan-sweeper-dialog .field-error {
+  color: var(--crimson-text);
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+/* Idle / Pre-Scan Empty State */
+.orphan-sweeper-dialog .orphan-idle-card {
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 18px 20px;
+  background:
+    radial-gradient(
+      62% 120% at 8% 0%,
+      rgba(var(--accent-rgb), 0.08) 0%,
+      rgba(84, 122, 146, 0.04) 48%,
+      transparent 100%
+    ),
+    var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card-sm);
+}
+
+.orphan-sweeper-dialog .orphan-idle-icon {
+  width: 38px;
+  height: 38px;
+  border-radius: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--surface-1);
+  border: 1px solid var(--rim-gold);
+  color: var(--os-gold-text);
+  flex-shrink: 0;
+}
+
+.orphan-sweeper-dialog .orphan-idle-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.orphan-sweeper-dialog .orphan-idle-title {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.orphan-sweeper-dialog .orphan-idle-desc {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+/* 3-Tile KPI Summary Strip */
+.orphan-sweeper-dialog .orphan-results-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  animation: diskrete-blur-reveal var(--dur-panel, 220ms) var(--ease-spring, ease) both;
+}
+
+.orphan-sweeper-dialog .orphan-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.orphan-sweeper-dialog .orphan-kpi-tile {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+  padding: 12px 14px;
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card-sm);
+  box-shadow: var(--shadow-tile);
+}
+
+.orphan-sweeper-dialog .orphan-kpi-tile.is-action-delete {
+  border-color: var(--os-crimson-border);
+  background:
+    linear-gradient(180deg, rgba(200, 34, 50, 0.08) 0%, transparent 72%),
+    var(--surface-1);
+}
+
+.orphan-sweeper-dialog .orphan-kpi-label {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.orphan-sweeper-dialog .orphan-kpi-value {
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.15;
+  color: var(--text-strong);
+  font-variant-numeric: tabular-nums;
+}
+
+.orphan-sweeper-dialog .orphan-kpi-value.is-gold {
+  color: var(--os-gold-text);
+}
+
+.orphan-sweeper-dialog .orphan-kpi-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 14.5px;
+  font-weight: 700;
+  line-height: 1.25;
+  color: var(--os-gold-text);
+}
+
+.orphan-sweeper-dialog .orphan-kpi-action.is-delete {
+  color: var(--crimson-text);
+}
+
+.orphan-sweeper-dialog .orphan-kpi-sub {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.orphan-sweeper-dialog .orphan-kpi-token {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+/* Pill-Less Dual-Coded Audit Status Strip */
+.orphan-sweeper-dialog .orphan-audit-flags {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 16px;
+  padding: 2px 2px;
+}
+
+.orphan-sweeper-dialog .orphan-flag-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: transparent;
+  border: none;
+  padding: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--warn);
+}
+
+.orphan-sweeper-dialog .orphan-flag-icon {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+}
+
+/* Banners */
+.orphan-sweeper-dialog .warn-banner,
+.orphan-sweeper-dialog .error-banner,
+.orphan-sweeper-dialog .success-banner {
+  margin: 0;
+  border-radius: var(--radius-control);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.orphan-sweeper-dialog .orphan-banner-with-icon {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.orphan-sweeper-dialog .orphan-banner-icon {
+  width: 15px;
+  height: 15px;
+  margin-top: 2px;
+  flex-shrink: 0;
+}
+
+.orphan-sweeper-dialog .orphan-banner-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.orphan-sweeper-dialog .orphan-refused-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.orphan-sweeper-dialog .orphan-bidi-tag {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 6px;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--crimson-text);
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+}
+
+/* Quiet #0B0B0D Bulk-Audit Table */
+.orphan-sweeper-dialog .orphan-table-card {
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+  border: 1px solid var(--rim-gold);
+  border-radius: var(--radius-card-sm);
+  box-shadow: var(--shadow-tile);
+  overflow: hidden;
+}
+
+.orphan-sweeper-dialog .orphan-table-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  background: var(--surface-1);
+  border-bottom: 1px solid var(--border);
+}
+
+.orphan-sweeper-dialog .orphan-table-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.orphan-sweeper-dialog .orphan-table-count {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.orphan-sweeper-dialog .orphan-table-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.orphan-sweeper-dialog .orphan-table-scroll {
+  max-height: 256px;
+  overflow: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}
+
+.orphan-sweeper-dialog .orphan-audit-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+
+.orphan-sweeper-dialog .orphan-audit-table th,
+.orphan-sweeper-dialog .orphan-audit-table td {
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  vertical-align: middle;
+}
+
+.orphan-sweeper-dialog .orphan-audit-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--surface-2);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--muted);
+  border-bottom-color: var(--rim-gold);
+}
+
+.orphan-sweeper-dialog .orphan-audit-table th.is-num,
+.orphan-sweeper-dialog .orphan-audit-table td.is-num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.orphan-sweeper-dialog .orphan-audit-table th.is-check,
+.orphan-sweeper-dialog .orphan-audit-table td.is-check {
+  width: 38px;
+  padding-left: 14px;
+  padding-right: 6px;
+}
+
+.orphan-sweeper-dialog .orphan-audit-table tbody tr {
+  transition: background-color var(--dur-micro, 140ms) var(--ease-snappy, ease);
+}
+
+.orphan-sweeper-dialog .orphan-audit-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.orphan-sweeper-dialog .orphan-audit-table tbody tr:hover {
+  background: var(--surface-1);
+}
+
+.orphan-sweeper-dialog .orphan-audit-table tbody tr.is-selected {
+  background:
+    linear-gradient(
+      90deg,
+      rgba(var(--accent-rgb), 0.065) 0%,
+      rgba(var(--accent-rgb), 0.015) 45%,
+      transparent 100%
+    );
+}
+
+.orphan-sweeper-dialog .orphan-audit-table tbody tr.is-selected:hover {
+  background:
+    linear-gradient(
+      90deg,
+      rgba(var(--accent-rgb), 0.095) 0%,
+      rgba(var(--accent-rgb), 0.03) 50%,
+      transparent 100%
+    ),
+    var(--surface-1);
+}
+
+.orphan-sweeper-dialog .orphan-file-name {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-strong);
+  word-break: break-all;
+}
+
+.orphan-sweeper-dialog .orphan-file-path {
+  margin-top: 2px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--muted);
+  word-break: break-all;
+}
+
+.orphan-sweeper-dialog .orphan-root-cell {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--slate-text);
+  word-break: break-all;
+}
+
+.orphan-sweeper-dialog .orphan-age-cell {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.orphan-sweeper-dialog .orphan-size-cell {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+/* Crisp Antique-Gold Checkboxes */
+.orphan-sweeper-dialog .orphan-check-box {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+}
+
+.orphan-sweeper-dialog .orphan-check-input {
+  appearance: none;
+  -webkit-appearance: none;
+  margin: 0;
+  width: 16px;
+  height: 16px;
+  border-radius: 5px;
+  background: var(--surface-inset);
+  border: 1.5px solid var(--border-strong);
+  cursor: pointer;
+  transition:
+    background-color var(--dur-micro, 140ms) var(--ease-snappy, ease),
+    border-color var(--dur-micro, 140ms) var(--ease-snappy, ease);
+}
+
+.orphan-sweeper-dialog .orphan-check-input:hover {
+  border-color: var(--accent);
+}
+
+.orphan-sweeper-dialog .orphan-check-input:checked {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.orphan-sweeper-dialog .orphan-check-input.is-crimson:checked {
+  background: var(--crimson);
+  border-color: var(--crimson);
+}
+
+.orphan-sweeper-dialog .orphan-check-input[aria-invalid="true"] {
+  border-color: var(--crimson-text);
+}
+
+.orphan-sweeper-dialog .orphan-check-tick {
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  width: 11px;
+  height: 11px;
+  color: var(--accent-ink);
+  pointer-events: none;
+  opacity: 0;
+  transform: scale(0.8);
+  transition:
+    opacity var(--dur-micro, 140ms) var(--ease-snappy, ease),
+    transform var(--dur-micro, 140ms) var(--ease-snappy, ease);
+}
+
+.orphan-sweeper-dialog .orphan-check-input:checked + .orphan-check-tick {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.orphan-sweeper-dialog .orphan-check-input.is-crimson:checked + .orphan-check-tick {
+  color: #f6efe0;
+}
+
+/* Batch Lock Warning */
+.orphan-sweeper-dialog .orphan-batch-note {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 14px;
+  border-top: 1px solid var(--border);
+  background: var(--os-warn-bg);
+  font-size: 12px;
+  color: var(--warn);
+}
+
+/* Quarantine vs Delete Comparison Cards */
+.orphan-sweeper-dialog .orphan-sweep-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.orphan-sweeper-dialog .orphan-mode-fieldset {
+  border: none;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.orphan-sweeper-dialog .orphan-mode-fieldset legend {
+  padding: 0;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.orphan-sweeper-dialog .orphan-mode-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.orphan-sweeper-dialog .orphan-mode-card {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  padding: 13px 14px;
+  border-radius: var(--radius-card-sm);
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  cursor: pointer;
+  transition:
+    border-color var(--dur-micro, 140ms) var(--ease-snappy, ease),
+    background-color var(--dur-micro, 140ms) var(--ease-snappy, ease);
+}
+
+.orphan-sweeper-dialog .orphan-mode-card:hover {
+  border-color: var(--border-strong);
+  background: var(--surface-2);
+}
+
+.orphan-sweeper-dialog .orphan-mode-card.is-selected {
+  border-color: var(--rim-gold-active);
+  background:
+    linear-gradient(
+      140deg,
+      rgba(var(--accent-rgb), 0.10) 0%,
+      rgba(var(--accent-rgb), 0.02) 55%,
+      transparent 100%
+    ),
+    var(--surface-1);
+}
+
+.orphan-sweeper-dialog .orphan-mode-card.is-destructive.is-selected {
+  border-color: var(--os-crimson-border);
+  background:
+    linear-gradient(
+      140deg,
+      rgba(200, 34, 50, 0.12) 0%,
+      rgba(200, 34, 50, 0.025) 55%,
+      transparent 100%
+    ),
+    var(--surface-1);
+}
+
+.orphan-sweeper-dialog .orphan-mode-radio {
+  appearance: none;
+  -webkit-appearance: none;
+  margin: 2px 0 0;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--surface-inset);
+  border: 1.5px solid var(--border-strong);
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  transition: border-color var(--dur-micro, 140ms) var(--ease-snappy, ease);
+}
+
+.orphan-sweeper-dialog .orphan-mode-radio::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  transform: scale(0);
+  background: var(--accent);
+  transition: transform var(--dur-micro, 140ms) var(--ease-snappy, ease);
+}
+
+.orphan-sweeper-dialog .orphan-mode-radio:checked {
+  border-color: var(--accent);
+}
+
+.orphan-sweeper-dialog .orphan-mode-radio:checked::before {
+  transform: scale(1);
+}
+
+.orphan-sweeper-dialog .orphan-mode-card.is-destructive .orphan-mode-radio:checked {
+  border-color: var(--crimson-text);
+}
+
+.orphan-sweeper-dialog .orphan-mode-card.is-destructive .orphan-mode-radio:checked::before {
+  background: var(--crimson-text);
+}
+
+.orphan-sweeper-dialog .orphan-mode-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+
+.orphan-sweeper-dialog .orphan-mode-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.orphan-sweeper-dialog .orphan-mode-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-strong);
+}
+
+.orphan-sweeper-dialog .orphan-mode-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--os-gold-text);
+}
+
+.orphan-sweeper-dialog .orphan-mode-card.is-destructive .orphan-mode-state {
+  color: var(--crimson-text);
+}
+
+.orphan-sweeper-dialog .orphan-mode-sub {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.orphan-sweeper-dialog .orphan-mode-desc {
+  font-size: 12px;
+  line-height: 1.42;
+  color: var(--muted);
+}
+
+/* Confirmation Checkbox Well */
+.orphan-sweeper-dialog .orphan-confirm-well {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 11px 14px;
+  border-radius: var(--radius-control);
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+}
+
+.orphan-sweeper-dialog .orphan-confirm-well.has-error {
+  border-color: var(--os-crimson-border);
+  background: var(--os-crimson-bg);
+}
+
+.orphan-sweeper-dialog .orphan-confirm-label {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.orphan-sweeper-dialog .orphan-confirm-label .orphan-check-box {
+  margin-top: 2px;
+}
+
+.orphan-sweeper-dialog .orphan-stale-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+/* Sweep Result Card */
+.orphan-sweeper-dialog .orphan-result-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 13px 15px;
+}
+
+.orphan-sweeper-dialog .orphan-empty-notice {
+  margin: 0;
+  padding: 14px 16px;
+  border-radius: var(--radius-control);
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+/* Sticky Frosted Footer */
+.orphan-sweeper-dialog .orphan-modal-footer {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 0;
+  padding: 12px 22px;
+  border-top: 1px solid rgba(var(--accent-rgb), 0.16);
+  background: rgba(11, 11, 13, 0.88);
+  backdrop-filter: blur(12px);
+  flex-shrink: 0;
+}
+
+:root[data-theme="graphite"] .orphan-sweeper-dialog .orphan-modal-footer,
+.app-shell[data-theme="graphite"] .orphan-sweeper-dialog .orphan-modal-footer {
+  background: rgba(30, 28, 26, 0.90);
+}
+
+:root[data-theme="midnight"] .orphan-sweeper-dialog .orphan-modal-footer,
+.app-shell[data-theme="midnight"] .orphan-sweeper-dialog .orphan-modal-footer {
+  background: rgba(19, 28, 46, 0.90);
+}
+
+:root[data-theme="daylight"] .orphan-sweeper-dialog .orphan-modal-footer,
+.app-shell[data-theme="daylight"] .orphan-sweeper-dialog .orphan-modal-footer {
+  background: rgba(255, 255, 255, 0.90);
+}
+
+.orphan-sweeper-dialog .orphan-footer-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.orphan-sweeper-dialog .orphan-footer-status {
+  font-size: 12px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.orphan-sweeper-dialog .orphan-footer-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-left: auto;
+}
+
+/* Sculpted Crimson Delete CTA */
+.orphan-sweeper-dialog .orphan-delete-cta {
+  background: linear-gradient(180deg, #d12a3b 0%, var(--crimson) 100%);
+  color: #f6efe0;
+  border: 1px solid rgba(229, 88, 102, 0.65);
+  border-radius: var(--radius-pill);
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 232, 234, 0.28);
+  transition:
+    filter var(--dur-micro, 140ms) var(--ease-snappy, ease),
+    transform var(--dur-micro, 140ms) var(--ease-snappy, ease);
+}
+
+.orphan-sweeper-dialog .orphan-delete-cta:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+
+.orphan-sweeper-dialog .orphan-delete-cta:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.orphan-sweeper-dialog .orphan-delete-cta:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+/* Responsive Narrow Wrap */
+@media (max-width: 720px) {
+  .orphan-sweeper-dialog .orphan-modal-header,
+  .orphan-sweeper-dialog .orphan-modal-body,
+  .orphan-sweeper-dialog .orphan-modal-footer {
+    padding-left: 16px;
+    padding-right: 16px;
+  }
+
+  .orphan-sweeper-dialog .orphan-scope-grid,
+  .orphan-sweeper-dialog .orphan-kpi-strip,
+  .orphan-sweeper-dialog .orphan-mode-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .orphan-sweeper-dialog .orphan-audit-table thead {
+    display: none;
+  }
+
+  .orphan-sweeper-dialog .orphan-audit-table,
+  .orphan-sweeper-dialog .orphan-audit-table tbody,
+  .orphan-sweeper-dialog .orphan-audit-table tr,
+  .orphan-sweeper-dialog .orphan-audit-table td {
+    display: block;
+    width: 100%;
+    box-sizing: border-box;
+  }
+
+  .orphan-sweeper-dialog .orphan-audit-table tr {
+    display: grid;
+    grid-template-columns: 34px 1fr auto;
+    grid-template-areas:
+      "check file size"
+      "check root age";
+    gap: 4px 10px;
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .orphan-sweeper-dialog .orphan-audit-table tr:last-child {
+    border-bottom: none;
+  }
+
+  .orphan-sweeper-dialog .orphan-audit-table td {
+    padding: 0;
+    border-bottom: none;
+  }
+
+  .orphan-sweeper-dialog .orphan-audit-table td.is-check {
+    grid-area: check;
+    width: auto;
+    padding: 2px 0 0;
+    align-self: start;
+  }
+
+  .orphan-sweeper-dialog .orphan-audit-table td.is-file {
+    grid-area: file;
+    min-width: 0;
+  }
+
+  .orphan-sweeper-dialog .orphan-audit-table td.is-root {
+    grid-area: root;
+    min-width: 0;
+  }
+
+  .orphan-sweeper-dialog .orphan-audit-table td.is-age {
+    grid-area: age;
+  }
+
+  .orphan-sweeper-dialog .orphan-audit-table td.is-size {
+    grid-area: size;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .orphan-sweeper-dialog .orphan-results-stack {
+    animation: none;
+  }
+}

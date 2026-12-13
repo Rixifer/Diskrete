@@ -13,6 +13,7 @@ fn main() {
             "desktop_pick_import_source",
             "desktop_preview_migration",
             "desktop_execute_migration",
+            "desktop_install_verified_update",
         ]));
     tauri_build::try_build(attrs).unwrap_or_else(|e| panic!("failed to run tauri-build: {e}"));
 }

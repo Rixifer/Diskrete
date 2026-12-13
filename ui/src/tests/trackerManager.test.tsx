@@ -185,6 +185,7 @@ describe("Tracker & Passkey Manager + Inspector + Unregistered Filter", () => {
       expect(screen.queryByText("Healthy-Release.iso")).toBeNull();
     });
     expect(screen.getByText("Nuked-Unregistered.iso")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("columns-picker-btn"));
     expect(screen.getByTestId("open-tracker-manager-btn")).toBeTruthy();
   });
 });

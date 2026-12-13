@@ -1298,8 +1298,20 @@ impl ReleaseUpdater {
                 let policy = updater.transport.policy();
                 let ready = !matches!(policy, CompartmentPolicy::Unconfigured)
                     && updater.transport.is_compartment_ready();
-                if ready && let Ok(_guard) = updater.op_lock.try_lock() {
-                    let _ = updater.run_check_locked().await;
+                if ready
+                    && let Ok(_guard) = updater.op_lock.try_lock()
+                    && let Ok(snap) = updater.run_check_locked().await
+                {
+                    let should_stage = snap.install_method == "standalone"
+                        && snap.downloaded.is_none()
+                        && snap.candidate.as_ref().is_some_and(|c| {
+                            c.is_newer_than_current
+                                && c.signature_verified
+                                && c.recommended_artifact.is_some()
+                        });
+                    if should_stage {
+                        let _ = updater.download_update_locked(None).await;
+                    }
                 }
 
                 tokio::select! {
@@ -1492,6 +1504,39 @@ impl ReleaseUpdater {
         let recommended_artifact = select_platform_artifact(&report.manifest, &target_triple, None)
             .ok()
             .map(artifact_to_view);
+        let prestaged_download = if report.is_newer_than_current
+            && let Some(ref rec) = recommended_artifact
+            && validate_safe_version_component(&report.version).is_ok()
+            && validate_safe_artifact_filename(&rec.filename).is_ok()
+        {
+            let candidate_path = self
+                .state_dir
+                .join("updates")
+                .join(&report.version)
+                .join(&rec.filename);
+            let is_regular = std::fs::symlink_metadata(&candidate_path)
+                .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file());
+            if is_regular
+                && verify_artifact_file(&report.manifest, &candidate_path, Some(&rec.filename))
+                    .is_ok()
+            {
+                Some(UpdateDownloadReport {
+                    version: report.version.clone(),
+                    tag: report.tag.clone(),
+                    target: rec.target.clone(),
+                    filename: rec.filename.clone(),
+                    sha256: rec.sha256.clone(),
+                    size_bytes: rec.size_bytes,
+                    downloaded_path: candidate_path.to_string_lossy().into_owned(),
+                    verified: true,
+                    already_downloaded: true,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let candidate_view = UpdateCandidateView {
             version: report.version.clone(),
             tag: report.tag.clone(),
@@ -1514,17 +1559,91 @@ impl ReleaseUpdater {
             m.min_seq = next_min_seq;
             m.last_checked_unix_secs = Some(now);
             m.last_error = None;
-            if m.downloaded
-                .as_ref()
-                .is_some_and(|d| d.version != report.version)
-            {
-                m.downloaded = None;
+            let keep_existing = m.downloaded.as_ref().is_some_and(|d| {
+                d.version == report.version
+                    && std::fs::symlink_metadata(&d.downloaded_path)
+                        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file())
+                    && verify_artifact_file(
+                        &report.manifest,
+                        Path::new(&d.downloaded_path),
+                        Some(&d.filename),
+                    )
+                    .is_ok()
+            });
+            if !keep_existing {
+                m.downloaded = prestaged_download;
             }
             m.cached_manifest = Some(report.manifest);
             m.candidate = Some(candidate_view);
         }
 
         Ok(self.snapshot())
+    }
+
+    async fn download_update_locked(
+        &self,
+        explicit_filename: Option<&str>,
+    ) -> Result<UpdateDownloadReport, ControlError> {
+        let has_cached = self
+            .mutable
+            .read()
+            .map(|m| m.cached_manifest.is_some())
+            .unwrap_or(false);
+        if !has_cached {
+            let _ = self.run_check_locked().await?;
+        }
+
+        let (manifest, candidate, manifest_url, target_triple, tls) =
+            {
+                let m = self.mutable.read().map_err(|_| {
+                    ControlError::Internal("updater state lock poisoned".to_owned())
+                })?;
+                let manifest = m.cached_manifest.clone().ok_or_else(|| {
+                    ControlError::BadRequest("no verified release manifest available".to_owned())
+                })?;
+                let candidate = m.candidate.clone().ok_or_else(|| {
+                    ControlError::BadRequest("no verified release candidate available".to_owned())
+                })?;
+                let manifest_url = m.config.effective_manifest_url().to_owned();
+                drop(m);
+                let target_triple = self
+                    .target_triple
+                    .read()
+                    .map(|g| g.clone())
+                    .unwrap_or_else(|_| detect_target_triple());
+                let tls =
+                    self.tls.read().map(|g| g.clone()).map_err(|_| {
+                        ControlError::Internal("updater TLS lock poisoned".to_owned())
+                    })?;
+                (manifest, candidate, manifest_url, target_triple, tls)
+            };
+
+        if !candidate.is_newer_than_current {
+            return Err(ControlError::BadRequest(
+                "already running the latest verified release".to_owned(),
+            ));
+        }
+
+        let artifact = select_platform_artifact(&manifest, &target_triple, explicit_filename)
+            .map_err(map_release_error)?
+            .clone();
+
+        let report = download_verified_release_artifact(
+            &*self.transport,
+            &tls,
+            &manifest_url,
+            &manifest,
+            &artifact,
+            &self.state_dir,
+        )
+        .await
+        .map_err(map_release_error)?;
+
+        if let Ok(mut m) = self.mutable.write() {
+            m.downloaded = Some(report.clone());
+            m.last_error = None;
+        }
+        Ok(report)
     }
 
     fn record_check_error(&self, now_unix_secs: u64, err: &ReleaseCheckError) {
@@ -1612,70 +1731,8 @@ impl UpdateService for ReleaseUpdater {
     ) -> BoxFuture<'_, Result<UpdateDownloadReport, ControlError>> {
         Box::pin(async move {
             let _op = self.op_lock.lock().await;
-
-            let has_cached = self
-                .mutable
-                .read()
-                .map(|m| m.cached_manifest.is_some())
-                .unwrap_or(false);
-            if !has_cached {
-                let _ = self.run_check_locked().await?;
-            }
-
-            let (manifest, candidate, manifest_url, target_triple, tls) = {
-                let m = self.mutable.read().map_err(|_| {
-                    ControlError::Internal("updater state lock poisoned".to_owned())
-                })?;
-                let manifest = m.cached_manifest.clone().ok_or_else(|| {
-                    ControlError::BadRequest("no verified release manifest available".to_owned())
-                })?;
-                let candidate = m.candidate.clone().ok_or_else(|| {
-                    ControlError::BadRequest("no verified release candidate available".to_owned())
-                })?;
-                let manifest_url = m.config.effective_manifest_url().to_owned();
-                drop(m);
-                let target_triple = self
-                    .target_triple
-                    .read()
-                    .map(|g| g.clone())
-                    .unwrap_or_else(|_| detect_target_triple());
-                let tls =
-                    self.tls.read().map(|g| g.clone()).map_err(|_| {
-                        ControlError::Internal("updater TLS lock poisoned".to_owned())
-                    })?;
-                (manifest, candidate, manifest_url, target_triple, tls)
-            };
-
-            if !candidate.is_newer_than_current {
-                return Err(ControlError::BadRequest(
-                    "already running the latest verified release".to_owned(),
-                ));
-            }
-
-            let artifact = select_platform_artifact(
-                &manifest,
-                &target_triple,
-                req.artifact_filename.as_deref(),
-            )
-            .map_err(map_release_error)?
-            .clone();
-
-            let report = download_verified_release_artifact(
-                &*self.transport,
-                &tls,
-                &manifest_url,
-                &manifest,
-                &artifact,
-                &self.state_dir,
-            )
-            .await
-            .map_err(map_release_error)?;
-
-            if let Ok(mut m) = self.mutable.write() {
-                m.downloaded = Some(report.clone());
-                m.last_error = None;
-            }
-            Ok(report)
+            self.download_update_locked(req.artifact_filename.as_deref())
+                .await
         })
     }
 }

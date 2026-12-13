@@ -1,0 +1,392 @@
+/* Diskrete PairIntakeScreen — Engraved Obsidian & Antique Gold Remote Sign-In */
+
+.pair-intake-shell {
+  min-height: 100vh;
+  min-height: 100dvh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px 16px;
+  overflow-y: auto;
+  background: var(--tri-wash-canvas), var(--bg);
+  background-repeat: no-repeat;
+  color: var(--text);
+}
+
+.pair-intake-shell .pair-intake-card {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  width: 100%;
+  max-width: 440px;
+  background: var(--tri-wash-hero-wide), var(--surface);
+  background-size: 100% 180px, auto;
+  background-repeat: no-repeat;
+  border: 1px solid var(--rim-gold);
+  border-radius: var(--radius-card);
+  padding: 30px 28px 26px;
+  box-shadow: var(--shadow-elevated);
+  animation: diskrete-sheet-rise var(--dur-panel) var(--ease-spring) both;
+}
+
+.pair-intake-shell .pair-intake-card::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  z-index: 0;
+  background-image: var(--surface-dither);
+  background-size: 140px 140px;
+  opacity: 0.024;
+  mix-blend-mode: normal;
+}
+
+.pair-intake-shell .pair-intake-card > * {
+  position: relative;
+  z-index: 1;
+}
+
+/* Centered [D]iskrete Brand Lockup & REMOTE Eyebrow */
+.pair-intake-shell .pair-brand-centered {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  margin-bottom: 18px;
+}
+
+.pair-intake-shell .pair-wordmark {
+  display: inline-flex;
+  align-items: baseline;
+  justify-content: center;
+  gap: 0;
+  margin: 0;
+  overflow: visible;
+  cursor: pointer;
+  font-family: var(--font-sans);
+  font-size: 32px;
+  font-weight: 600;
+  letter-spacing: 0.005em;
+  line-height: 1;
+  color: var(--text-strong);
+}
+
+.pair-intake-shell .pair-wordmark .brand-mark {
+  display: block;
+  height: 0.75em;
+  width: auto;
+  margin-right: 0.045em;
+  transform: none;
+  flex-shrink: 0;
+}
+
+.pair-intake-shell .pair-wordmark-tail {
+  font-family: var(--font-sans);
+  font-size: 32px;
+  font-weight: 600;
+  letter-spacing: 0.005em;
+  line-height: 1;
+  color: var(--text-strong);
+  margin-left: 0;
+}
+
+.pair-intake-shell .pair-remote-row {
+  margin-top: 8px;
+  display: flex;
+  justify-content: center;
+}
+
+.pair-intake-shell .pair-remote-pill {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  line-height: 1;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  border: none;
+  color: var(--muted);
+}
+
+.pair-intake-shell .pair-subtitle {
+  margin: 10px 0 0;
+  max-width: 34ch;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+/* Uniform 1px Status & Error Banners (quiet dark glass zone, >= 8px gap above form) */
+.pair-intake-shell .pair-intake-card .error-banner {
+  margin: 0 0 14px;
+  padding: 10px 13px;
+  border-radius: var(--radius-control);
+  border: 1px solid rgba(200, 34, 50, 0.44);
+  background: rgba(200, 34, 50, 0.12);
+  color: #f8d4d8;
+  font-size: 12.5px;
+  line-height: 1.42;
+}
+
+.pair-intake-shell .pair-intake-card .success-banner {
+  margin: 0 0 12px;
+  padding: 10px 13px;
+  border-radius: var(--radius-control);
+  border: 1px solid rgba(78, 196, 147, 0.34);
+  background: rgba(78, 196, 147, 0.10);
+  color: #d1fae5;
+  font-size: 12.5px;
+  line-height: 1.42;
+}
+
+:root[data-theme="daylight"] .pair-intake-shell .pair-intake-card {
+  box-shadow: var(--shadow-elevated);
+}
+
+:root[data-theme="daylight"] .pair-intake-shell .pair-intake-card .error-banner,
+.pair-intake-shell[data-theme="daylight"] .pair-intake-card .error-banner {
+  background: rgba(185, 28, 28, 0.08);
+  border: 1px solid rgba(185, 28, 28, 0.36);
+  color: #7f1d1d;
+}
+
+:root[data-theme="daylight"] .pair-intake-shell .pair-intake-card .success-banner,
+.pair-intake-shell[data-theme="daylight"] .pair-intake-card .success-banner {
+  background: #ecfdf5;
+  border: 1px solid rgba(4, 120, 87, 0.32);
+  color: #065f46;
+}
+
+/* Form & Inputs (over completely quiet dark glass) */
+.pair-intake-shell .pair-form {
+  display: flex;
+  flex-direction: column;
+  gap: 13px;
+}
+
+.pair-intake-shell .field-label {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pair-intake-shell .field-label > span {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  letter-spacing: 0.01em;
+}
+
+.pair-intake-shell .pair-form input[type="text"],
+.pair-intake-shell .pair-form input[type="password"],
+.pair-intake-shell .pair-form select {
+  width: 100%;
+  height: 40px;
+  padding: 0 13px;
+  background: var(--surface-inset);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  color: var(--text);
+  font-size: 13px;
+  transition:
+    border-color var(--dur-micro) var(--ease-snappy),
+    background-color var(--dur-micro) var(--ease-snappy);
+}
+
+.pair-intake-shell .pair-form input[type="text"]::placeholder,
+.pair-intake-shell .pair-form input[type="password"]::placeholder {
+  color: var(--muted-soft);
+}
+
+.pair-intake-shell .pair-form input[type="text"]:hover,
+.pair-intake-shell .pair-form input[type="password"]:hover,
+.pair-intake-shell .pair-form select:hover {
+  border-color: var(--border-strong);
+}
+
+.pair-intake-shell .pair-form input[type="text"]:focus,
+.pair-intake-shell .pair-form input[type="password"]:focus,
+.pair-intake-shell .pair-form select:focus {
+  border-color: var(--accent);
+}
+
+.pair-intake-shell .pair-password-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.pair-intake-shell .pair-password-wrap input {
+  width: 100%;
+  padding-right: 40px;
+}
+
+.pair-intake-shell .pair-eye-btn {
+  position: absolute;
+  right: 6px;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  transition:
+    background-color var(--dur-micro) var(--ease-snappy),
+    color var(--dur-micro) var(--ease-snappy);
+}
+
+.pair-intake-shell .pair-eye-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: transparent;
+  color: var(--text);
+}
+
+/* Primary Luminous Brushed Antique Gold Pill CTA */
+.pair-intake-shell .pair-form .btn-primary {
+  width: 100%;
+  height: 40px;
+  padding: 0 18px;
+  margin-top: 2px;
+  background: var(--cta-gold-bg);
+  color: var(--accent-ink);
+  border: 1px solid rgba(229, 203, 137, 0.55);
+  border-radius: var(--radius-pill);
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 246, 224, 0.42);
+}
+
+.pair-intake-shell .pair-form .btn-primary:hover:not(:disabled) {
+  filter: brightness(1.07);
+  box-shadow: 0 2px 8px rgba(var(--accent-rgb), 0.25), inset 0 1px 0 rgba(255, 246, 224, 0.55);
+}
+
+.pair-intake-shell .pair-form .btn-primary:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
+/* SPKI Verification Well */
+.pair-intake-shell .spki-verify-box {
+  padding: 11px 13px;
+  border: 1px solid var(--rim-gold);
+  border-radius: var(--radius-control);
+  background: var(--surface-inset);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pair-intake-shell .spki-verify-box .kv-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid rgba(200, 168, 98, 0.10);
+}
+
+.pair-intake-shell .spki-verify-box .kv-row:last-child {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+
+.pair-intake-shell .spki-verify-box .kv-key {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.pair-intake-shell .spki-verify-box .kv-val {
+  font-size: 12px;
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.pair-intake-shell .spki-fp-wrap {
+  font-family: var(--font-mono);
+  display: flex;
+  flex-wrap: wrap;
+  line-height: 1.55;
+}
+
+.pair-intake-shell .spki-byte {
+  display: inline-block;
+  white-space: nowrap;
+}
+
+/* Divider & Secondary Auth Switchers */
+.pair-intake-shell .pair-or-divider {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 18px 0 14px;
+  color: var(--muted);
+  font-size: 11.5px;
+  letter-spacing: 0.02em;
+}
+
+.pair-intake-shell .pair-or-divider::before,
+.pair-intake-shell .pair-or-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--rim-gold);
+}
+
+.pair-intake-shell .pair-alt-methods {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pair-intake-shell .pair-alt-btn {
+  width: 100%;
+  height: 38px;
+  padding: 0 14px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-1);
+  border: 1px solid var(--rim-gold);
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 500;
+  text-align: center;
+  transition:
+    background-color var(--dur-micro) var(--ease-snappy),
+    border-color var(--dur-micro) var(--ease-snappy),
+    color var(--dur-micro) var(--ease-snappy),
+    transform var(--dur-micro) var(--ease-snappy);
+}
+
+.pair-intake-shell .pair-alt-btn:hover:not(:disabled) {
+  background: var(--surface-2);
+  border-color: var(--rim-gold-top);
+  color: var(--text-strong);
+}
+
+.pair-intake-shell .pair-alt-btn:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
+/* Accessible Antique Gold Focus Rings */
+.pair-intake-shell button:focus-visible,
+.pair-intake-shell input:focus-visible,
+.pair-intake-shell select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+@media (max-width: 480px) {
+  .pair-intake-shell .pair-intake-card {
+    padding: 26px 20px 22px;
+  }
+}

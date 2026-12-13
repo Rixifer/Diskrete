@@ -1,3 +1,4 @@
+import "../styles/settings-lifecycle.css";
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { revealAndEscapeBidi } from "../security/filenameSafety";
 import type { RbacCapabilities } from "../security/rbac";
@@ -167,6 +168,7 @@ export const LifecycleSettingsSection: React.FC<LifecycleSettingsSectionProps> =
   onNotify,
 }) => {
   const headingId = useId();
+  const orphanHeadingId = useId();
   const enabledId = useId();
   const unitId = useId();
   const minFreeId = useId();
@@ -334,17 +336,36 @@ export const LifecycleSettingsSection: React.FC<LifecycleSettingsSectionProps> =
   if (!capabilities.canManageLifecycle) {
     return (
       <section
-        className="appearance-block lifecycle-card"
+        className="lifecycle-section"
         aria-labelledby={headingId}
         data-testid="lifecycle-settings-section"
       >
-        <div className="appearance-block-head">
-          <h3 id={headingId} className="setting-label">
-            Lifecycle Rules &amp; Disk Safeguards
-          </h3>
-        </div>
-        <div role="status" className="warn-banner" data-testid="lifecycle-rbac-denied">
-          Lifecycle automation rules and orphan file sweeping require Desktop UI or Admin access.
+        <div className="glass-card lifecycle-card lifecycle-rbac-card">
+          <div className="lifecycle-head-copy">
+            <span className="lifecycle-eyebrow">Automation Safeguards</span>
+            <h3 id={headingId} className="lifecycle-title">
+              Lifecycle Rules &amp; Disk Safeguards
+            </h3>
+          </div>
+          <div role="status" className="lifecycle-rbac-notice" data-testid="lifecycle-rbac-denied">
+            <svg
+              aria-hidden="true"
+              className="lifecycle-icon"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <rect x="3" y="7" width="10" height="7" rx="1.5" />
+              <path d="M5 7V5a3 3 0 0 1 6 0v2" />
+            </svg>
+            <span>
+              Lifecycle automation rules and orphan file sweeping require Desktop UI or Admin
+              access.
+            </span>
+          </div>
         </div>
       </section>
     );
@@ -352,332 +373,559 @@ export const LifecycleSettingsSection: React.FC<LifecycleSettingsSectionProps> =
 
   const lowSpaceCount = snapshot?.paused_for_low_space.length ?? 0;
   const unregisteredCount = snapshot ? Object.keys(snapshot.tagged_unregistered).length : 0;
+  const rulesEnabled = snapshot ? snapshot.config.enabled : draft.enabled;
 
   return (
     <section
-      className="appearance-block lifecycle-card"
+      className="lifecycle-section"
       aria-labelledby={headingId}
       data-testid="lifecycle-settings-section"
     >
-      <div className="schedule-card-head">
-        <div>
-          <h3 id={headingId} className="setting-label">
-            Lifecycle Rules &amp; Disk Safeguards
-          </h3>
-          <p className="setting-desc">
-            Pause downloads on low disk space with hysteresis auto-resume, quarantine-tag
-            unregistered trackers after a grace delay, and review orphan files safely.
-          </p>
-        </div>
-        <div className="lifecycle-actions-row">
-          <button
-            type="button"
-            className="btn-xs"
-            disabled={loading}
-            onClick={() => void refreshStatus()}
-            data-testid="lifecycle-refresh-btn"
-          >
-            {loading ? "Refreshing..." : "Refresh"}
-          </button>
-          {onOpenOrphanSweeper && (
-            <button
-              type="button"
-              className="btn-compact"
-              onClick={onOpenOrphanSweeper}
-              data-testid="open-orphan-sweeper-btn"
-            >
-              Scan &amp; Sweep Orphan Files...
-            </button>
-          )}
-        </div>
-      </div>
-
-      <div className="lifecycle-summary-bar" data-testid="lifecycle-status-summary">
-        <span
-          className={`badge ${lowSpaceCount > 0 ? "badge-warn" : "badge-neutral"}`}
-          data-testid="lifecycle-low-space-count"
-        >
-          Low-space paused: {lowSpaceCount}
-        </span>
-        <span
-          className={`badge ${unregisteredCount > 0 ? "badge-warn" : "badge-neutral"}`}
-          data-testid="lifecycle-unregistered-count"
-        >
-          Unregistered tagged: {unregisteredCount}
-        </span>
-      </div>
-
-      {snapshot && snapshot.paused_for_low_space.length > 0 && (
-        <div className="warn-banner" data-testid="lifecycle-low-space-list">
-          {snapshot.paused_for_low_space.map((rec) => {
-            const safePath = revealAndEscapeBidi(rec.save_path).safeDisplayName;
-            return (
-              <div key={rec.torrent_id} dir="ltr">
-                Torrent #{rec.torrent_id} paused at {safePath} (
-                {formatBytes(rec.observed_available_bytes)} free /{" "}
-                {formatBytes(rec.min_free_bytes)} min)
-              </div>
-            );
-          })}
-        </div>
-      )}
-
-      {loadError && (
-        <div role="alert" className="error-banner" data-testid="lifecycle-load-error">
-          {loadError}
-        </div>
-      )}
-
-      <form
-        noValidate
-        className="lifecycle-form"
-        aria-labelledby={headingId}
-        onSubmit={(e) => void handleSubmit(e)}
-        data-testid="lifecycle-settings-form"
-      >
-        <div className="setting-row">
-          <div className="setting-meta">
-            <label htmlFor={enabledId} className="setting-label">
-              Enable Lifecycle Rules
-            </label>
-            <p className="setting-desc">
-              Evaluate free-space thresholds and unregistered-tracker tagging periodically.
+      <div className="glass-card lifecycle-card">
+        <div className="lifecycle-card-head">
+          <div className="lifecycle-head-copy">
+            <span className="lifecycle-eyebrow">Automation Safeguards</span>
+            <h3 id={headingId} className="lifecycle-title">
+              Lifecycle Rules &amp; Disk Safeguards
+            </h3>
+            <p className="lifecycle-subtitle">
+              Pause downloads on low disk space with hysteresis auto-resume, quarantine-tag
+              unregistered trackers after a grace delay, and review orphan files safely.
             </p>
           </div>
-          <div className="setting-control">
-            <input
-              id={enabledId}
-              name="enabled"
-              type="checkbox"
-              className="toggle-switch"
-              checked={draft.enabled}
-              onChange={(e) => {
-                setStatusMessage(null);
-                setDraft((prev) => ({ ...prev, enabled: e.target.checked }));
-              }}
-              data-testid="lifecycle-enabled-checkbox"
-            />
-          </div>
-        </div>
-
-        <div className="create-grid-two">
-          <div className="field-label">
-            <label htmlFor={unitId}>Threshold Unit</label>
-            <select
-              id={unitId}
-              name="free_space_unit"
-              value={draft.unit}
-              onChange={(e) => {
-                const nextUnit = e.target.value as SpaceUnit;
-                setStatusMessage(null);
-                setDraft((prev) => ({ ...prev, unit: nextUnit }));
-                setFieldErrors((prev) => ({
-                  ...prev,
-                  minFree: undefined,
-                  resumeFree: undefined,
-                }));
-              }}
-              data-testid="lifecycle-unit-select"
+          <div className="lifecycle-head-actions">
+            <button
+              type="button"
+              className="btn-xs lifecycle-refresh-btn"
+              disabled={loading}
+              onClick={() => void refreshStatus()}
+              data-testid="lifecycle-refresh-btn"
             >
-              <option value="GiB">GiB</option>
-              <option value="MiB">MiB</option>
-            </select>
-          </div>
-
-          <div className="field-label">
-            <label htmlFor={minFreeId}>Minimum Free Space ({draft.unit}, optional)</label>
-            <input
-              ref={minFreeRef}
-              id={minFreeId}
-              name="min_free_value"
-              type="text"
-              inputMode="decimal"
-              value={draft.minFreeText}
-              placeholder="Blank = disabled"
-              aria-invalid={fieldErrors.minFree ? "true" : "false"}
-              aria-describedby={fieldErrors.minFree ? minFreeErrId : undefined}
-              onChange={(e) => {
-                const nextVal = e.target.value;
-                setStatusMessage(null);
-                setDraft((prev) => {
-                  const next = { ...prev, minFreeText: nextVal };
-                  const recheck = validateLifecycleDraft(next);
-                  setFieldErrors((errs) => ({
-                    ...errs,
-                    minFree: errs.minFree && !recheck.errors.minFree ? undefined : errs.minFree,
-                    resumeFree:
-                      errs.resumeFree && !recheck.errors.resumeFree ? undefined : errs.resumeFree,
-                  }));
-                  return next;
-                });
-              }}
-              onBlur={() => {
-                setTouched((prev) => ({ ...prev, minFree: true }));
-                const { errors } = validateLifecycleDraft(draft);
-                setFieldErrors((prev) => ({ ...prev, minFree: errors.minFree }));
-              }}
-              data-testid="lifecycle-min-free-input"
-            />
-            {fieldErrors.minFree && (
-              <span id={minFreeErrId} className="field-error" data-testid="lifecycle-min-free-error">
-                {fieldErrors.minFree}
-              </span>
-            )}
-          </div>
-        </div>
-
-        <div className="create-grid-two">
-          <div className="field-label">
-            <label htmlFor={resumeFreeId}>Resume Free Space ({draft.unit}, optional)</label>
-            <input
-              ref={resumeFreeRef}
-              id={resumeFreeId}
-              name="resume_free_value"
-              type="text"
-              inputMode="decimal"
-              value={draft.resumeFreeText}
-              placeholder="Must be >= minimum"
-              aria-invalid={fieldErrors.resumeFree ? "true" : "false"}
-              aria-describedby={
-                fieldErrors.resumeFree ? `${resumeHelpId} ${resumeFreeErrId}` : resumeHelpId
-              }
-              onChange={(e) => {
-                const nextVal = e.target.value;
-                setStatusMessage(null);
-                setDraft((prev) => {
-                  const next = { ...prev, resumeFreeText: nextVal };
-                  const recheck = validateLifecycleDraft(next);
-                  setFieldErrors((errs) => ({
-                    ...errs,
-                    resumeFree:
-                      errs.resumeFree && !recheck.errors.resumeFree ? undefined : errs.resumeFree,
-                  }));
-                  return next;
-                });
-              }}
-              onBlur={() => {
-                setTouched((prev) => ({ ...prev, resumeFree: true }));
-                const { errors } = validateLifecycleDraft(draft);
-                setFieldErrors((prev) => ({ ...prev, resumeFree: errors.resumeFree }));
-              }}
-              data-testid="lifecycle-resume-free-input"
-            />
-            <span id={resumeHelpId} className="muted-text">
-              Hysteresis prevents pause/resume thrashing near the low-space boundary.
-            </span>
-            {fieldErrors.resumeFree && (
-              <span
-                id={resumeFreeErrId}
-                className="field-error"
-                data-testid="lifecycle-resume-free-error"
+              <svg
+                aria-hidden="true"
+                className="lifecycle-icon"
+                viewBox="0 0 16 16"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.5"
+                strokeLinecap="round"
+                strokeLinejoin="round"
               >
-                {fieldErrors.resumeFree}
-              </span>
-            )}
-          </div>
-
-          <div className="field-label">
-            <label htmlFor={tagId}>Unregistered Tracker Tag (optional)</label>
-            <input
-              ref={unregisteredTagRef}
-              id={tagId}
-              name="unregistered_tag"
-              type="text"
-              value={draft.unregisteredTag}
-              autoCorrect="off"
-              autoCapitalize="none"
-              spellCheck={false}
-              placeholder="e.g. unreg-quarantine"
-              aria-invalid={fieldErrors.unregisteredTag ? "true" : "false"}
-              aria-describedby={fieldErrors.unregisteredTag ? tagErrId : undefined}
-              onChange={(e) => {
-                const nextVal = e.target.value;
-                setStatusMessage(null);
-                const nextDraft = { ...draft, unregisteredTag: nextVal };
-                setDraft(nextDraft);
-                if (fieldErrors.unregisteredTag && !validateTag(nextVal)) {
-                  setFieldErrors((prev) => ({ ...prev, unregisteredTag: undefined }));
-                }
-              }}
-              onBlur={() => {
-                setTouched((prev) => ({ ...prev, unregisteredTag: true }));
-                validateSingleField("unregisteredTag", draft);
-              }}
-              data-testid="lifecycle-unregistered-tag-input"
-            />
-            {fieldErrors.unregisteredTag && (
-              <span id={tagErrId} className="field-error" data-testid="lifecycle-tag-error">
-                {fieldErrors.unregisteredTag}
-              </span>
-            )}
+                <path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.65" />
+                <path d="M13.5 2.5v3h-3" />
+              </svg>
+              <span>{loading ? "Refreshing..." : "Refresh"}</span>
+            </button>
           </div>
         </div>
 
-        <div className="field-label">
-          <label htmlFor={graceId}>Unregistered Tracker Grace Window (seconds)</label>
-          <input
-            ref={graceSecsRef}
-            id={graceId}
-            name="unregistered_grace_secs"
-            type="text"
-            inputMode="numeric"
-            value={draft.graceSecsText}
-            aria-invalid={fieldErrors.graceSecs ? "true" : "false"}
-            aria-describedby={fieldErrors.graceSecs ? graceErrId : undefined}
-            onChange={(e) => {
-              const nextVal = e.target.value;
-              setStatusMessage(null);
-              setDraft((prev) => ({ ...prev, graceSecsText: nextVal }));
-              if (fieldErrors.graceSecs && parseGraceSecs(nextVal).ok) {
-                setFieldErrors((prev) => ({ ...prev, graceSecs: undefined }));
-              }
-            }}
-            onBlur={() => {
-              setTouched((prev) => ({ ...prev, graceSecs: true }));
-              const { errors } = validateLifecycleDraft(draft);
-              setFieldErrors((prev) => ({ ...prev, graceSecs: errors.graceSecs }));
-            }}
-            data-testid="lifecycle-grace-secs-input"
-          />
-          {fieldErrors.graceSecs && (
-            <span id={graceErrId} className="field-error" data-testid="lifecycle-grace-error">
-              {fieldErrors.graceSecs}
-            </span>
+        <div className="lifecycle-summary-bar" data-testid="lifecycle-status-summary">
+          <div
+            className={`lifecycle-stat-chip tabular-nums ${lowSpaceCount > 0 ? "is-warn" : ""}`}
+            data-testid="lifecycle-low-space-count"
+          >
+            <svg
+              aria-hidden="true"
+              className="lifecycle-icon"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <rect x="2" y="3" width="12" height="10" rx="2" />
+              <path d="M2 9.5h12" />
+              <circle cx="11.2" cy="11.3" r="0.6" fill="currentColor" stroke="none" />
+            </svg>
+            <span>Low-space paused: {lowSpaceCount}</span>
+          </div>
+
+          <div
+            className={`lifecycle-stat-chip tabular-nums ${unregisteredCount > 0 ? "is-warn" : ""}`}
+            data-testid="lifecycle-unregistered-count"
+          >
+            <svg
+              aria-hidden="true"
+              className="lifecycle-icon"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <path d="M2.5 8.2V3.5a1 1 0 0 1 1-1h4.7l5.3 5.3a1.2 1.2 0 0 1 0 1.7l-4 4a1.2 1.2 0 0 1-1.7 0L2.5 8.2Z" />
+              <circle cx="5.5" cy="5.5" r="0.7" fill="currentColor" stroke="none" />
+            </svg>
+            <span>Unregistered tagged: {unregisteredCount}</span>
+          </div>
+
+          <div className={`lifecycle-stat-chip ${rulesEnabled ? "is-active" : "is-standby"}`}>
+            <svg
+              aria-hidden="true"
+              className="lifecycle-icon"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <circle cx="8" cy="8" r="5.5" />
+              <path d="M5.7 8.2 7.3 9.8l3.2-3.4" />
+            </svg>
+            <span>Monitor: {rulesEnabled ? "Armed" : "Standby"}</span>
+          </div>
+        </div>
+
+        {snapshot && snapshot.paused_for_low_space.length > 0 && (
+          <div className="lifecycle-alert-list is-warn" data-testid="lifecycle-low-space-list">
+            {snapshot.paused_for_low_space.map((rec) => {
+              const safePath = revealAndEscapeBidi(rec.save_path).safeDisplayName;
+              return (
+                <div key={rec.torrent_id} dir="ltr" className="lifecycle-low-space-item">
+                  <span>
+                    Torrent #{rec.torrent_id} paused at{" "}
+                    <span className="lifecycle-low-space-path">{safePath}</span>
+                  </span>
+                  <span className="lifecycle-low-space-metric tabular-nums">
+                    {formatBytes(rec.observed_available_bytes)} free /{" "}
+                    {formatBytes(rec.min_free_bytes)} min
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {loadError && (
+          <div
+            role="alert"
+            className="lifecycle-alert-box is-error"
+            data-testid="lifecycle-load-error"
+          >
+            {loadError}
+          </div>
+        )}
+
+        <form
+          noValidate
+          className="lifecycle-form"
+          aria-labelledby={headingId}
+          onSubmit={(e) => void handleSubmit(e)}
+          data-testid="lifecycle-settings-form"
+        >
+          <div className={`lifecycle-master-toggle ${draft.enabled ? "is-enabled" : ""}`}>
+            <div className="lifecycle-toggle-meta">
+              <label htmlFor={enabledId} className="lifecycle-toggle-label">
+                Enable Lifecycle Rules
+              </label>
+              <p className="lifecycle-toggle-desc">
+                Evaluate free-space thresholds and unregistered-tracker tagging periodically.
+              </p>
+            </div>
+            <div className="setting-control">
+              <input
+                id={enabledId}
+                name="enabled"
+                type="checkbox"
+                className="toggle-switch"
+                checked={draft.enabled}
+                onChange={(e) => {
+                  setStatusMessage(null);
+                  setDraft((prev) => ({ ...prev, enabled: e.target.checked }));
+                }}
+                data-testid="lifecycle-enabled-checkbox"
+              />
+            </div>
+          </div>
+
+          <div className="lifecycle-rule-card">
+            <div className="lifecycle-rule-head">
+              <div className="lifecycle-rule-heading">
+                <h4 className="lifecycle-rule-title">
+                  <svg
+                    aria-hidden="true"
+                    className="lifecycle-icon"
+                    viewBox="0 0 16 16"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.5"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  >
+                    <path d="M2.5 11.5h11" />
+                    <path d="M4 8.5v3" />
+                    <path d="M8 5v6.5" />
+                    <path d="M12 3v8.5" />
+                  </svg>
+                  <span>Disk Space &amp; Hysteresis Thresholds</span>
+                </h4>
+                <p className="lifecycle-rule-desc">
+                  Pause active transfers below the floor and resume once free space recovers past
+                  the hysteresis ceiling.
+                </p>
+              </div>
+              <div className="lifecycle-unit-control">
+                <label htmlFor={unitId} className="lifecycle-unit-label">
+                  Threshold Unit
+                </label>
+                <select
+                  id={unitId}
+                  name="free_space_unit"
+                  className="lifecycle-unit-select tabular-nums"
+                  value={draft.unit}
+                  onChange={(e) => {
+                    const nextUnit = e.target.value as SpaceUnit;
+                    setStatusMessage(null);
+                    setDraft((prev) => ({ ...prev, unit: nextUnit }));
+                    setFieldErrors((prev) => ({
+                      ...prev,
+                      minFree: undefined,
+                      resumeFree: undefined,
+                    }));
+                  }}
+                  data-testid="lifecycle-unit-select"
+                >
+                  <option value="GiB">GiB</option>
+                  <option value="MiB">MiB</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="lifecycle-field-grid">
+              <div className={`lifecycle-field ${fieldErrors.minFree ? "has-error" : ""}`}>
+                <label htmlFor={minFreeId} className="lifecycle-field-label">
+                  Minimum Free Space ({draft.unit}, optional)
+                </label>
+                <div className="lifecycle-input-well">
+                  <input
+                    ref={minFreeRef}
+                    id={minFreeId}
+                    name="min_free_value"
+                    type="text"
+                    inputMode="decimal"
+                    className="lifecycle-input has-unit tabular-nums"
+                    value={draft.minFreeText}
+                    placeholder="Blank = disabled"
+                    aria-invalid={fieldErrors.minFree ? "true" : "false"}
+                    aria-describedby={fieldErrors.minFree ? minFreeErrId : undefined}
+                    onChange={(e) => {
+                      const nextVal = e.target.value;
+                      setStatusMessage(null);
+                      setDraft((prev) => {
+                        const next = { ...prev, minFreeText: nextVal };
+                        const recheck = validateLifecycleDraft(next);
+                        setFieldErrors((errs) => ({
+                          ...errs,
+                          minFree: errs.minFree && !recheck.errors.minFree ? undefined : errs.minFree,
+                          resumeFree:
+                            errs.resumeFree && !recheck.errors.resumeFree
+                              ? undefined
+                              : errs.resumeFree,
+                        }));
+                        return next;
+                      });
+                    }}
+                    onBlur={() => {
+                      setTouched((prev) => ({ ...prev, minFree: true }));
+                      const { errors } = validateLifecycleDraft(draft);
+                      setFieldErrors((prev) => ({ ...prev, minFree: errors.minFree }));
+                    }}
+                    data-testid="lifecycle-min-free-input"
+                  />
+                  <span className="lifecycle-unit-suffix" aria-hidden="true">
+                    {draft.unit}
+                  </span>
+                </div>
+                {fieldErrors.minFree && (
+                  <span
+                    id={minFreeErrId}
+                    className="lifecycle-field-error"
+                    data-testid="lifecycle-min-free-error"
+                  >
+                    {fieldErrors.minFree}
+                  </span>
+                )}
+              </div>
+
+              <div className={`lifecycle-field ${fieldErrors.resumeFree ? "has-error" : ""}`}>
+                <label htmlFor={resumeFreeId} className="lifecycle-field-label">
+                  Resume Free Space ({draft.unit}, optional)
+                </label>
+                <div className="lifecycle-input-well">
+                  <input
+                    ref={resumeFreeRef}
+                    id={resumeFreeId}
+                    name="resume_free_value"
+                    type="text"
+                    inputMode="decimal"
+                    className="lifecycle-input has-unit tabular-nums"
+                    value={draft.resumeFreeText}
+                    placeholder="Must be >= minimum"
+                    aria-invalid={fieldErrors.resumeFree ? "true" : "false"}
+                    aria-describedby={
+                      fieldErrors.resumeFree ? `${resumeHelpId} ${resumeFreeErrId}` : resumeHelpId
+                    }
+                    onChange={(e) => {
+                      const nextVal = e.target.value;
+                      setStatusMessage(null);
+                      setDraft((prev) => {
+                        const next = { ...prev, resumeFreeText: nextVal };
+                        const recheck = validateLifecycleDraft(next);
+                        setFieldErrors((errs) => ({
+                          ...errs,
+                          resumeFree:
+                            errs.resumeFree && !recheck.errors.resumeFree
+                              ? undefined
+                              : errs.resumeFree,
+                        }));
+                        return next;
+                      });
+                    }}
+                    onBlur={() => {
+                      setTouched((prev) => ({ ...prev, resumeFree: true }));
+                      const { errors } = validateLifecycleDraft(draft);
+                      setFieldErrors((prev) => ({ ...prev, resumeFree: errors.resumeFree }));
+                    }}
+                    data-testid="lifecycle-resume-free-input"
+                  />
+                  <span className="lifecycle-unit-suffix" aria-hidden="true">
+                    {draft.unit}
+                  </span>
+                </div>
+                <span id={resumeHelpId} className="lifecycle-field-hint">
+                  Hysteresis prevents pause/resume thrashing near the low-space boundary.
+                </span>
+                {fieldErrors.resumeFree && (
+                  <span
+                    id={resumeFreeErrId}
+                    className="lifecycle-field-error"
+                    data-testid="lifecycle-resume-free-error"
+                  >
+                    {fieldErrors.resumeFree}
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div className="lifecycle-rule-card">
+            <div className="lifecycle-rule-head">
+              <div className="lifecycle-rule-heading">
+                <h4 className="lifecycle-rule-title">
+                  <svg
+                    aria-hidden="true"
+                    className="lifecycle-icon"
+                    viewBox="0 0 16 16"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.5"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  >
+                    <path d="M8 2.2 13 4.4v3.4c0 3.1-2.1 5.4-5 6-2.9-.6-5-2.9-5-6V4.4L8 2.2Z" />
+                    <path d="M8 5.6v3" />
+                    <circle cx="8" cy="10.7" r="0.6" fill="currentColor" stroke="none" />
+                  </svg>
+                  <span>Unregistered Tracker Quarantine</span>
+                </h4>
+                <p className="lifecycle-rule-desc">
+                  Tag torrents whose tracker reports unregistered after the configured grace window
+                  elapses.
+                </p>
+              </div>
+            </div>
+
+            <div className="lifecycle-field-grid">
+              <div className={`lifecycle-field ${fieldErrors.unregisteredTag ? "has-error" : ""}`}>
+                <label htmlFor={tagId} className="lifecycle-field-label">
+                  Unregistered Tracker Tag (optional)
+                </label>
+                <div className="lifecycle-input-well">
+                  <input
+                    ref={unregisteredTagRef}
+                    id={tagId}
+                    name="unregistered_tag"
+                    type="text"
+                    className="lifecycle-input"
+                    value={draft.unregisteredTag}
+                    autoCorrect="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
+                    placeholder="e.g. unreg-quarantine"
+                    aria-invalid={fieldErrors.unregisteredTag ? "true" : "false"}
+                    aria-describedby={fieldErrors.unregisteredTag ? tagErrId : undefined}
+                    onChange={(e) => {
+                      const nextVal = e.target.value;
+                      setStatusMessage(null);
+                      const nextDraft = { ...draft, unregisteredTag: nextVal };
+                      setDraft(nextDraft);
+                      if (fieldErrors.unregisteredTag && !validateTag(nextVal)) {
+                        setFieldErrors((prev) => ({ ...prev, unregisteredTag: undefined }));
+                      }
+                    }}
+                    onBlur={() => {
+                      setTouched((prev) => ({ ...prev, unregisteredTag: true }));
+                      validateSingleField("unregisteredTag", draft);
+                    }}
+                    data-testid="lifecycle-unregistered-tag-input"
+                  />
+                </div>
+                {fieldErrors.unregisteredTag && (
+                  <span
+                    id={tagErrId}
+                    className="lifecycle-field-error"
+                    data-testid="lifecycle-tag-error"
+                  >
+                    {fieldErrors.unregisteredTag}
+                  </span>
+                )}
+              </div>
+
+              <div className={`lifecycle-field ${fieldErrors.graceSecs ? "has-error" : ""}`}>
+                <label htmlFor={graceId} className="lifecycle-field-label">
+                  Unregistered Tracker Grace Window (seconds)
+                </label>
+                <div className="lifecycle-input-well">
+                  <input
+                    ref={graceSecsRef}
+                    id={graceId}
+                    name="unregistered_grace_secs"
+                    type="text"
+                    inputMode="numeric"
+                    className="lifecycle-input has-unit tabular-nums"
+                    value={draft.graceSecsText}
+                    aria-invalid={fieldErrors.graceSecs ? "true" : "false"}
+                    aria-describedby={fieldErrors.graceSecs ? graceErrId : undefined}
+                    onChange={(e) => {
+                      const nextVal = e.target.value;
+                      setStatusMessage(null);
+                      setDraft((prev) => ({ ...prev, graceSecsText: nextVal }));
+                      if (fieldErrors.graceSecs && parseGraceSecs(nextVal).ok) {
+                        setFieldErrors((prev) => ({ ...prev, graceSecs: undefined }));
+                      }
+                    }}
+                    onBlur={() => {
+                      setTouched((prev) => ({ ...prev, graceSecs: true }));
+                      const { errors } = validateLifecycleDraft(draft);
+                      setFieldErrors((prev) => ({ ...prev, graceSecs: errors.graceSecs }));
+                    }}
+                    data-testid="lifecycle-grace-secs-input"
+                  />
+                  <span className="lifecycle-unit-suffix" aria-hidden="true">
+                    sec
+                  </span>
+                </div>
+                {fieldErrors.graceSecs && (
+                  <span
+                    id={graceErrId}
+                    className="lifecycle-field-error"
+                    data-testid="lifecycle-grace-error"
+                  >
+                    {fieldErrors.graceSecs}
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {submitError && (
+            <div
+              role="alert"
+              className="lifecycle-alert-box is-error"
+              data-testid="lifecycle-error-banner"
+            >
+              {submitError}
+            </div>
           )}
-        </div>
 
-        {submitError && (
-          <div role="alert" className="error-banner" data-testid="lifecycle-error-banner">
-            {submitError}
+          {statusMessage && (
+            <div
+              role="status"
+              className="lifecycle-alert-box is-success"
+              data-testid="lifecycle-status-msg"
+            >
+              {statusMessage}
+            </div>
+          )}
+
+          <div className="lifecycle-form-footer">
+            <span className={`lifecycle-dirty-state ${isDirty ? "" : "is-clean"}`}>
+              {isDirty ? (
+                <>
+                  <span className="lifecycle-dirty-dot" aria-hidden="true" />
+                  <span>Unsaved rule changes</span>
+                </>
+              ) : (
+                <span>Rules match active daemon configuration</span>
+              )}
+            </span>
+
+            <div className="lifecycle-actions-row">
+              <button
+                type="button"
+                className="btn-compact"
+                disabled={!isDirty || saving}
+                onClick={handleDiscard}
+                data-testid="lifecycle-cancel-btn"
+              >
+                Discard
+              </button>
+              <button
+                type="submit"
+                className="btn-primary btn-compact"
+                disabled={saving || !isDirty || !transport.updateLifecycleConfig}
+                data-testid="lifecycle-apply-btn"
+              >
+                {saving ? "Applying..." : "Apply Lifecycle Rules"}
+              </button>
+            </div>
           </div>
-        )}
+        </form>
+      </div>
 
-        {statusMessage && (
-          <div role="status" className="success-banner" data-testid="lifecycle-status-msg">
-            {statusMessage}
+      {onOpenOrphanSweeper && (
+        <div
+          className="glass-card lifecycle-orphan-card"
+          role="region"
+          aria-labelledby={orphanHeadingId}
+        >
+          <div className="lifecycle-orphan-copy">
+            <span className="lifecycle-eyebrow">Orphan File Sweeper</span>
+            <h4 id={orphanHeadingId} className="lifecycle-title">
+              Reclaim Orphaned Disk Space
+            </h4>
+            <p className="lifecycle-subtitle">
+              Quarantine-first policy: scans approved save roots for untracked files, isolates
+              candidates into .diskrete-quarantine before deletion, and requires a scan token.
+            </p>
           </div>
-        )}
-
-        <div className="lifecycle-actions-row">
           <button
             type="button"
-            className="btn-compact"
-            disabled={!isDirty || saving}
-            onClick={handleDiscard}
-            data-testid="lifecycle-cancel-btn"
+            className="btn-compact lifecycle-orphan-trigger"
+            onClick={onOpenOrphanSweeper}
+            data-testid="open-orphan-sweeper-btn"
           >
-            Discard
-          </button>
-          <button
-            type="submit"
-            className="btn-primary btn-compact"
-            disabled={saving || !isDirty || !transport.updateLifecycleConfig}
-            data-testid="lifecycle-apply-btn"
-          >
-            {saving ? "Applying..." : "Apply Lifecycle Rules"}
+            <svg
+              aria-hidden="true"
+              className="lifecycle-icon"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <path d="M3 5h10l-.8 8.2a1 1 0 0 1-1 .8H4.8a1 1 0 0 1-1-.8L3 5Z" />
+              <path d="M2 5h12" />
+              <path d="M6 5V3.5a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1V5" />
+            </svg>
+            <span>Scan &amp; Sweep Orphan Files...</span>
           </button>
         </div>
-      </form>
+      )}
     </section>
   );
 };

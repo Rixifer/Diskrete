@@ -30,6 +30,8 @@ function formatConnectionLabel(wsState: WsConnectionState): string {
     case "disconnected":
     case "error":
       return "Offline";
+    default:
+      return "Connecting";
   }
 }
 
@@ -568,7 +570,7 @@ export const PrivacyStatusPill: React.FC<PrivacyStatusPillProps> = ({
           }}
           className={`privacy-pill is-sidebar-card ${pillStateClass}`}
           data-testid="privacy-pill-btn"
-          aria-label="Network route status — open Privacy & Network Setup"
+          aria-label="Network route status: open Privacy & Network Setup"
           aria-describedby={isTipOpen ? tooltipId : undefined}
         >
           <span className="sb-route-line1">
@@ -603,159 +605,187 @@ export const PrivacyStatusPill: React.FC<PrivacyStatusPillProps> = ({
         {tooltipNode &&
           (typeof document !== "undefined" ? createPortal(tooltipNode, document.body) : tooltipNode)}
 
-        <div className="sb-kv">
-          <SidebarKvHintRow
-            rowTestId="watchdog-row-session"
-            label="Session"
-            hintTitle="Session & Connection"
-            hintBody={sessionHintBody}
-            value={
-              <span className="sb-kv-v transport-status-line">
-                <span className="status-chip" data-testid="transport-mode-badge">
-                  {transportMode === "ipc" ? "Local" : "Remote"}
-                </span>
-                {scope !== "Admin" && (
-                  <>
-                    <span className="status-divider" aria-hidden="true" />
-                    <span className="status-chip status-chip-scope" data-testid="active-scope-badge">
-                      {formatScopeLabel(scope)}
-                    </span>
-                  </>
-                )}
-                <span className="status-divider" aria-hidden="true" />
-                <span className={`status-chip ws-${wsState}`} data-testid="ws-state-badge">
-                  <span>{connectionLabel}</span>
-                </span>
-              </span>
-            }
-          />
+        {privacyHealth && (privacyHealth.ipv6_leak_risk || !privacyHealth.compartment_ready || privacyHealth.external_ip_warning) && (
+          <button
+            type="button"
+            className="sb-shield-alert"
+            onClick={onOpenWizard}
+            data-testid="sb-shield-alert"
+          >
+            <span className="sb-shield-alert-text">
+              {!privacyHealth.compartment_ready
+                ? "Route offline · Paused"
+                : privacyHealth.external_ip_warning
+                  ? "Exit IP mismatch · Check"
+                  : "IPv6 Leak Risk · Fix"}
+            </span>
+            <span aria-hidden="true">›</span>
+          </button>
+        )}
 
-          {privacyHealth && (
-            <div className="privacy-watchdog-row is-sidebar-kv" data-testid="privacy-watchdog-row">
-              {privacyHealthStale && (
-                <SidebarKvHintRow
-                  rowTestId="watchdog-row-stale"
-                  label="Health"
-                  hintTitle="Live Status Unavailable"
-                  hintBody="Diskrete could not refresh live route health on the last check. Values shown are from the previous reading."
-                  value={
-                    <span className="watchdog-chip watchdog-chip-warn" data-testid="watchdog-stale-warn">
-                      Status unavailable
-                    </span>
-                  }
-                />
-              )}
-              {!privacyHealth.compartment_ready && (
-                <SidebarKvHintRow
-                  rowTestId="watchdog-row-tunnel"
-                  label="Tunnel"
-                  hintTitle="Protected Route Offline"
-                  hintBody="Your configured VPN or proxy route is offline. With kill-switch active, torrent traffic stays paused until it recovers."
-                  actionCue="Click to open Privacy & Network Setup."
-                  onAction={onOpenWizard}
-                  value={
-                    <span className="watchdog-chip watchdog-chip-warn" data-testid="watchdog-tunnel-down">
-                      Route offline
-                    </span>
-                  }
-                />
-              )}
+        <details className="sb-network-details" data-testid="sb-network-details">
+          <summary className="sb-network-details-summary">
+            <span>Network details</span>
+            <span className="sb-details-chevron" aria-hidden="true">
+              ▾
+            </span>
+          </summary>
+          <div className="sb-kv">
+            <div className="sb-kv-grid">
               <SidebarKvHintRow
-                rowTestId="watchdog-row-dns"
-                label="DNS"
-                hintTitle={`DNS: ${formatDnsPolicyLabel(privacyHealth.dns_policy)}`}
-                hintBody="Tracker lookups stay inside your protected route instead of using your ISP's DNS."
+                rowTestId="watchdog-row-session"
+                label="Session"
+                hintTitle="Session & Connection"
+                hintBody={sessionHintBody}
                 value={
-                  <span className="sb-kv-v watchdog-chip" data-testid="watchdog-dns-chip">
-                    {formatDnsPolicyLabel(privacyHealth.dns_policy)}
+                  <span className="sb-kv-v transport-status-line">
+                    <span className="status-chip" data-testid="transport-mode-badge">
+                      {transportMode === "ipc" ? "Local" : "Remote"}
+                    </span>
+                    {scope !== "Admin" && (
+                      <>
+                        <span className="status-divider" aria-hidden="true" />
+                        <span className="status-chip status-chip-scope" data-testid="active-scope-badge">
+                          {formatScopeLabel(scope)}
+                        </span>
+                      </>
+                    )}
+                    <span className="status-divider" aria-hidden="true" />
+                    <span className={`status-chip ws-${wsState}`} data-testid="ws-state-badge">
+                      <span>{connectionLabel}</span>
+                    </span>
                   </span>
                 }
               />
-              {privacyHealth.total_peers > 0 && (
-                <SidebarKvHintRow
-                  rowTestId="watchdog-row-enc"
-                  label="Obfuscated"
-                  hintTitle={`Obfuscated ${privacyHealth.encrypted_peers}/${privacyHealth.total_peers}`}
-                  hintBody="Connected peers using MSE/PE stream obfuscation to resist passive traffic-shaping (use a VPN for confidentiality)."
-                  value={
-                    <span className="sb-kv-v watchdog-chip" data-testid="watchdog-enc-chip">
-                      {privacyHealth.encrypted_peers}/{privacyHealth.total_peers}
-                    </span>
-                  }
-                />
-              )}
-              {privacyHealth.blocked_internal_peers > 0 && (
-                <SidebarKvHintRow
-                  rowTestId="watchdog-row-blocked"
-                  label="Blocked"
-                  hintTitle={`Blocked Local Peers (${privacyHealth.blocked_internal_peers})`}
-                  hintBody="Peers on private or local-network IPs automatically blocked to prevent LAN leaks."
-                  value={
-                    <span className="sb-kv-v watchdog-chip" data-testid="watchdog-blocked-chip">
-                      {privacyHealth.blocked_internal_peers} local
-                    </span>
-                  }
-                />
-              )}
-              {privacyHealth.mapped_external_port && (
-                <SidebarKvHintRow
-                  rowTestId="watchdog-row-port"
-                  label="Port"
-                  hintTitle={`Port ${privacyHealth.mapped_external_port}`}
-                  hintBody="Incoming port forwarded inside your VPN tunnel so more peers can connect."
-                  value={
-                    <span className="sb-kv-v watchdog-chip watchdog-chip-port" data-testid="watchdog-port-chip">
-                      {privacyHealth.mapped_external_port}
-                    </span>
-                  }
-                />
-              )}
-              {privacyHealth.ipv6_leak_risk && (
-                <SidebarKvHintRow
-                  rowTestId="watchdog-row-ipv6"
-                  label="IPv6"
-                  hintTitle="IPv6 Leak Risk"
-                  hintBody="Diskrete itself remains locked inside your VPN. Another network adapter on this device has IPv6 enabled, so other apps may send IPv6 traffic outside an IPv4-only VPN. Use a dual-stack VPN or turn off OS IPv6 if other apps must stay inside the tunnel."
-                  actionCue="Click to open Privacy & Network Setup."
-                  onAction={onOpenWizard}
-                  value={
-                    <span className="watchdog-chip watchdog-chip-warn" data-testid="watchdog-ipv6-warn">
-                      Leak Risk
-                    </span>
-                  }
-                />
-              )}
-              {privacyHealth.ipv6_leak_risk_unknown && (
-                <SidebarKvHintRow
-                  rowTestId="watchdog-row-ipv6-unknown"
-                  label="IPv6"
-                  hintTitle="IPv6 Check Unavailable"
-                  hintBody="Diskrete could not inspect other network adapters on this device for IPv6 leak risk."
-                  value={
-                    <span className="watchdog-chip" data-testid="watchdog-ipv6-unknown">
-                      IPv6 check unavailable
-                    </span>
-                  }
-                />
-              )}
-              {privacyHealth.external_ip_warning && (
-                <SidebarKvHintRow
-                  rowTestId="watchdog-row-ext-ip"
-                  label="Exit IP"
-                  hintTitle="Passive Exit-IP Warning"
-                  hintBody={privacyHealth.external_ip_warning}
-                  actionCue="Click to open Privacy & Network Setup."
-                  onAction={onOpenWizard}
-                  value={
-                    <span className="watchdog-chip watchdog-chip-warn" data-testid="watchdog-ext-ip-warn">
-                      Mismatch
-                    </span>
-                  }
-                />
+
+              {privacyHealth && (
+                <div className="privacy-watchdog-row is-sidebar-kv" data-testid="privacy-watchdog-row">
+                  {privacyHealthStale && (
+                    <SidebarKvHintRow
+                      rowTestId="watchdog-row-stale"
+                      label="Health"
+                      hintTitle="Live Status Unavailable"
+                      hintBody="Diskrete could not refresh live route health on the last check. Values shown are from the previous reading."
+                      value={
+                        <span className="watchdog-chip watchdog-chip-warn" data-testid="watchdog-stale-warn">
+                          Status unavailable
+                        </span>
+                      }
+                    />
+                  )}
+                  {!privacyHealth.compartment_ready && (
+                    <SidebarKvHintRow
+                      rowTestId="watchdog-row-tunnel"
+                      label="Tunnel"
+                      hintTitle="Protected Route Offline"
+                      hintBody="Your configured VPN or proxy route is offline. With kill-switch active, torrent traffic stays paused until it recovers."
+                      actionCue="Click to open Privacy & Network Setup."
+                      onAction={onOpenWizard}
+                      value={
+                        <span className="watchdog-chip watchdog-chip-warn" data-testid="watchdog-tunnel-down">
+                          Route offline
+                        </span>
+                      }
+                    />
+                  )}
+                  <SidebarKvHintRow
+                    rowTestId="watchdog-row-dns"
+                    label="DNS"
+                    hintTitle={`DNS: ${formatDnsPolicyLabel(privacyHealth.dns_policy)}`}
+                    hintBody="Tracker lookups stay inside your protected route instead of using your ISP's DNS."
+                    value={
+                      <span className="sb-kv-v watchdog-chip" data-testid="watchdog-dns-chip">
+                        {formatDnsPolicyLabel(privacyHealth.dns_policy)}
+                      </span>
+                    }
+                  />
+                  {privacyHealth.total_peers > 0 && (
+                    <SidebarKvHintRow
+                      rowTestId="watchdog-row-enc"
+                      label="Obfuscated"
+                      hintTitle={`Obfuscated ${privacyHealth.encrypted_peers}/${privacyHealth.total_peers}`}
+                      hintBody="Connected peers using MSE/PE stream obfuscation to resist passive traffic-shaping (use a VPN for confidentiality)."
+                      value={
+                        <span className="sb-kv-v watchdog-chip" data-testid="watchdog-enc-chip">
+                          {privacyHealth.encrypted_peers}/{privacyHealth.total_peers}
+                        </span>
+                      }
+                    />
+                  )}
+                  {privacyHealth.blocked_internal_peers > 0 && (
+                    <SidebarKvHintRow
+                      rowTestId="watchdog-row-blocked"
+                      label="Blocked"
+                      hintTitle={`Blocked Local Peers (${privacyHealth.blocked_internal_peers})`}
+                      hintBody="Peers on private or local-network IPs automatically blocked to prevent LAN leaks."
+                      value={
+                        <span className="sb-kv-v watchdog-chip" data-testid="watchdog-blocked-chip">
+                          {privacyHealth.blocked_internal_peers} local
+                        </span>
+                      }
+                    />
+                  )}
+                  {privacyHealth.mapped_external_port && (
+                    <SidebarKvHintRow
+                      rowTestId="watchdog-row-port"
+                      label="Port"
+                      hintTitle={`Port ${privacyHealth.mapped_external_port}`}
+                      hintBody="Incoming port forwarded inside your VPN tunnel so more peers can connect."
+                      value={
+                        <span className="sb-kv-v watchdog-chip watchdog-chip-port" data-testid="watchdog-port-chip">
+                          {privacyHealth.mapped_external_port}
+                        </span>
+                      }
+                    />
+                  )}
+                  {privacyHealth.ipv6_leak_risk && (
+                    <SidebarKvHintRow
+                      rowTestId="watchdog-row-ipv6"
+                      label="IPv6"
+                      hintTitle="IPv6 Leak Risk"
+                      hintBody="Diskrete itself remains locked inside your VPN. Another network adapter on this device has IPv6 enabled, so other apps may send IPv6 traffic outside an IPv4-only VPN. Use a dual-stack VPN or turn off OS IPv6 if other apps must stay inside the tunnel."
+                      actionCue="Click to open Privacy & Network Setup."
+                      onAction={onOpenWizard}
+                      value={
+                        <span className="watchdog-chip watchdog-chip-warn" data-testid="watchdog-ipv6-warn">
+                          Leak Risk
+                        </span>
+                      }
+                    />
+                  )}
+                  {privacyHealth.ipv6_leak_risk_unknown && (
+                    <SidebarKvHintRow
+                      rowTestId="watchdog-row-ipv6-unknown"
+                      label="IPv6"
+                      hintTitle="IPv6 Check Unavailable"
+                      hintBody="Diskrete could not inspect other network adapters on this device for IPv6 leak risk."
+                      value={
+                        <span className="watchdog-chip" data-testid="watchdog-ipv6-unknown">
+                          IPv6 check unavailable
+                        </span>
+                      }
+                    />
+                  )}
+                  {privacyHealth.external_ip_warning && (
+                    <SidebarKvHintRow
+                      rowTestId="watchdog-row-ext-ip"
+                      label="Exit IP"
+                      hintTitle="Passive Exit-IP Warning"
+                      hintBody={privacyHealth.external_ip_warning}
+                      actionCue="Click to open Privacy & Network Setup."
+                      onAction={onOpenWizard}
+                      value={
+                        <span className="watchdog-chip watchdog-chip-warn" data-testid="watchdog-ext-ip-warn">
+                          Mismatch
+                        </span>
+                      }
+                    />
+                  )}
+                </div>
               )}
             </div>
-          )}
-        </div>
+          </div>
+        </details>
       </div>
     );
   }

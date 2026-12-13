@@ -1,0 +1,716 @@
+/* Diskrete UpdatesSettingsSection — Engraved Obsidian & Antique Gold
+ * Scoped strictly to .updates-section. Supports Obsidian, Graphite, Midnight, Daylight & all accents.
+ */
+
+.updates-section {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+/* Primary Dark-Glass Card Surface */
+.updates-section .updates-glass-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 18px 20px;
+  background: var(--surface);
+  border: 1px solid var(--rim-gold);
+  border-radius: var(--radius-card);
+  box-shadow: var(--shadow-tile);
+}
+
+/* Card Header */
+.updates-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px 16px;
+}
+
+.updates-card-head-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 280px;
+}
+
+.updates-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--accent);
+}
+
+.updates-card-title {
+  margin: 0;
+  font-size: 15.5px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  line-height: 1.28;
+  color: var(--text-strong);
+}
+
+.updates-card-desc {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.48;
+  color: var(--muted);
+}
+
+.updates-check-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 34px;
+  padding: 6px 15px;
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.updates-check-btn.btn-primary {
+  font-weight: 700;
+}
+
+.updates-btn-icon {
+  flex-shrink: 0;
+}
+
+.updates-btn-icon.is-spinning {
+  animation: diskrete-orbital-drift 1.1s linear infinite;
+}
+
+/* 2x2 Environment Telemetry Grid + Route Strip */
+.updates-env-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin: 0;
+}
+
+.updates-stat-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 11px 13px;
+  border-radius: var(--radius-card-sm);
+  background: var(--surface-inset);
+  border: 1px solid var(--border);
+}
+
+.updates-stat-tile dd {
+  margin: 0;
+  min-width: 0;
+}
+
+.updates-stat-label {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.updates-stat-value {
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--text-strong);
+}
+
+.updates-stat-mono {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.38;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.updates-telemetry-strip {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 16px;
+  padding: 10px 13px;
+  border-radius: var(--radius-control);
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+}
+
+.updates-telemetry-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.updates-telemetry-cell dd {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.updates-manifest-well {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 10px 13px;
+  border-radius: var(--radius-control);
+  background: var(--surface-inset);
+  border: 1px solid var(--border);
+}
+
+.updates-manifest-well dd {
+  margin: 0;
+}
+
+.updates-mono-value {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.updates-sha256 {
+  display: block;
+  word-break: break-all;
+  color: var(--text-strong);
+}
+
+/* Pill-Less Dual-Coded Semantic Status Indicators */
+.updates-inline-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.updates-inline-status svg {
+  flex-shrink: 0;
+}
+
+.updates-inline-status.is-ok {
+  color: var(--ok);
+}
+
+.updates-inline-status.is-warn {
+  color: var(--warn);
+}
+
+.updates-inline-status.is-crimson {
+  color: var(--crimson-text);
+}
+
+.updates-inline-status.is-accent {
+  color: var(--accent-bright);
+}
+
+.updates-inline-status.is-slate {
+  color: var(--slate-text);
+}
+
+/* Notices (Errors, Success, Package Manager Hint) */
+.updates-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 10px 13px;
+  border-radius: var(--radius-control);
+  font-size: 12.5px;
+  line-height: 1.45;
+  border: 1px solid var(--border);
+  background: var(--surface-1);
+  color: var(--text);
+  animation: diskrete-popover-in 160ms var(--ease-spring) both;
+}
+
+.updates-notice-icon {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.updates-notice.is-error {
+  border-color: rgba(200, 34, 50, 0.42);
+  background: var(--crimson-soft);
+  color: var(--text-strong);
+}
+
+.updates-notice.is-error .updates-notice-icon {
+  color: var(--crimson-text);
+}
+
+.updates-notice.is-warn {
+  border-color: rgba(224, 180, 88, 0.36);
+  background: rgba(224, 180, 88, 0.08);
+  color: var(--text-strong);
+}
+
+.updates-notice.is-warn .updates-notice-icon {
+  color: var(--warn);
+}
+
+.updates-notice.is-success {
+  border-color: rgba(78, 196, 147, 0.36);
+  background: rgba(78, 196, 147, 0.09);
+  color: var(--text-strong);
+}
+
+.updates-notice.is-success .updates-notice-icon {
+  color: var(--ok);
+}
+
+/* Auto-Check & Manifest Form inside Card 1 */
+.updates-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+
+.updates-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 14px;
+  border-radius: var(--radius-control);
+  background: var(--surface-inset);
+  border: 1px solid var(--border);
+}
+
+.updates-toggle-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.updates-field-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-strong);
+  cursor: pointer;
+}
+
+.updates-field-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.updates-controls-grid {
+  display: grid;
+  grid-template-columns: minmax(190px, 240px) minmax(0, 1fr);
+  gap: 12px;
+  align-items: start;
+}
+
+.updates-controls-grid.is-single-col {
+  grid-template-columns: minmax(0, 280px);
+}
+
+.updates-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.updates-field label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.updates-field select,
+.updates-field input[type="url"] {
+  width: 100%;
+  min-height: 36px;
+  padding: 7px 11px;
+  border-radius: var(--radius-control);
+  background: var(--surface-inset);
+  border: 1px solid var(--border-strong);
+  color: var(--text-strong);
+  font-size: 12.5px;
+  color-scheme: var(--color-scheme, dark);
+  transition:
+    border-color var(--dur-micro, 140ms) var(--ease-snappy, ease),
+    background-color var(--dur-micro, 140ms) var(--ease-snappy, ease);
+}
+
+.updates-field input[type="url"] {
+  font-family: var(--font-mono);
+}
+
+.updates-field select:hover:not(:disabled),
+.updates-field input[type="url"]:hover:not(:disabled) {
+  border-color: var(--rim-gold-top);
+}
+
+.updates-field input[type="url"]::placeholder {
+  color: var(--muted-soft);
+}
+
+.updates-field input[type="url"][aria-invalid="true"] {
+  border-color: var(--crimson-text);
+}
+
+.updates-field-error {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--crimson-text);
+}
+
+.updates-form-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  padding-top: 4px;
+}
+
+.updates-dirty-hint {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.updates-dirty-hint.is-dirty {
+  color: var(--warn);
+  font-weight: 600;
+}
+
+.updates-actions-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.updates-actions-row .btn-compact,
+.updates-actions-row .btn-primary {
+  min-height: 34px;
+  padding: 6px 15px;
+  font-size: 12.5px;
+}
+
+/* Release Candidate & Staged Installer Card */
+.updates-release-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+}
+
+.updates-release-meta {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+/* SHA-256 & Artifact Digest Well */
+.updates-digest-well {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 12px 14px;
+  border-radius: var(--radius-control);
+  background: var(--surface-inset);
+  border: 1px solid var(--border);
+}
+
+.updates-digest-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.updates-digest-row + .updates-digest-row {
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.updates-digest-inline {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+}
+
+.updates-artifact-size {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+/* Scrollable Release & Verification Summary Well */
+.updates-notes-well {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 148px;
+  overflow-y: auto;
+  padding: 11px 13px;
+  border-radius: var(--radius-control);
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}
+
+.updates-notes-title {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.updates-notes-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.updates-notes-item {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.updates-notes-key {
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.updates-notes-val {
+  color: var(--text);
+  font-weight: 500;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+/* Accessible Native <progress> Bar for Download / Install / Staged Verification */
+.updates-progress-well {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 11px 13px;
+  border-radius: var(--radius-control);
+  background: var(--surface-inset);
+  border: 1px solid var(--rim-gold);
+}
+
+.updates-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  font-size: 12px;
+}
+
+.updates-progress-label {
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.updates-progress-metrics {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent-bright);
+}
+
+.updates-progress-well.is-verified .updates-progress-metrics {
+  color: var(--ok);
+}
+
+progress.updates-progress-bar {
+  appearance: none;
+  -webkit-appearance: none;
+  display: block;
+  width: 100%;
+  height: 7px;
+  border: 0 solid;
+  border-radius: var(--radius-pill);
+  overflow: clip;
+  background: var(--surface-2);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.35);
+  container-type: inline-size;
+  --updates-bar-fill: linear-gradient(
+    90deg,
+    var(--accent-deep) 0%,
+    var(--accent) 56%,
+    var(--accent-bright) 100%
+  );
+  --updates-indeterminate-size: 34%;
+  --updates-indeterminate-dur: 1.4s;
+}
+
+progress.updates-progress-bar.is-verified {
+  --updates-bar-fill: linear-gradient(90deg, var(--accent) 0%, var(--ok) 100%);
+}
+
+progress.updates-progress-bar::-webkit-progress-bar {
+  background: transparent;
+}
+
+progress.updates-progress-bar::-webkit-progress-value {
+  background: var(--updates-bar-fill);
+  border-radius: var(--radius-pill);
+  transition: inline-size var(--dur-meter, 350ms) var(--ease-spring, ease);
+}
+
+progress.updates-progress-bar::-moz-progress-bar {
+  background: var(--updates-bar-fill);
+  border-radius: var(--radius-pill);
+  transition: inline-size var(--dur-meter, 350ms) var(--ease-spring, ease);
+}
+
+progress.updates-progress-bar:indeterminate::-webkit-progress-value {
+  animation: updates-progress-sweep var(--updates-indeterminate-dur) infinite linear;
+}
+
+progress.updates-progress-bar:indeterminate::-moz-progress-bar {
+  animation: updates-progress-sweep var(--updates-indeterminate-dur) infinite linear;
+}
+
+@keyframes updates-progress-sweep {
+  from,
+  to {
+    inline-size: var(--updates-indeterminate-size);
+    margin-right: auto;
+  }
+  from {
+    translate: -100%;
+  }
+  to {
+    translate: 100cqi;
+  }
+}
+
+.updates-security-note {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.updates-idle-note {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.48;
+  color: var(--muted);
+}
+
+/* Daylight Theme Adjustments */
+:root[data-theme="daylight"] .updates-inline-status.is-accent,
+.app-shell[data-theme="daylight"] .updates-inline-status.is-accent {
+  color: var(--accent-strong);
+}
+
+:root[data-theme="daylight"] .updates-progress-metrics,
+.app-shell[data-theme="daylight"] .updates-progress-metrics {
+  color: var(--accent-strong);
+}
+
+:root[data-theme="daylight"] .updates-progress-well.is-verified .updates-progress-metrics,
+.app-shell[data-theme="daylight"] .updates-progress-well.is-verified .updates-progress-metrics {
+  color: var(--ok);
+}
+
+:root[data-theme="daylight"] .updates-notice.is-error,
+.app-shell[data-theme="daylight"] .updates-notice.is-error {
+  background: #fef2f2;
+  border-color: rgba(185, 28, 28, 0.28);
+  color: #7f1d1d;
+}
+
+:root[data-theme="daylight"] .updates-notice.is-warn,
+.app-shell[data-theme="daylight"] .updates-notice.is-warn {
+  background: #fffbeb;
+  border-color: rgba(161, 98, 7, 0.28);
+  color: #78350f;
+}
+
+:root[data-theme="daylight"] .updates-notice.is-success,
+.app-shell[data-theme="daylight"] .updates-notice.is-success {
+  background: #ecfdf5;
+  border-color: rgba(4, 120, 87, 0.28);
+  color: #064e3b;
+}
+
+:root[data-theme="daylight"] progress.updates-progress-bar,
+.app-shell[data-theme="daylight"] progress.updates-progress-bar {
+  box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.10);
+}
+
+/* Responsive Breakpoints */
+@media (max-width: 720px) {
+  .updates-env-grid,
+  .updates-telemetry-strip,
+  .updates-controls-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .updates-toggle-row {
+    align-items: flex-start;
+  }
+
+  .updates-notes-item {
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .updates-notes-val {
+    text-align: left;
+  }
+}
+
+/* Reduced Motion */
+@media (prefers-reduced-motion: reduce) {
+  .updates-notice {
+    animation: none;
+  }
+
+  .updates-btn-icon.is-spinning {
+    animation: none;
+  }
+
+  progress.updates-progress-bar {
+    --updates-indeterminate-dur: 10s;
+  }
+}

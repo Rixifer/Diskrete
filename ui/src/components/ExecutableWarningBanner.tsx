@@ -71,7 +71,7 @@ export const ExecutableWarningBanner: React.FC<ExecutableWarningBannerProps> = (
           <span className="calm-notice-dot" aria-hidden="true" />
           <span>
             Software package (<code className="mono-calm">{previewNames}</code>
-            {suffix}) — scan locally in Files if unsure.
+            {suffix}) - scan locally in Files if unsure.
           </span>
         </div>
         <button
@@ -111,7 +111,7 @@ export const ExecutableWarningBanner: React.FC<ExecutableWarningBannerProps> = (
         {flaggedFiles.slice(0, 6).map((item, idx) => (
           <li key={`${item.raw}-${idx}`} dir="ltr">
             <code className="mono-danger">{item.safeDisplayName}</code>
-            {" — "}
+            {" - "}
             <span>{item.reasons.join("; ")}</span>
           </li>
         ))}

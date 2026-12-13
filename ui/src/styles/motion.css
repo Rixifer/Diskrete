@@ -1,0 +1,566 @@
+/* Diskrete Motion Language Tokens & Keyframes
+ * Distilled from ShareX animation captures (2026-12) and BitTorrent Swarm Seeding choreography.
+ * GPU-composited properties only.
+ */
+
+:root {
+  --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-snappy: cubic-bezier(0.2, 0.9, 0.3, 1);
+  --ease-smooth: cubic-bezier(0.4, 0, 0.2, 1);
+
+  --dur-micro: 140ms;
+  --dur-stagger: 45ms;
+  --dur-panel: 240ms;
+  --dur-meter: 350ms;
+}
+
+@keyframes diskrete-blur-reveal {
+  from {
+    opacity: 0;
+    filter: blur(4px);
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    filter: blur(0);
+    transform: translateY(0);
+  }
+}
+
+@keyframes diskrete-sheet-rise {
+  from {
+    opacity: 0;
+    transform: translateY(12px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes diskrete-popover-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes diskrete-halo-pulse {
+  0%,
+  100% {
+    opacity: 0.78;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.32;
+    transform: scale(1.65);
+  }
+}
+
+@keyframes diskrete-orbital-drift {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Brand Mark Metallic Gradient Stops (Theme & Accent Responsive) */
+.brand-stop-ink-hi {
+  stop-color: var(--brand-ink-hi, #fbf6ea);
+}
+
+.brand-stop-ink-base {
+  stop-color: var(--brand-ink-base, #ede5d4);
+}
+
+.brand-stop-ink-lo {
+  stop-color: var(--brand-ink-lo, #c9beaa);
+}
+
+.brand-stop-gold-bright {
+  stop-color: var(--accent-bright, #e5cb89);
+}
+
+.brand-stop-gold-mid {
+  stop-color: var(--accent, #c8a862);
+}
+
+.brand-stop-gold-deep {
+  stop-color: var(--accent-deep, #7d622c);
+}
+
+.brand-stop-sheen-peak {
+  stop-color: var(--brand-sheen-peak, #fff9eb);
+}
+
+.brand-stop-slate {
+  stop-color: var(--slate-text, #7fa7bf);
+}
+
+/* Brushed Hardened-Steel / Silver Shackle Gradient Stops (active ONLY during animation) */
+.brand-stop-steel-hi {
+  stop-color: #f4f7fb;
+}
+
+.brand-stop-steel-mid {
+  stop-color: #c2cbd6;
+}
+
+.brand-stop-steel-lo {
+  stop-color: #7c8795;
+}
+
+.brand-stop-steel-rim {
+  stop-color: #dbe2ea;
+}
+
+:root[data-theme="daylight"] .brand-stop-steel-hi,
+.app-shell[data-theme="daylight"] .brand-stop-steel-hi,
+.pair-intake-shell[data-theme="daylight"] .brand-stop-steel-hi,
+[data-theme="daylight"] .brand-stop-steel-hi {
+  stop-color: #d4dce5;
+}
+
+:root[data-theme="daylight"] .brand-stop-steel-mid,
+.app-shell[data-theme="daylight"] .brand-stop-steel-mid,
+.pair-intake-shell[data-theme="daylight"] .brand-stop-steel-mid,
+[data-theme="daylight"] .brand-stop-steel-mid {
+  stop-color: #939eab;
+}
+
+:root[data-theme="daylight"] .brand-stop-steel-lo,
+.app-shell[data-theme="daylight"] .brand-stop-steel-lo,
+.pair-intake-shell[data-theme="daylight"] .brand-stop-steel-lo,
+[data-theme="daylight"] .brand-stop-steel-lo {
+  stop-color: #545d68;
+}
+
+:root[data-theme="daylight"] .brand-stop-steel-rim,
+.app-shell[data-theme="daylight"] .brand-stop-steel-rim,
+.pair-intake-shell[data-theme="daylight"] .brand-stop-steel-rim,
+[data-theme="daylight"] .brand-stop-steel-rim {
+  stop-color: #bcc6d1;
+}
+
+/* Opaque Vault Interior Plate Stops */
+.brand-stop-plate-center {
+  stop-color: #161519;
+}
+
+.brand-stop-plate-edge {
+  stop-color: #08080a;
+}
+
+:root[data-theme="daylight"] .brand-stop-plate-center,
+.app-shell[data-theme="daylight"] .brand-stop-plate-center,
+.pair-intake-shell[data-theme="daylight"] .brand-stop-plate-center,
+[data-theme="daylight"] .brand-stop-plate-center {
+  stop-color: #24221d;
+}
+
+:root[data-theme="daylight"] .brand-stop-plate-edge,
+.app-shell[data-theme="daylight"] .brand-stop-plate-edge,
+.pair-intake-shell[data-theme="daylight"] .brand-stop-plate-edge,
+[data-theme="daylight"] .brand-stop-plate-edge {
+  stop-color: #131210;
+}
+
+/* Wordmark Centered Vault Lockup (Hybrid 1+3) */
+.brand-wordmark-lockup {
+  position: relative;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0;
+  line-height: 1;
+  overflow: visible;
+}
+
+.brand-mark {
+  overflow: visible;
+  position: relative;
+  z-index: 2;
+}
+
+.brand-wordmark-lockup .brand-wordmark-tail,
+.brand-wordmark-lockup .pair-wordmark-tail {
+  position: relative;
+  z-index: 1;
+  display: inline-block;
+  transform-origin: 42% 55%;
+  will-change: transform, opacity, filter;
+}
+
+/* Unified Single-SVG Vault Lock Elements (Zero layer swap, zero end flash) */
+.brand-vault-spine {
+  transform-origin: 7.3px 16px;
+  opacity: 1;
+  will-change: transform, filter;
+}
+
+.brand-shackle-move {
+  opacity: 1;
+  will-change: transform, filter;
+}
+
+.brand-shackle-rot {
+  transform-origin: 19.5px 16px;
+  will-change: transform;
+}
+
+.brand-shackle-silver {
+  opacity: 0;
+  will-change: opacity;
+}
+
+.brand-vault-perimeter {
+  fill: none;
+  stroke-width: 2.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-dasharray: 100;
+  stroke-dashoffset: 100;
+  opacity: 0;
+}
+
+.brand-vault-plate,
+.brand-vault-ember,
+.brand-vault-streak,
+.brand-vault-keyhole-dot,
+.brand-vault-keyhole-slot,
+.brand-vault-seal-ring,
+.brand-vault-sheen {
+  opacity: 0;
+}
+
+.brand-vault-ember {
+  fill: var(--accent, #c8a862);
+  filter: blur(4px);
+  transform-box: fill-box;
+  transform-origin: 50% 50%;
+}
+
+/* Dead-center verification ripple scaling strictly around the full padlock silhouette center (65.5, 14.8) */
+.brand-vault-seal-ring {
+  fill: none;
+  stroke: var(--accent, #c8a862);
+  stroke-width: 1.2;
+  transform-box: fill-box;
+  transform-origin: 50% 50%;
+}
+
+.brand-vault-assembly {
+  transform-origin: 65.5px 19.2px;
+}
+
+.brand-vault-plate {
+  transform-origin: 65.5px 19.2px;
+}
+
+.brand-vault-keyhole-dot {
+  transform-origin: 65.5px 17.5px;
+}
+
+.brand-vault-keyhole-slot {
+  transform-origin: 65.5px 18.6px;
+}
+
+/* Standalone BrandLogo sheen fallback (when rendered outside BrandWordmark) */
+.brand-mark-stage {
+  transform-box: fill-box;
+  transform-origin: 50% 50%;
+}
+
+.brand-pieces-sheen {
+  transform: translateX(-34px);
+  opacity: 0;
+}
+
+.brand-mark:not(.is-vault-mode).is-animating .brand-pieces-sheen {
+  animation: brandPiecesSheenHover 680ms var(--ease-spring) 1 forwards;
+}
+
+/* ============================================================================
+   HYBRID 1+3 — 2350ms CENTERED VAULT LOCK CHOREOGRAPHY
+   ENTRY  (0–42% / 0–987ms):     'iskrete' softly blurs into horizontally motion-
+                                 blurred light streaks whipping into the newly
+                                 extruded antique-gold lock box right before the
+                                 brushed-steel shackle CLUNKS shut + centered ripple
+   HOLD   (42–65% / 987–1528ms): Poised locked padlock + metallic sheen sweep
+   RETURN (65–97% / 1528–2280ms): Crisp unlock pop, clean perimeter retract & D
+                                 return, quiet soft-focus reveal (zero streaks!)
+   ============================================================================ */
+
+.brand-wordmark-lockup.is-animating .brand-wordmark-tail,
+.brand-wordmark-lockup.is-animating .pair-wordmark-tail {
+  animation: brandVaultTail 2350ms cubic-bezier(0.32, 0, 0.18, 1) 1 forwards;
+}
+
+.brand-mark.is-vault-mode.is-animating .brand-vault-ember {
+  animation: brandVaultEmber 2350ms ease 1 forwards;
+}
+
+.brand-mark.is-vault-mode.is-animating .brand-vault-assembly {
+  animation: brandVaultRecoil 2350ms cubic-bezier(0.22, 1, 0.36, 1) 1 forwards;
+}
+
+.brand-mark.is-vault-mode.is-animating .brand-vault-spine {
+  animation: brandVaultSpine 2350ms cubic-bezier(0.22, 1, 0.36, 1) 1 forwards;
+}
+
+.brand-mark.is-vault-mode.is-animating .brand-vault-perimeter {
+  animation: brandVaultPerimeter 2350ms cubic-bezier(0.22, 1, 0.36, 1) 1 forwards;
+}
+
+.brand-mark.is-vault-mode.is-animating .brand-vault-plate {
+  animation: brandVaultPlate 2350ms ease 1 forwards;
+}
+
+.brand-mark.is-vault-mode.is-animating .brand-shackle-move {
+  animation: brandVaultShackleMove 2350ms cubic-bezier(0.22, 1, 0.36, 1) 1 forwards;
+}
+
+.brand-mark.is-vault-mode.is-animating .brand-shackle-rot {
+  animation: brandVaultShackleRot 2350ms cubic-bezier(0.22, 1, 0.36, 1) 1 forwards;
+}
+
+.brand-mark.is-vault-mode.is-animating .brand-shackle-upper {
+  animation: brandVaultShackleFuseUpper 2350ms cubic-bezier(0.22, 1, 0.36, 1) 1 forwards;
+}
+
+.brand-mark.is-vault-mode.is-animating .brand-shackle-lower {
+  animation: brandVaultShackleFuseLower 2350ms cubic-bezier(0.22, 1, 0.36, 1) 1 forwards;
+}
+
+.brand-mark.is-vault-mode.is-animating .brand-shackle-silver {
+  animation: brandVaultShackleSilver 2350ms ease 1 forwards;
+}
+
+.brand-mark.is-vault-mode.is-animating .brand-vault-keyhole-dot {
+  animation: brandVaultKeyholeDot 2350ms cubic-bezier(0.22, 1, 0.36, 1) 1 forwards;
+}
+
+.brand-mark.is-vault-mode.is-animating .brand-vault-keyhole-slot {
+  animation: brandVaultKeyholeSlot 2350ms cubic-bezier(0.22, 1, 0.36, 1) 1 forwards;
+}
+
+.brand-mark.is-vault-mode.is-animating .brand-vault-seal-ring {
+  animation: brandVaultSealRing 2350ms cubic-bezier(0.16, 1, 0.3, 1) 1 forwards;
+}
+
+.brand-mark.is-vault-mode.is-animating .brand-vault-sheen {
+  animation: brandVaultSheen 2350ms ease-in-out 1 forwards;
+}
+
+/* Intake-only light streaks (10-34% ONLY; completely silent on return) */
+.brand-mark.is-vault-mode.is-animating .brand-vault-sl-1,
+.brand-mark.is-vault-mode.is-animating .brand-vault-sl-3 {
+  animation: brandVaultStreakInL 2350ms cubic-bezier(0.4, 0, 0.15, 1) 1 forwards;
+}
+
+.brand-mark.is-vault-mode.is-animating .brand-vault-sl-2 {
+  animation: brandVaultStreakInLMid 2350ms cubic-bezier(0.4, 0, 0.15, 1) 1 forwards;
+}
+
+.brand-mark.is-vault-mode.is-animating .brand-vault-sr-1,
+.brand-mark.is-vault-mode.is-animating .brand-vault-sr-3 {
+  animation: brandVaultStreakInR 2350ms cubic-bezier(0.4, 0, 0.15, 1) 1 forwards;
+}
+
+.brand-mark.is-vault-mode.is-animating .brand-vault-sr-2 {
+  animation: brandVaultStreakInRMid 2350ms cubic-bezier(0.4, 0, 0.15, 1) 1 forwards;
+}
+
+@keyframes brandVaultTail {
+  0% { transform: translateX(0) scaleX(1); filter: blur(0px); opacity: 1; }
+  14% { transform: translateX(-0.18em) scaleX(0.82); filter: blur(8px); opacity: 0; }
+  80% { transform: translateX(-0.16em) scaleX(0.88); filter: blur(6.5px); opacity: 0; }
+  97%, 100% { transform: translateX(0) scaleX(1); filter: blur(0px); opacity: 1; }
+}
+
+@keyframes brandVaultStreakInL {
+  0%, 10% { transform: translateX(8px) scaleX(0.4); opacity: 0; }
+  17% { transform: translateX(18px) scaleX(1.15); opacity: 0.9; }
+  31%, 100% { transform: translateX(48px) scaleX(0.32); opacity: 0; }
+}
+
+@keyframes brandVaultStreakInLMid {
+  0%, 13% { transform: translateX(4px) scaleX(0.45); opacity: 0; }
+  21% { transform: translateX(16px) scaleX(1.25); opacity: 1; }
+  34%, 100% { transform: translateX(47px) scaleX(0.28); opacity: 0; }
+}
+
+@keyframes brandVaultStreakInR {
+  0%, 10% { transform: translateX(102px) scaleX(0.4); opacity: 0; }
+  17% { transform: translateX(86px) scaleX(1.15); opacity: 0.9; }
+  31%, 100% { transform: translateX(66px) scaleX(0.32); opacity: 0; }
+}
+
+@keyframes brandVaultStreakInRMid {
+  0%, 13% { transform: translateX(104px) scaleX(0.45); opacity: 0; }
+  21% { transform: translateX(86px) scaleX(1.25); opacity: 1; }
+  34%, 100% { transform: translateX(65px) scaleX(0.28); opacity: 0; }
+}
+
+@keyframes brandVaultEmber {
+  0%, 14% { opacity: 0; transform: scale(0.3); }
+  29% { opacity: 0.34; transform: scale(1.2); }
+  38%, 100% { opacity: 0; transform: scale(0.3); }
+}
+
+@keyframes brandVaultSpine {
+  0%, 2% { transform: translate(0, 0) scale(1, 1); filter: blur(0px); opacity: 1; }
+  11% { filter: blur(1.5px); }
+  19% { transform: translate(48.05px, 3.2px) scale(0.587, 0.705); filter: blur(0px); opacity: 1; }
+  24%, 73% { transform: translate(48.05px, 3.2px) scale(0.587, 0.705); opacity: 0; }
+  79% { transform: translate(48.05px, 3.2px) scale(0.587, 0.705); opacity: 1; }
+  88% { filter: blur(1.3px); }
+  96.5%, 100% { transform: translate(0, 0) scale(1, 1); filter: blur(0px); opacity: 1; }
+}
+
+@keyframes brandVaultPerimeter {
+  0%, 16% { stroke-dashoffset: 100; opacity: 0; }
+  18% { stroke-dashoffset: 84; opacity: 1; }
+  28%, 72% { stroke-dashoffset: 0; opacity: 1; }
+  79% { stroke-dashoffset: 84; opacity: 1; }
+  82%, 100% { stroke-dashoffset: 100; opacity: 0; }
+}
+
+@keyframes brandVaultPlate {
+  0%, 18% { opacity: 0; transform: scale(0.8); }
+  26%, 71.5% { opacity: 1; transform: scale(1); }
+  78.5%, 100% { opacity: 0; transform: scale(0.8); }
+}
+
+@keyframes brandVaultShackleMove {
+  0%, 3% { transform: translate(0, 0); filter: blur(0px); }
+  13% { transform: translate(24px, -13.5px); filter: blur(1.5px); }
+  24% { transform: translate(46px, -13.4px); filter: blur(0px); }
+  34.5% { transform: translate(46px, -13.6px); }
+  38.5% { transform: translate(46px, -8.4px); }
+  41.5% { transform: translate(46px, -9.0px); }
+  64.5% { transform: translate(46px, -9.0px); }
+  70% { transform: translate(46px, -13.6px); }
+  74.5% { transform: translate(46px, -13.6px); filter: blur(0px); }
+  85.5% { transform: translate(24px, -13.2px); filter: blur(1.3px); }
+  96.5%, 100% { transform: translate(0, 0); filter: blur(0px); }
+}
+
+@keyframes brandVaultShackleRot {
+  0%, 3% { transform: rotate(0deg) scale(1); }
+  24%, 73.5% { transform: rotate(-90deg) scale(0.74); }
+  96.5%, 100% { transform: rotate(0deg) scale(1); }
+}
+
+@keyframes brandVaultShackleFuseUpper {
+  0%, 5% { transform: translateY(0); }
+  23%, 74.5% { transform: translateY(0.95px); }
+  94.5%, 100% { transform: translateY(0); }
+}
+
+@keyframes brandVaultShackleFuseLower {
+  0%, 5% { transform: translateY(0); }
+  23%, 74.5% { transform: translateY(-0.95px); }
+  94.5%, 100% { transform: translateY(0); }
+}
+
+@keyframes brandVaultShackleSilver {
+  0%, 6% { opacity: 0; }
+  20%, 75.5% { opacity: 1; }
+  92.5%, 100% { opacity: 0; }
+}
+
+@keyframes brandVaultRecoil {
+  0%, 35.5% { transform: translateY(0) scale(1); }
+  39% { transform: translateY(1.9px) scale(1.026, 0.964); }
+  43.5% { transform: translateY(-0.35px) scale(0.994, 1.01); }
+  47%, 100% { transform: translateY(0) scale(1); }
+}
+
+@keyframes brandVaultKeyholeDot {
+  0%, 30% { transform: scale(0); opacity: 0; }
+  35.5%, 68% { transform: scale(1.04); opacity: 1; }
+  73.5%, 100% { transform: scale(0); opacity: 0; }
+}
+
+@keyframes brandVaultKeyholeSlot {
+  0%, 32% { transform: scaleY(0); opacity: 0; }
+  37.5%, 68% { transform: scaleY(1); opacity: 1; }
+  73%, 100% { transform: scaleY(0); opacity: 0; }
+}
+
+@keyframes brandVaultSealRing {
+  0%, 38% { transform: scale(0.84); opacity: 0; stroke-width: 1.45; }
+  41.5% { transform: scale(1.06); opacity: 0.72; stroke-width: 1.1; }
+  55%, 100% { transform: scale(1.75); opacity: 0; stroke-width: 0.25; }
+}
+
+@keyframes brandVaultSheen {
+  0%, 41% { transform: translateX(-8px) skewX(-22deg); opacity: 0; }
+  44% { opacity: 0.85; }
+  57%, 100% { transform: translateX(46px) skewX(-22deg); opacity: 0; }
+}
+
+@keyframes brandPiecesSheenHover {
+  0% { transform: translateX(-34px); opacity: 0; }
+  16% { opacity: 1; }
+  82% { opacity: 1; }
+  100% { transform: translateX(38px); opacity: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  .brand-mark-stage,
+  .brand-vault-assembly,
+  .brand-shackle-move,
+  .brand-shackle-rot,
+  .brand-shackle-upper,
+  .brand-shackle-lower,
+  .brand-shackle-silver,
+  .brand-vault-spine,
+  .brand-vault-perimeter,
+  .brand-vault-plate,
+  .brand-vault-ember,
+  .brand-vault-streak,
+  .brand-vault-keyhole-dot,
+  .brand-vault-keyhole-slot,
+  .brand-vault-seal-ring,
+  .brand-vault-sheen,
+  .brand-pieces-sheen,
+  .brand-wordmark-tail,
+  .pair-wordmark-tail {
+    animation: none !important;
+  }
+
+  .brand-shackle-silver,
+  .brand-vault-perimeter,
+  .brand-vault-plate,
+  .brand-vault-ember,
+  .brand-vault-trails,
+  .brand-vault-keyhole-dot,
+  .brand-vault-keyhole-slot,
+  .brand-vault-seal-ring,
+  .brand-vault-sheen {
+    display: none !important;
+  }
+
+  .brand-wordmark-tail,
+  .pair-wordmark-tail {
+    opacity: 1 !important;
+    filter: none !important;
+    transform: none !important;
+  }
+}

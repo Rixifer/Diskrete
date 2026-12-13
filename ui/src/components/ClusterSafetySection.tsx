@@ -76,7 +76,7 @@ export const ClusterSafetySection: React.FC<ClusterSafetySectionProps> = ({
   const visibleSharedFiles = sharedFiles.slice(0, MAX_SHARED_FILES_PREVIEW);
 
   return (
-    <section className="cluster-safety-section kv-row" data-testid="cluster-safety-section">
+    <section className="cluster-safety-section kv-row tabular-nums" data-testid="cluster-safety-section">
       <div className="kv-row-head">
         <h3 className="kv-key cluster-section-heading">Linked Cluster Safety</h3>
         <div className="file-entry-actions-left">
@@ -94,7 +94,7 @@ export const ClusterSafetySection: React.FC<ClusterSafetySectionProps> = ({
           {capabilities.canManageAutomation && transport.relocateTorrentCluster && (
             <button
               type="button"
-              className="btn-xs btn-primary"
+              className="btn-xs cluster-relocate-btn"
               onClick={() => setRelocateOpen(true)}
               data-testid="cluster-relocate-open-btn"
             >

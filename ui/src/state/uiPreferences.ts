@@ -1,4 +1,4 @@
-export type AccentPaletteId = "cyan" | "emerald" | "violet" | "amber" | "rose";
+export type AccentPaletteId = "gold" | "cyan" | "emerald" | "violet" | "amber" | "rose";
 
 export type WorkspaceThemeId = "obsidian" | "graphite" | "midnight" | "daylight";
 
@@ -29,7 +29,11 @@ export const DEFAULT_COMPACT_COLUMN_WIDTHS: Record<CompactColumnId, number> = {
   actions: 128,
 };
 
-export const DEFAULT_HIDDEN_COMPACT_COLUMNS: CompactColumnId[] = ["tracker"];
+export const DEFAULT_HIDDEN_COMPACT_COLUMNS: CompactColumnId[] = ["tracker", "peers"];
+
+export const DEFAULT_INSPECTOR_HEIGHT_PX = 340;
+export const MIN_INSPECTOR_HEIGHT_PX = 260;
+export const MAX_INSPECTOR_HEIGHT_PX = 520;
 
 export interface UiPreferences {
   theme: WorkspaceThemeId;
@@ -38,6 +42,7 @@ export interface UiPreferences {
   progressDisplay: ProgressDisplayMode;
   compactColumnWidths?: Partial<Record<CompactColumnId, number>>;
   hiddenCompactColumns?: CompactColumnId[];
+  inspectorHeightPx?: number;
   closeToTray?: boolean;
   notifyOnComplete?: boolean;
   maskNotificationTitles?: boolean;
@@ -58,12 +63,12 @@ export const WORKSPACE_THEMES: WorkspaceThemeMeta[] = [
   {
     id: "obsidian",
     label: "Obsidian",
-    subtitle: "OLED dark",
+    subtitle: "Engraved OLED",
     polarity: "dark",
-    canvasHex: "#090b0f",
-    sidebarHex: "#0c0f14",
-    surfaceHex: "#11141b",
-    accentHex: "#38bdf8",
+    canvasHex: "#050506",
+    sidebarHex: "#08080a",
+    surfaceHex: "#0b0b0d",
+    accentHex: "#c8a862",
   },
   {
     id: "graphite",
@@ -98,6 +103,7 @@ export const WORKSPACE_THEMES: WorkspaceThemeMeta[] = [
 ];
 
 export const ACCENT_PALETTES: Array<{ id: AccentPaletteId; label: string; hex: string }> = [
+  { id: "gold", label: "Antique Gold", hex: "#C8A862" },
   { id: "cyan", label: "Cyan", hex: "#38bdf8" },
   { id: "emerald", label: "Emerald", hex: "#34d399" },
   { id: "violet", label: "Violet", hex: "#a78bfa" },
@@ -107,7 +113,7 @@ export const ACCENT_PALETTES: Array<{ id: AccentPaletteId; label: string; hex: s
 
 export const DEFAULT_UI_PREFERENCES: UiPreferences = {
   theme: "obsidian",
-  accent: "cyan",
+  accent: "gold",
   density: "compact",
   progressDisplay: "bar",
   closeToTray: false,
@@ -128,7 +134,14 @@ function isTheme(v: unknown): v is WorkspaceThemeId {
 }
 
 function isAccent(v: unknown): v is AccentPaletteId {
-  return v === "cyan" || v === "emerald" || v === "violet" || v === "amber" || v === "rose";
+  return (
+    v === "gold" ||
+    v === "cyan" ||
+    v === "emerald" ||
+    v === "violet" ||
+    v === "amber" ||
+    v === "rose"
+  );
 }
 
 function isDensity(v: unknown): v is UiDensity {
@@ -173,6 +186,11 @@ function sanitizeHiddenColumns(raw: unknown): CompactColumnId[] | undefined {
   return [...new Set(filtered)];
 }
 
+export function sanitizeInspectorHeight(raw: unknown): number | undefined {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return undefined;
+  return Math.max(MIN_INSPECTOR_HEIGHT_PX, Math.min(MAX_INSPECTOR_HEIGHT_PX, Math.round(raw)));
+}
+
 export function loadUiPreferences(): UiPreferences {
   try {
     if (typeof window === "undefined" || typeof window.localStorage === "undefined") {
@@ -203,6 +221,7 @@ export function loadUiPreferences(): UiPreferences {
         : DEFAULT_UI_PREFERENCES.progressDisplay,
       compactColumnWidths: sanitizeColumnWidths(parsed.compactColumnWidths),
       hiddenCompactColumns: sanitizeHiddenColumns(parsed.hiddenCompactColumns),
+      inspectorHeightPx: sanitizeInspectorHeight(parsed.inspectorHeightPx),
       closeToTray:
         typeof parsed.closeToTray === "boolean"
           ? parsed.closeToTray

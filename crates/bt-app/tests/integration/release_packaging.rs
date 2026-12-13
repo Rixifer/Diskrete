@@ -286,6 +286,11 @@ fn ci_and_release_workflows_include_cross_platform_reproducibility_and_sbom_veri
         "Dockerfile.diskreted must wire DISKRETE_PINNED_RELEASE_PUBKEY_HEX"
     );
 
+    let iss = read_repo_file("packaging/windows/diskrete.iss");
+    for needle in ["skipifnotsilent", "ShouldAutoRelaunch", "LAUNCHAFTER"] {
+        assert!(iss.contains(needle), "diskrete.iss missing '{needle}'");
+    }
+
     let sbom_js = read_repo_file("packaging/scripts/generate_sbom_and_checksums.mjs");
     for needle in [
         "SPDX-2.3",

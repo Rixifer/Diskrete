@@ -46,8 +46,8 @@ pub use desktop::{
     DesktopBridgeError, DesktopBridgeHandler, DesktopBridgeMethod, DesktopBridgeRequest,
     DesktopBridgeResponse, DesktopShellConfig, DesktopShellMode, DesktopStreamResponse,
     LeakCheckStatus, LeakCheckStep, LeakSelfTestReport, MAX_DEEP_LINK_MAGNET_BYTES,
-    MAX_DEEP_LINK_TORRENT_BYTES, ThemePreference, TrayActionOutcome, TrayMenuAction,
-    audit_tauri_capabilities_json, audit_tauri_config_json, desktop_stream_origin,
+    MAX_DEEP_LINK_TORRENT_BYTES, PreparedInPlaceUpdate, ThemePreference, TrayActionOutcome,
+    TrayMenuAction, audit_tauri_capabilities_json, audit_tauri_config_json, desktop_stream_origin,
     preload_bridge_script, validate_strict_csp,
 };
 pub use release_check::{

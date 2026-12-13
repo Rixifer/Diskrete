@@ -13,10 +13,10 @@ import { TorrentRow } from "./TorrentRow";
 
 export const CARD_ROW_GAP = 8;
 export const DESKTOP_ROW_HEIGHT = 86;
-export const COMPACT_ROW_HEIGHT = 52;
+export const COMPACT_ROW_HEIGHT = 46;
 export const MOBILE_ROW_HEIGHT = 142;
-export const GROUP_HEADER_HEIGHT = 38;
-export const GROUP_TOP_GAP = 10;
+export const GROUP_HEADER_HEIGHT = 32;
+export const GROUP_TOP_GAP = 6;
 export const DEFAULT_VIEWPORT_HEIGHT = 560;
 export const VIRTUAL_OVERSCAN = 4;
 export const MAX_RENDERED_ROWS = 40;
@@ -39,6 +39,24 @@ function classifyTorrentGroup(t: TorrentView): QueueGroupId {
     return "completed";
   }
   return "active";
+}
+
+export function orderTorrentsForDisplay(
+  torrents: TorrentView[],
+  grouped: boolean,
+): TorrentView[] {
+  if (!grouped || torrents.length === 0) {
+    return torrents;
+  }
+  const buckets: Record<QueueGroupId, TorrentView[]> = {
+    active: [],
+    attention: [],
+    completed: [],
+  };
+  for (const t of torrents) {
+    buckets[classifyTorrentGroup(t)].push(t);
+  }
+  return [...buckets.active, ...buckets.attention, ...buckets.completed];
 }
 
 type DisplayItem =
@@ -120,6 +138,12 @@ export interface TorrentTableProps {
   onRemoveTorrent: (id: number, deleteFiles: boolean) => void;
   onNotify?: (message: string, tone?: "info" | "success" | "warn") => void;
   onOpenAddTorrent?: () => void;
+  onOpenCreateTorrent?: () => void;
+  onOpenTrackerManager?: () => void;
+  altSpeedActive?: boolean;
+  onToggleAltSpeed?: () => void;
+  ledgerTitle?: string;
+  footerSummary?: string;
 }
 
 const FILTERS: Array<{ value: TorrentFilter; label: string }> = [
@@ -180,6 +204,12 @@ export const TorrentTable: React.FC<TorrentTableProps> = ({
   onRemoveTorrent,
   onNotify,
   onOpenAddTorrent,
+  onOpenCreateTorrent,
+  onOpenTrackerManager,
+  altSpeedActive = false,
+  onToggleAltSpeed,
+  ledgerTitle,
+  footerSummary,
 }) => {
   const panelRef = useRef<HTMLElement | null>(null);
   const scrollWrapRef = useRef<HTMLDivElement | null>(null);
@@ -397,6 +427,27 @@ export const TorrentTable: React.FC<TorrentTableProps> = ({
 
     return { displayItems: items, totalHeight: cursorY + 8 };
   }, [isGroupedCompact, torrents, rowHeight, collapsedGroups, downloadRatesById, uploadRatesById]);
+
+  useEffect(() => {
+    if (selectedTorrentId === null) return;
+    const vp = viewportRef.current;
+    if (!vp || vp.clientHeight <= 0) return;
+    const target = displayItems.find(
+      (item): item is Extract<DisplayItem, { kind: "row" }> =>
+        item.kind === "row" && item.torrent.id === selectedTorrentId,
+    );
+    if (!target) return;
+    const headerPad = !isMobileLayout && density === "compact" ? 32 : 0;
+    const rowTop = target.topOffset;
+    const rowBottom = target.topOffset + target.height;
+    const viewTop = vp.scrollTop;
+    const viewBottom = vp.scrollTop + vp.clientHeight - headerPad;
+    if (rowTop < viewTop) {
+      vp.scrollTop = Math.max(0, rowTop - 4);
+    } else if (rowBottom > viewBottom) {
+      vp.scrollTop = Math.max(0, rowBottom - (vp.clientHeight - headerPad) + 4);
+    }
+  }, [selectedTorrentId, displayItems, isMobileLayout, density]);
 
   const { visibleItems, visibleRowCount } = useMemo(() => {
     const count = displayItems.length;
@@ -712,9 +763,10 @@ export const TorrentTable: React.FC<TorrentTableProps> = ({
         </search>
       )}
 
-      <div className="toolbar-secondary-row">
-        <div className="table-meta-left">
-          <span>
+      <div className={ledgerTitle ? "ledger-header-bar" : "toolbar-secondary-row"}>
+        <div className={ledgerTitle ? "ledger-title-cluster" : "table-meta-left"}>
+          {ledgerTitle && <h1 className="ledger-title">{ledgerTitle}</h1>}
+          <span className={ledgerTitle ? "ledger-count-meta" : undefined}>
             Showing <strong>{matchingCount}</strong> of <strong>{totalCount}</strong> torrents
             <span className="sr-only" data-testid="rendered-row-count">
               {visibleRowCount}
@@ -745,7 +797,8 @@ export const TorrentTable: React.FC<TorrentTableProps> = ({
           )}
         </div>
 
-        <div className="sort-controls-group">
+        <div className={ledgerTitle ? "ledger-toolbar-right" : "sort-controls-group"}>
+          <div className="sort-controls-group">
           <div className="sort-menu-wrap" ref={sortMenuRef}>
             <button
               ref={sortPickerBtnRef}
@@ -822,50 +875,105 @@ export const TorrentTable: React.FC<TorrentTableProps> = ({
           >
             {desc ? "Desc ↓" : "Asc ↑"}
           </button>
-          {!isMobileLayout && density === "compact" && onToggleColumnVisibility && (
+          {(onOpenCreateTorrent ||
+            onOpenTrackerManager ||
+            onToggleAltSpeed ||
+            (!isMobileLayout && density === "compact" && onToggleColumnVisibility)) && (
             <div className="columns-menu-wrap" ref={columnsMenuRef}>
               <button
                 ref={columnsPickerBtnRef}
                 type="button"
                 className="btn-compact"
                 data-testid="columns-picker-btn"
+                aria-label="Tools and columns"
                 aria-haspopup="true"
                 aria-expanded={columnsMenuOpen}
                 onClick={() => setColumnsMenuOpen((o) => !o)}
               >
-                Columns ▾
+                Tools ▾
               </button>
               {columnsMenuOpen && (
-                <div className="columns-menu-popover" role="group" aria-label="Visible columns">
-                  <div className="columns-menu-head">
-                    <span>Visible columns</span>
-                    {onResetColumns && (
-                      <button
-                        type="button"
-                        className="btn-xs btn-ghost"
-                        onClick={() => {
-                          onResetColumns();
-                          setColumnsMenuOpen(false);
-                        }}
-                      >
-                        Reset
-                      </button>
-                    )}
-                  </div>
-                  {COMPACT_COLUMNS.filter((c) => c.id !== "name").map((col) => {
-                    const checked = !userHiddenColumns.has(col.id);
-                    return (
-                      <label key={col.id} className="inline-check columns-menu-item">
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          data-testid={`column-toggle-${col.id}`}
-                          onChange={() => onToggleColumnVisibility(col.id)}
-                        />
-                        <span>{col.label}</span>
-                      </label>
-                    );
-                  })}
+                <div className="columns-menu-popover ledger-tools-popover" role="group" aria-label="Tools and columns">
+                  {(onOpenCreateTorrent || onOpenTrackerManager || onToggleAltSpeed) && (
+                    <div className="tools-menu-section">
+                      <div className="columns-menu-head">
+                        <span>Tools</span>
+                      </div>
+                      {onOpenCreateTorrent && (
+                        <button
+                          type="button"
+                          className="tools-menu-action"
+                          data-testid="open-create-torrent-btn"
+                          onClick={() => {
+                            setColumnsMenuOpen(false);
+                            onOpenCreateTorrent();
+                          }}
+                        >
+                          <span>Create Torrent</span>
+                        </button>
+                      )}
+                      {onOpenTrackerManager && (
+                        <button
+                          type="button"
+                          className="tools-menu-action"
+                          data-testid="open-tracker-manager-btn"
+                          onClick={() => {
+                            setColumnsMenuOpen(false);
+                            onOpenTrackerManager();
+                          }}
+                        >
+                          <span>Manage Trackers</span>
+                        </button>
+                      )}
+                      {onToggleAltSpeed && (
+                        <button
+                          type="button"
+                          className={`tools-menu-action ${altSpeedActive ? "is-active" : ""}`}
+                          data-testid="tools-alt-speed-btn"
+                          onClick={() => {
+                            setColumnsMenuOpen(false);
+                            onToggleAltSpeed();
+                          }}
+                        >
+                          <span>{altSpeedActive ? "Alt-Speed: On" : "Alt-Speed Limits"}</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  {!isMobileLayout && density === "compact" && onToggleColumnVisibility && (
+                    <div className="tools-menu-section">
+                      <div className="columns-menu-head">
+                        <span>Visible columns</span>
+                        {onResetColumns && (
+                          <button
+                            type="button"
+                            className="btn-xs btn-ghost"
+                            onClick={() => {
+                              onResetColumns();
+                              setColumnsMenuOpen(false);
+                            }}
+                          >
+                            Reset
+                          </button>
+                        )}
+                      </div>
+                      {COMPACT_COLUMNS.filter((c) => c.id !== "name").map((col) => {
+                        const checked = !userHiddenColumns.has(col.id);
+                        return (
+                          <label key={col.id} className="inline-check columns-menu-item">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              data-testid={`column-toggle-${col.id}`}
+                              onChange={() => onToggleColumnVisibility(col.id)}
+                            />
+                            <span>{col.label}</span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -883,6 +991,7 @@ export const TorrentTable: React.FC<TorrentTableProps> = ({
               <span>Server Paged</span>
             </label>
           )}
+          </div>
         </div>
       </div>
 
@@ -892,6 +1001,13 @@ export const TorrentTable: React.FC<TorrentTableProps> = ({
         </div>
       ) : (
         renderViewport()
+      )}
+
+      {footerSummary && !isMobileLayout && (
+        <footer className="ledger-footer-bar" aria-label="Session summary">
+          <span>{footerSummary}</span>
+          <span className="ledger-footer-hint">Press Ctrl+K for command palette</span>
+        </footer>
       )}
     </section>
   );

@@ -1,0 +1,668 @@
+/* Diskrete Wave 4: LeakSelfTestModal — Engraved Obsidian & Antique Gold Diagnostic Console */
+
+dialog.modal-dialog.leak-self-test-dialog[open] {
+  max-width: min(650px, calc(100vw - 24px));
+  max-height: min(88vh, 820px);
+  max-height: min(88dvh, 820px);
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--tri-wash-surface), var(--surface);
+  background-repeat: no-repeat;
+}
+
+/* Pinned Header */
+.leak-self-test-dialog .leak-modal-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 14px;
+  margin: 0;
+  padding: 20px 22px 14px;
+  border-bottom: 1px solid rgba(var(--accent-rgb), 0.14);
+  flex-shrink: 0;
+}
+
+.leak-self-test-dialog .leak-header-copy {
+  min-width: 0;
+  flex: 1;
+}
+
+.leak-self-test-dialog .leak-eyebrow {
+  margin: 0 0 4px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: var(--accent);
+}
+
+.leak-self-test-dialog .leak-modal-header h2 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.25;
+  color: var(--text-strong);
+}
+
+.leak-self-test-dialog .leak-modal-subtitle {
+  margin: 4px 0 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+/* Scrollable Diagnostic Body */
+.leak-self-test-dialog .leak-modal-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px 22px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}
+
+/* Standby Card (Pre-Run) */
+.leak-standby-card {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  border-radius: var(--radius-card-sm);
+  border: 1px solid var(--rim-gold);
+  background:
+    radial-gradient(
+      120% 90% at 15% 0%,
+      rgba(84, 122, 146, 0.12) 0%,
+      rgba(84, 122, 146, 0.03) 45%,
+      transparent 76%
+    ),
+    var(--surface-1);
+  box-shadow: var(--shadow-tile);
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.leak-standby-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.leak-standby-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  color: var(--slate-text);
+}
+
+.leak-standby-copy {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text);
+}
+
+/* Running Progress Strip */
+.leak-running-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 11px 14px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--rim-gold-top);
+  background: rgba(var(--accent-rgb), 0.08);
+  color: var(--text-strong);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.leak-pulse-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent-bright);
+  flex-shrink: 0;
+  animation: diskrete-halo-pulse 1.6s ease-in-out infinite;
+}
+
+/* Ultrahuman-Inspired Top Verdict Telemetry Summary Card */
+.leak-report {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.leak-verdict-card {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  border-radius: var(--radius-card-sm);
+  border: 1px solid var(--rim-gold);
+  background: var(--surface-1);
+  box-shadow: var(--shadow-tile);
+  padding: 15px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  animation: diskrete-blur-reveal var(--dur-panel) var(--ease-spring) both;
+}
+
+.leak-verdict-card.is-pass {
+  background:
+    radial-gradient(
+      95% 110% at 8% 0%,
+      rgba(78, 196, 147, 0.14) 0%,
+      rgba(78, 196, 147, 0.03) 48%,
+      transparent 78%
+    ),
+    var(--surface-1);
+  border-color: rgba(78, 196, 147, 0.32);
+  box-shadow: var(--shadow-tile), inset 0 1px 0 rgba(78, 196, 147, 0.24);
+}
+
+.leak-verdict-card.is-warn {
+  background:
+    radial-gradient(
+      95% 110% at 8% 0%,
+      rgba(224, 180, 88, 0.14) 0%,
+      rgba(224, 180, 88, 0.035) 48%,
+      transparent 78%
+    ),
+    var(--surface-1);
+  border-color: rgba(224, 180, 88, 0.34);
+  box-shadow: var(--shadow-tile), inset 0 1px 0 rgba(224, 180, 88, 0.24);
+}
+
+.leak-verdict-card.is-fail {
+  background:
+    radial-gradient(
+      95% 110% at 8% 0%,
+      rgba(200, 34, 50, 0.18) 0%,
+      rgba(200, 34, 50, 0.045) 50%,
+      transparent 80%
+    ),
+    var(--surface-1);
+  border-color: rgba(229, 88, 102, 0.34);
+  box-shadow: var(--shadow-tile), inset 0 1px 0 rgba(229, 88, 102, 0.26);
+}
+
+.leak-verdict-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+/* Pill-less Dual-Coded Verdict Typography */
+.leak-verdict-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  font-size: 14.5px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  line-height: 1.3;
+}
+
+.leak-verdict-status.is-pass {
+  color: var(--ok);
+}
+
+.leak-verdict-status.is-warn {
+  color: var(--warn);
+}
+
+.leak-verdict-status.is-fail {
+  color: var(--crimson-text);
+}
+
+.leak-verdict-counts {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.leak-count-pass {
+  color: var(--ok);
+}
+
+.leak-count-warn {
+  color: var(--warn);
+}
+
+.leak-count-fail {
+  color: var(--crimson-text);
+}
+
+/* Telemetry Readout Wells (3-Column Grid) */
+.leak-telemetry-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.leak-telemetry-well {
+  background: var(--surface-inset);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  padding: 9px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.leak-telemetry-label {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.leak-telemetry-value {
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--text-strong);
+  overflow-wrap: anywhere;
+}
+
+.leak-telemetry-sub {
+  font-size: 11.5px;
+  line-height: 1.3;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+/* Quiet #0B0B0D Diagnostic Probe Cards */
+.leak-steps-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.leak-step-card {
+  border-radius: var(--radius-card-sm);
+  border: 1px solid var(--rim-gold);
+  background: var(--surface);
+  box-shadow: var(--shadow-tile);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  animation: diskrete-blur-reveal var(--dur-panel) var(--ease-spring) both;
+  animation-delay: calc(var(--step-index, 0) * var(--dur-stagger));
+}
+
+.leak-step-card.is-fail {
+  border-color: rgba(200, 34, 50, 0.38);
+  box-shadow: var(--shadow-tile), inset 0 1px 0 rgba(229, 88, 102, 0.22);
+}
+
+.leak-step-card.is-warn {
+  border-color: rgba(224, 180, 88, 0.30);
+  box-shadow: var(--shadow-tile), inset 0 1px 0 rgba(224, 180, 88, 0.18);
+}
+
+.leak-step-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+}
+
+.leak-step-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  color: var(--text-strong);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.leak-step-domain-icon {
+  color: var(--muted);
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+}
+
+.leak-step-card.is-fail .leak-step-domain-icon {
+  color: var(--crimson-text);
+}
+
+.leak-step-card.is-warn .leak-step-domain-icon {
+  color: var(--warn);
+}
+
+.leak-step-card.is-pass .leak-step-domain-icon {
+  color: var(--ok);
+}
+
+/* Pill-less Dual-Coded Step Status */
+.leak-step-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.leak-step-status.is-pass {
+  color: var(--ok);
+}
+
+.leak-step-status.is-warn {
+  color: var(--warn);
+}
+
+.leak-step-status.is-fail {
+  color: var(--crimson-text);
+}
+
+.leak-step-detail {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.48;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+/* Revolut-Business-Inspired Left-Accent Remediation Guidance Block */
+.leak-remediation-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 9px 11px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border);
+  border-left-width: 3px;
+  background: var(--surface-inset);
+  margin-top: 2px;
+}
+
+.leak-remediation-card.is-fail {
+  border-color: rgba(200, 34, 50, 0.24);
+  border-left-color: var(--crimson);
+  background: rgba(200, 34, 50, 0.07);
+}
+
+.leak-remediation-card.is-warn {
+  border-color: rgba(224, 180, 88, 0.24);
+  border-left-color: var(--warn);
+  background: rgba(224, 180, 88, 0.06);
+}
+
+.leak-remediation-icon {
+  flex-shrink: 0;
+  margin-top: 1px;
+  display: inline-flex;
+}
+
+.leak-remediation-card.is-fail .leak-remediation-icon {
+  color: var(--crimson-text);
+}
+
+.leak-remediation-card.is-warn .leak-remediation-icon {
+  color: var(--warn);
+}
+
+.leak-remediation-text {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.leak-remediation-card.is-fail .leak-remediation-text strong {
+  color: var(--crimson-text);
+}
+
+.leak-remediation-card.is-warn .leak-remediation-text strong {
+  color: var(--warn);
+}
+
+/* Default-Closed Technical Confinement Disclosure */
+.leak-self-test-dialog .confinement-details {
+  border-radius: var(--radius-card-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-inset);
+  padding: 0;
+  overflow: hidden;
+}
+
+.leak-self-test-dialog .confinement-summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 11px 14px;
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-strong);
+  user-select: none;
+  transition: background-color var(--dur-micro) var(--ease-snappy);
+}
+
+.leak-self-test-dialog .confinement-summary::-webkit-details-marker {
+  display: none;
+}
+
+.leak-self-test-dialog .confinement-summary:hover {
+  background: rgba(var(--accent-rgb), 0.06);
+}
+
+.leak-self-test-dialog .confinement-summary::before {
+  content: "";
+  inline-size: 0.42rem;
+  block-size: 0.42rem;
+  flex-shrink: 0;
+  border-inline-end: 2px solid var(--accent);
+  border-block-end: 2px solid var(--accent);
+  transform: rotate(-45deg);
+}
+
+.leak-self-test-dialog .confinement-details[open] > .confinement-summary::before {
+  transform: rotate(45deg);
+}
+
+.leak-self-test-dialog .confinement-summary-title {
+  flex: 1;
+}
+
+.leak-self-test-dialog .confinement-summary-meta {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .leak-self-test-dialog .confinement-summary::before {
+    transition: transform var(--dur-micro) var(--ease-snappy);
+  }
+
+  .leak-self-test-dialog .confinement-details::details-content {
+    transition: block-size 0.22s ease-out, content-visibility 0.22s allow-discrete;
+  }
+}
+
+.leak-self-test-dialog .confinement-role-list {
+  list-style: none;
+  margin: 0;
+  padding: 0 14px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.leak-self-test-dialog .confinement-role-item {
+  border-top: 1px solid var(--border);
+  padding-top: 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.leak-self-test-dialog .confinement-role-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--text-strong);
+}
+
+.leak-self-test-dialog .confinement-role-detail {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+/* Sticky Modal Footer */
+.leak-self-test-dialog .leak-modal-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: 0;
+  padding: 13px 22px;
+  border-top: 1px solid rgba(var(--accent-rgb), 0.14);
+  background: var(--surface);
+  flex-shrink: 0;
+}
+
+.leak-footer-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  margin-left: auto;
+}
+
+.leak-footer-hint {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.leak-self-test-dialog .leak-footer-close {
+  background: transparent;
+  border-color: var(--border);
+  color: var(--muted);
+}
+
+.leak-self-test-dialog .leak-footer-close:hover:not(:disabled) {
+  background: var(--surface-2);
+  color: var(--text-strong);
+  border-color: var(--border-strong);
+}
+
+.leak-self-test-dialog .leak-run-cta {
+  min-height: 34px;
+  padding: 7px 16px;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.leak-self-test-dialog .leak-run-cta:disabled {
+  opacity: 0.68;
+  cursor: wait;
+}
+
+/* Daylight Light Theme Refinements */
+:root[data-theme="daylight"] .leak-self-test-dialog .leak-remediation-card.is-fail {
+  background: rgba(185, 28, 44, 0.06);
+  border-color: rgba(185, 28, 44, 0.22);
+  border-left-color: var(--crimson-text);
+}
+
+:root[data-theme="daylight"] .leak-self-test-dialog .leak-remediation-card.is-warn {
+  background: rgba(161, 98, 7, 0.06);
+  border-color: rgba(161, 98, 7, 0.24);
+  border-left-color: var(--warn);
+}
+
+:root[data-theme="daylight"] .leak-verdict-card.is-pass {
+  background:
+    radial-gradient(
+      95% 110% at 8% 0%,
+      rgba(4, 120, 87, 0.08) 0%,
+      transparent 70%
+    ),
+    var(--surface-1);
+}
+
+:root[data-theme="daylight"] .leak-verdict-card.is-warn {
+  background:
+    radial-gradient(
+      95% 110% at 8% 0%,
+      rgba(161, 98, 7, 0.08) 0%,
+      transparent 70%
+    ),
+    var(--surface-1);
+}
+
+:root[data-theme="daylight"] .leak-verdict-card.is-fail {
+  background:
+    radial-gradient(
+      95% 110% at 8% 0%,
+      rgba(185, 28, 44, 0.09) 0%,
+      transparent 70%
+    ),
+    var(--surface-1);
+}
+
+/* Responsive Stacking */
+@media (max-width: 640px) {
+  .leak-telemetry-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .leak-self-test-dialog .leak-modal-header,
+  .leak-self-test-dialog .leak-modal-scroll,
+  .leak-self-test-dialog .leak-modal-footer {
+    padding-left: 16px;
+    padding-right: 16px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .leak-verdict-card,
+  .leak-step-card,
+  .leak-pulse-dot {
+    animation: none;
+  }
+}

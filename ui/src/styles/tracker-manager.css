@@ -1,0 +1,835 @@
+/* Diskrete Wave 2: Tracker & Passkey Manager Modal
+ * Engraved Obsidian & Antique Gold visual lock with Revolut Business operational table ergonomics.
+ */
+
+dialog.modal-dialog.tracker-manager-modal {
+  --tm-gold-text: var(--accent-bright);
+  max-width: min(760px, calc(100vw - 24px));
+  max-height: min(88vh, 780px);
+  max-height: min(88dvh, 780px);
+  padding: 0;
+  overflow: hidden;
+}
+
+dialog.modal-dialog.tracker-manager-modal[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+:root[data-theme="daylight"] dialog.modal-dialog.tracker-manager-modal {
+  --tm-gold-text: var(--accent-strong);
+}
+
+/* Header */
+.tracker-manager-modal .tm-header {
+  padding: 18px 22px 14px;
+  margin-bottom: 0;
+  border-bottom: 1px solid rgba(var(--accent-rgb), 0.14);
+}
+
+.tracker-manager-modal .tm-title-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.tracker-manager-modal .tm-eyebrow {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--tm-gold-text);
+}
+
+.tracker-manager-modal .tm-subtitle {
+  margin: 4px 0 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+/* Top Section Tab Bar */
+.tracker-manager-modal .tm-tabs-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 22px;
+  background: var(--surface);
+  border-bottom: 1px solid rgba(var(--accent-rgb), 0.12);
+  flex-shrink: 0;
+}
+
+.tracker-manager-modal .tm-tabs {
+  display: flex;
+  align-items: stretch;
+  gap: 4px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  margin: 0;
+  border-bottom: none;
+}
+
+.tracker-manager-modal .tm-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.tracker-manager-modal .tm-tab-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 11px 12px;
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  color: var(--muted);
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  cursor: pointer;
+  transition: color var(--dur-micro) var(--ease-snappy);
+}
+
+.tracker-manager-modal .tm-tab-btn:hover:not(:disabled) {
+  color: var(--text);
+}
+
+.tracker-manager-modal .tm-tab-btn[aria-selected="true"] {
+  color: var(--text-strong);
+}
+
+.tracker-manager-modal .tm-tab-btn[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset: auto 8px 0 8px;
+  border-block-end: 2px solid var(--accent);
+}
+
+.tracker-manager-modal .tm-tab-count {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.tracker-manager-modal .tm-tab-btn[aria-selected="true"] .tm-tab-count {
+  color: var(--tm-gold-text);
+}
+
+/* Tab Panel Layout + Sticky Footer */
+.tracker-manager-modal .tm-panel {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.tracker-manager-modal .tm-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px 22px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}
+
+.tracker-manager-modal .tm-footer {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  margin-top: 0;
+  padding: 12px 22px;
+  background: var(--surface);
+  border-top: 1px solid rgba(var(--accent-rgb), 0.14);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.tracker-manager-modal .tm-footer-note {
+  font-size: 12px;
+  color: var(--muted);
+  min-width: 0;
+}
+
+.tracker-manager-modal .tm-footer-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+  flex-wrap: wrap;
+}
+
+/* Revolut Business Operational Filter & Action Strip */
+.tracker-manager-modal .tm-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.tracker-manager-modal .tm-search-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 1 1 210px;
+  min-width: 180px;
+}
+
+.tracker-manager-modal .tm-search-icon {
+  position: absolute;
+  left: 11px;
+  color: var(--muted);
+  pointer-events: none;
+  display: inline-flex;
+}
+
+.tracker-manager-modal .tm-search-input {
+  width: 100%;
+  padding: 7px 30px 7px 32px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-inset);
+  border: 1px solid var(--border);
+  color: var(--text);
+  font-size: 12.5px;
+}
+
+.tracker-manager-modal .tm-search-clear {
+  position: absolute;
+  right: 7px;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border-radius: 50%;
+  border: none;
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.tracker-manager-modal .tm-search-clear:hover {
+  color: var(--text-strong);
+  background: var(--surface-3);
+}
+
+.tracker-manager-modal .tm-filter-strip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-inset);
+  border: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+
+.tracker-manager-modal .tm-filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background-color var(--dur-micro) var(--ease-snappy),
+    border-color var(--dur-micro) var(--ease-snappy),
+    color var(--dur-micro) var(--ease-snappy);
+}
+
+.tracker-manager-modal .tm-filter-chip:hover {
+  color: var(--text);
+  background: var(--surface-1);
+}
+
+.tracker-manager-modal .tm-filter-chip[aria-pressed="true"] {
+  background: var(--accent-soft);
+  border-color: var(--rim-gold-active);
+  color: var(--text-strong);
+}
+
+.tracker-manager-modal .tm-toolbar-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+/* Quiet Operational Domain Ledger */
+.tracker-manager-modal .tm-table-shell {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card-sm);
+  overflow: hidden;
+}
+
+.tracker-manager-modal .tm-domain-table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+}
+
+.tracker-manager-modal .tm-domain-table thead th {
+  padding: 9px 12px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+  text-align: left;
+  background: var(--surface-inset);
+  border-bottom: 1px solid var(--border);
+}
+
+.tracker-manager-modal .tm-domain-table thead th.is-num,
+.tracker-manager-modal .tm-domain-table tbody td.is-num {
+  text-align: right;
+  width: 72px;
+}
+
+.tracker-manager-modal .tm-domain-table thead th.is-policy,
+.tracker-manager-modal .tm-domain-table tbody td.is-policy {
+  width: 82px;
+}
+
+.tracker-manager-modal .tm-domain-table thead th.is-actions,
+.tracker-manager-modal .tm-domain-table tbody td.is-actions {
+  text-align: right;
+  width: 124px;
+}
+
+.tracker-manager-modal .tm-domain-row {
+  background: var(--surface);
+  transition: background-color var(--dur-micro) var(--ease-snappy);
+}
+
+.tracker-manager-modal .tm-domain-row:hover {
+  background: var(--surface-1);
+}
+
+.tracker-manager-modal .tm-domain-row td {
+  padding: 10px 12px;
+  font-size: 12.5px;
+  color: var(--text);
+  border-bottom: 1px solid rgba(var(--accent-rgb), 0.08);
+  vertical-align: middle;
+}
+
+.tracker-manager-modal .tm-domain-row:last-child td {
+  border-bottom: none;
+}
+
+.tracker-manager-modal .tm-domain-name {
+  display: block;
+  font-weight: 600;
+  color: var(--text-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tracker-manager-modal .tm-metric-ok {
+  color: var(--ok);
+  font-weight: 600;
+}
+
+.tracker-manager-modal .tm-metric-warn {
+  color: var(--warn);
+  font-weight: 600;
+}
+
+.tracker-manager-modal .tm-metric-danger {
+  color: var(--crimson-text);
+  font-weight: 600;
+}
+
+.tracker-manager-modal .tm-metric-zero {
+  color: var(--muted-soft);
+}
+
+.tracker-manager-modal .tm-policy-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.tracker-manager-modal .tm-policy-state.is-active {
+  color: var(--tm-gold-text);
+}
+
+.tracker-manager-modal .tm-policy-state.is-none {
+  color: var(--muted-soft);
+  font-weight: 500;
+}
+
+.tracker-manager-modal .tm-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+
+.tracker-manager-modal .tm-row-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.tracker-manager-modal .tm-row-actions .btn-xs {
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+/* Empty & Loading States */
+.tracker-manager-modal .tm-empty-box {
+  padding: 22px 16px;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-card-sm);
+  background: var(--surface-inset);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.tracker-manager-modal .tm-empty-copy {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+/* Batch Operations Segmented Rail */
+.tracker-manager-modal .tm-op-rail {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+  padding: 4px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-inset);
+  border: 1px solid var(--border);
+}
+
+.tracker-manager-modal .tm-op-btn {
+  padding: 7px 12px;
+  border-radius: var(--radius-pill);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    background-color var(--dur-micro) var(--ease-snappy),
+    border-color var(--dur-micro) var(--ease-snappy),
+    color var(--dur-micro) var(--ease-snappy);
+}
+
+.tracker-manager-modal .tm-op-btn:hover:not(:disabled) {
+  color: var(--text);
+}
+
+.tracker-manager-modal .tm-op-btn[aria-pressed="true"] {
+  background: var(--surface-2);
+  border-color: var(--rim-gold-active);
+  color: var(--tm-gold-text);
+  box-shadow: var(--shadow-tile);
+}
+
+/* Control Wells & Monospace Passkey Input */
+.tracker-manager-modal .tm-card-section {
+  background: var(--surface-inset);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card-sm);
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.tracker-manager-modal .tm-field-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tracker-manager-modal .tm-field-head label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.tracker-manager-modal .tm-field-hint {
+  font-size: 11px;
+  color: var(--slate-text);
+}
+
+.tracker-manager-modal .field-label > label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.tracker-manager-modal .tm-mono-input {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  letter-spacing: 0.02em;
+}
+
+.tracker-manager-modal .tm-passkey-row {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.tracker-manager-modal .tm-passkey-row input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.tracker-manager-modal .tm-passkey-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 12px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.tracker-manager-modal .tm-passkey-toggle[aria-pressed="true"] {
+  border-color: var(--rim-gold-active);
+  color: var(--tm-gold-text);
+  background: var(--accent-soft);
+}
+
+.tracker-manager-modal .tm-scope-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-size: 12.5px;
+}
+
+.tracker-manager-modal .tm-alert-banner {
+  margin: 0;
+  padding: 9px 12px;
+  border-radius: var(--radius-control);
+  background: var(--crimson-soft);
+  border: 1px solid rgba(200, 34, 50, 0.38);
+  color: var(--crimson-text);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+/* Scannable Dry-Run URL Diff Preview */
+.tracker-manager-modal .tm-preview-panel {
+  background: var(--surface);
+  border: 1px solid var(--rim-gold);
+  border-radius: var(--radius-card-sm);
+  overflow: hidden;
+}
+
+.tracker-manager-modal .tm-preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  background: var(--surface-inset);
+  border-bottom: 1px solid var(--border);
+}
+
+.tracker-manager-modal .tm-preview-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text-strong);
+}
+
+.tracker-manager-modal .tm-preview-stats {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.tracker-manager-modal .tm-preview-stat-accent {
+  color: var(--tm-gold-text);
+  font-weight: 600;
+}
+
+.tracker-manager-modal .tm-preview-stat-slate {
+  color: var(--slate-text);
+}
+
+.tracker-manager-modal .tm-preview-stat-crimson {
+  color: var(--crimson-text);
+  font-weight: 600;
+}
+
+.tracker-manager-modal .tm-diff-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.tracker-manager-modal .tm-diff-row {
+  padding: 10px 14px;
+  border-bottom: 1px solid rgba(var(--accent-rgb), 0.09);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tracker-manager-modal .tm-diff-row:last-child {
+  border-bottom: none;
+}
+
+.tracker-manager-modal .tm-diff-row-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.tracker-manager-modal .tm-diff-torrent {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-strong);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tracker-manager-modal .tm-diff-id {
+  color: var(--tm-gold-text);
+  margin-right: 6px;
+}
+
+.tracker-manager-modal .tm-diff-status {
+  font-size: 12px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.tracker-manager-modal .tm-diff-status.is-changed {
+  color: var(--tm-gold-text);
+}
+
+.tracker-manager-modal .tm-diff-status.is-unchanged {
+  color: var(--slate-text);
+}
+
+.tracker-manager-modal .tm-diff-urls {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.tracker-manager-modal .tm-diff-line {
+  display: grid;
+  grid-template-columns: 52px minmax(0, 1fr);
+  gap: 8px;
+  align-items: baseline;
+  padding: 4px 8px;
+  border-radius: 0 7px 7px 0;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.tracker-manager-modal .tm-diff-line.is-before {
+  background: rgba(200, 34, 50, 0.06);
+  border-left: 2px solid var(--crimson);
+}
+
+.tracker-manager-modal .tm-diff-line.is-after {
+  background: rgba(var(--accent-rgb), 0.07);
+  border-left: 2px solid var(--accent);
+}
+
+.tracker-manager-modal .tm-diff-line.is-after.is-unchanged {
+  background: rgba(84, 122, 146, 0.08);
+  border-left-color: var(--slate);
+}
+
+.tracker-manager-modal .tm-diff-tag {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.tracker-manager-modal .tm-diff-line.is-before .tm-diff-tag {
+  color: var(--crimson-text);
+}
+
+.tracker-manager-modal .tm-diff-line.is-after .tm-diff-tag {
+  color: var(--tm-gold-text);
+}
+
+.tracker-manager-modal .tm-diff-line.is-after.is-unchanged .tm-diff-tag {
+  color: var(--slate-text);
+}
+
+.tracker-manager-modal .tm-diff-url {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.tracker-manager-modal .tm-diff-line.is-before .tm-diff-url {
+  color: var(--muted);
+}
+
+.tracker-manager-modal .tm-redacted-token {
+  color: var(--slate-text);
+  font-weight: 600;
+}
+
+/* Policies List */
+.tracker-manager-modal .tm-policy-list {
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card-sm);
+  overflow: hidden;
+}
+
+.tracker-manager-modal .tm-policy-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  border-bottom: 1px solid rgba(var(--accent-rgb), 0.08);
+}
+
+.tracker-manager-modal .tm-policy-row:last-child {
+  border-bottom: none;
+}
+
+.tracker-manager-modal .tm-policy-row:hover {
+  background: var(--surface-1);
+}
+
+.tracker-manager-modal .tm-policy-info {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.tracker-manager-modal .tm-policy-domain {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tracker-manager-modal .tm-policy-specs {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+/* Responsive Narrow Stacking */
+@media (max-width: 640px) {
+  dialog.modal-dialog.tracker-manager-modal {
+    max-height: 92dvh;
+  }
+
+  .tracker-manager-modal .tm-header {
+    padding: 16px 16px 12px;
+  }
+
+  .tracker-manager-modal .tm-tabs-bar {
+    padding: 0 16px;
+  }
+
+  .tracker-manager-modal .tm-scroll {
+    padding: 14px 16px 16px;
+  }
+
+  .tracker-manager-modal .tm-footer {
+    padding: 10px 16px;
+  }
+
+  .tracker-manager-modal .tm-op-rail {
+    grid-template-columns: 1fr;
+    border-radius: var(--radius-control);
+  }
+
+  .tracker-manager-modal .tm-domain-table thead {
+    display: none;
+  }
+
+  .tracker-manager-modal .tm-domain-table,
+  .tracker-manager-modal .tm-domain-table tbody,
+  .tracker-manager-modal .tm-domain-table tr,
+  .tracker-manager-modal .tm-domain-table td {
+    display: block;
+    width: 100%;
+  }
+
+  .tracker-manager-modal .tm-domain-row {
+    padding: 10px 12px;
+    border-bottom: 1px solid rgba(var(--accent-rgb), 0.1);
+  }
+
+  .tracker-manager-modal .tm-domain-row td {
+    padding: 2px 0;
+    border-bottom: none;
+    text-align: left !important;
+    width: auto !important;
+  }
+
+  .tracker-manager-modal .tm-domain-row td[data-label]::before {
+    content: attr(data-label) ": ";
+    color: var(--muted);
+    font-size: 11.5px;
+    font-weight: 500;
+  }
+
+  .tracker-manager-modal .tm-domain-row td.is-actions {
+    margin-top: 6px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tracker-manager-modal * {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}

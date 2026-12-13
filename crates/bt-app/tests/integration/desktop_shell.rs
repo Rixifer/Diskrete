@@ -10,12 +10,13 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bt_api::{
     AddTorrentResponse, AuthStore, ControlPlaneServer, ControlServerConfig, LanHttpsConfig,
-    RateLimitConfig, RbacScope, SecurityConfig, hex_encode,
+    LanTlsIdentity, RateLimitConfig, RbacScope, SecurityConfig, UpdateConfigPatch, hex_encode,
 };
 use bt_app::{
-    BridgeWsState, DEFAULT_DESKTOP_CSP, DaemonConfig, DeepLinkIntake, DesktopBridgeHandler,
-    DesktopBridgeMethod, DesktopBridgeRequest, DesktopShellConfig, LeakCheckStatus,
-    MAX_DEEP_LINK_TORRENT_BYTES, ThemePreference, TrayMenuAction, audit_tauri_capabilities_json,
+    BridgeWsState, DEFAULT_DESKTOP_CSP, DaemonConfig, DaemonInstance, DeepLinkIntake,
+    DesktopBridgeHandler, DesktopBridgeMethod, DesktopBridgeRequest, DesktopShellConfig,
+    InstallEnvironment, LeakCheckStatus, MAX_DEEP_LINK_TORRENT_BYTES, ReleaseArtifact,
+    ReleaseManifest, ThemePreference, TrayMenuAction, audit_tauri_capabilities_json,
     audit_tauri_config_json, default_session_config, desktop_stream_origin, preload_bridge_script,
     validate_strict_csp,
 };
@@ -30,6 +31,7 @@ use bt_state::EphemeralStateStore;
 use bt_sys::ipc::LocalIpcEndpoint;
 use bt_sys::net::OsInterfaceInfo;
 use sha1::{Digest as _, Sha1};
+use sha2::Sha256;
 
 fn must<T, E: std::fmt::Display>(res: Result<T, E>, msg: &str) -> T {
     match res {
@@ -2094,5 +2096,288 @@ async fn desktop_migration_requires_source_authorization_and_imports_cleanly() {
     );
 
     let _ = handler.shutdown().await;
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepare_verified_update_install_rehashes_staged_artifact_and_fails_closed() {
+    use bt_net::TransportStream as _;
+    use ed25519_dalek::{Signer as _, SigningKey};
+
+    let preload = preload_bridge_script();
+    assert!(preload.contains("desktop_install_verified_update"));
+    assert!(preload.contains("installVerifiedUpdate"));
+
+    let base = make_temp_dir("upd-apply");
+    let save_root = base.join("downloads");
+    let data_dir = base.join("daemon");
+    must(std::fs::create_dir_all(&save_root), "mkdir save_root");
+    must(std::fs::create_dir_all(&data_dir), "mkdir data_dir");
+
+    let harness = SimNetHarness::new(0x52EA_0077);
+    let cli_ip = IpAddr::V4(Ipv4Addr::new(10, 92, 0, 2));
+    let srv_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 92));
+    harness.add_interface("cli", vec![cli_ip]);
+    harness.add_interface("srv", vec![srv_ip]);
+
+    let identity = must(LanTlsIdentity::generate(srv_ip, None), "LanTlsIdentity");
+    let client_tls = must(
+        StrictTlsConfig::with_pinned_spki_sha256(identity.spki_sha256),
+        "pinned TLS",
+    );
+    let srv_tr = harness.transport(
+        CompartmentPolicy::Clearnet {
+            dns_policy: DnsPolicy::InterfaceDnsOnly,
+        },
+        "srv",
+        client_tls.clone(),
+    );
+    let mut listener = must(srv_tr.listen_tcp(443).await, "listen 443");
+
+    let (target_triple, artifact_name) = if cfg!(windows) {
+        ("x86_64-pc-windows-msvc", "Diskrete_0.9.1_x64-setup.exe")
+    } else {
+        ("x86_64-unknown-linux-gnu", "Diskrete_0.9.1_amd64.AppImage")
+    };
+    let payload = b"verified-installer-payload-0.9.1".to_vec();
+    let payload_sha = hex_encode(&Sha256::digest(&payload));
+
+    let signing_key = SigningKey::from_bytes(&[0x55_u8; 32]);
+    let pubkey_hex = hex_encode(signing_key.verifying_key().as_bytes());
+    let manifest = ReleaseManifest {
+        version: "0.9.1".to_owned(),
+        tag: "v0.9.1".to_owned(),
+        published_at: "2026-12-10T12:00:00Z".to_owned(),
+        seq: Some(30),
+        expires_at: None,
+        artifacts: vec![ReleaseArtifact {
+            target: target_triple.to_owned(),
+            filename: artifact_name.to_owned(),
+            sha256: payload_sha.clone(),
+            size_bytes: u64::try_from(payload.len()).unwrap_or(0),
+        }],
+    };
+    let manifest_bytes = must(serde_json::to_vec_pretty(&manifest), "encode manifest");
+    let sig_bytes = hex_encode(&signing_key.sign(&manifest_bytes).to_bytes()).into_bytes();
+
+    let routes = Arc::new(BTreeMap::from([
+        ("/release-manifest.json".to_owned(), manifest_bytes),
+        ("/release-manifest.json.sig".to_owned(), sig_bytes),
+        (format!("/{artifact_name}"), payload.clone()),
+    ]));
+    let server_cfg = Arc::clone(&identity.server_config);
+    let srv_task = tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let cfg = Arc::clone(&server_cfg);
+            let routes = Arc::clone(&routes);
+            tokio::spawn(async move {
+                let Ok(mut tls) = bt_net::RustlsServerStream::accept(tcp, cfg).await else {
+                    return;
+                };
+                let mut buf = Vec::new();
+                let mut tmp = [0_u8; 2048];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let Ok(n) = tls.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    if let Some(s) = tmp.get(..n) {
+                        buf.extend_from_slice(s);
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf);
+                let path = head
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let wire = match routes.get(path) {
+                    Some(body) => {
+                        let mut out = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        )
+                        .into_bytes();
+                        out.extend_from_slice(body);
+                        out
+                    }
+                    None => {
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_vec()
+                    }
+                };
+                let _ = tls.write(&wire).await;
+                let _ = tls.flush().await;
+                let _ = tls.shutdown().await;
+            });
+        }
+    });
+
+    let cli_tr = Arc::new(harness.transport(
+        CompartmentPolicy::Clearnet {
+            dns_policy: DnsPolicy::InterfaceDnsOnly,
+        },
+        "cli",
+        client_tls.clone(),
+    ));
+    let clock: Arc<dyn Clock> = Arc::new(SimClock::new());
+    let mut sim_disk = SimDisk::new(SimDiskConfig::default(), 0x52EA_0078);
+    sim_disk.set_mounted(&save_root.to_string_lossy(), true);
+    let backend = Arc::new(SimStorageBackend::new(sim_disk));
+    let disk = Arc::new(BtDiskEngine::with_backend(
+        DiskConfig {
+            probe_io_uring: false,
+            io_threads: 1,
+            hash_threads: 1,
+            ..DiskConfig::default()
+        },
+        backend as Arc<dyn bt_disk::StorageBackend>,
+        Arc::clone(&clock),
+    ));
+    let daemon = must(
+        DaemonInstance::start_with_backends(
+            DaemonConfig {
+                data_dir: data_dir.clone(),
+                approved_save_roots: vec![save_root],
+                compartment_policy: CompartmentPolicy::Clearnet {
+                    dns_policy: DnsPolicy::InterfaceDnsOnly,
+                },
+                enable_tcp_listener: false,
+                enable_utp: false,
+                enable_dht: false,
+                ..DaemonConfig::default()
+            },
+            clock,
+            cli_tr,
+            disk as Arc<dyn SwarmDisk>,
+            Arc::new(EphemeralStateStore::new_locked()),
+            None,
+        )
+        .await,
+        "start daemon for update apply test",
+    );
+    daemon.updater().set_pinned_pubkey_hex(Some(pubkey_hex));
+    daemon.updater().set_tls_config(client_tls.clone());
+    daemon.updater().set_current_version("0.3.3");
+    daemon.updater().set_target_triple(target_triple);
+    daemon
+        .updater()
+        .set_install_environment(InstallEnvironment {
+            install_method: "standalone",
+            package_manager_hint: None,
+        });
+
+    let handler = DesktopBridgeHandler::from_embedded_daemon(daemon, ThemePreference::System);
+
+    // 1. Fails before any update is checked or downloaded.
+    assert!(handler.prepare_verified_update_install().await.is_err());
+
+    let cfg_resp = must(
+        handler
+            .request(&DesktopBridgeRequest {
+                method: DesktopBridgeMethod::Put,
+                path: "/api/v1/system/updates/config".to_owned(),
+                query: BTreeMap::new(),
+                body: Some(must(
+                    serde_json::to_value(&UpdateConfigPatch {
+                        manifest_url: Some("https://203.0.113.92/release-manifest.json".to_owned()),
+                        ..UpdateConfigPatch::default()
+                    }),
+                    "encode config patch",
+                )),
+            })
+            .await,
+        "set manifest_url",
+    );
+    assert_eq!(cfg_resp.status, 200);
+
+    let check_resp = must(
+        handler
+            .request(&DesktopBridgeRequest {
+                method: DesktopBridgeMethod::Post,
+                path: "/api/v1/system/updates/check".to_owned(),
+                query: BTreeMap::new(),
+                body: Some(serde_json::json!({})),
+            })
+            .await,
+        "check updates",
+    );
+    assert_eq!(check_resp.status, 200);
+    assert!(handler.prepare_verified_update_install().await.is_err());
+
+    let dl_resp = must(
+        handler
+            .request(&DesktopBridgeRequest {
+                method: DesktopBridgeMethod::Post,
+                path: "/api/v1/system/updates/download".to_owned(),
+                query: BTreeMap::new(),
+                body: Some(serde_json::json!({})),
+            })
+            .await,
+        "download update",
+    );
+    assert_eq!(dl_resp.status, 200);
+
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        let prepared = must(
+            handler.prepare_verified_update_install().await,
+            "prepare_verified_update_install should succeed on valid staged artifact",
+        );
+        assert_eq!(prepared.version, "0.9.1");
+        assert_eq!(prepared.filename, artifact_name);
+        assert_eq!(prepared.sha256, payload_sha);
+        assert_eq!(
+            prepared.artifact_path,
+            must(
+                std::fs::canonicalize(data_dir.join("updates").join("0.9.1").join(artifact_name)),
+                "canon staged artifact"
+            )
+        );
+
+        // Tampering with the staged file on disk must be caught by re-hashing right before apply.
+        let mut tampered = payload.clone();
+        if let Some(first) = tampered.first_mut() {
+            *first ^= 0xFF;
+        }
+        must(
+            std::fs::write(&prepared.artifact_path, &tampered),
+            "tamper staged file",
+        );
+        assert!(
+            handler.prepare_verified_update_install().await.is_err(),
+            "tampered staged artifact must fail re-verification"
+        );
+    }
+
+    // Remote thin-client mode must always reject in-place update application.
+    let remote_cfg = DesktopShellConfig::remote_thin_client(
+        "203.0.113.92:8443".to_owned(),
+        hex_encode(&identity.spki_sha256),
+        Some("tok".to_owned()),
+        None,
+    );
+    let remote_tr = Arc::new(harness.transport(
+        CompartmentPolicy::Clearnet {
+            dns_policy: DnsPolicy::InterfaceDnsOnly,
+        },
+        "cli",
+        client_tls,
+    ));
+    let remote_handler = must(
+        DesktopBridgeHandler::connect_remote_with_transport(remote_cfg, remote_tr),
+        "remote handler",
+    );
+    assert!(
+        remote_handler
+            .prepare_verified_update_install()
+            .await
+            .is_err()
+    );
+
+    let _ = handler.shutdown().await;
+    srv_task.abort();
     let _ = std::fs::remove_dir_all(&base);
 }

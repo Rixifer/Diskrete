@@ -1,7 +1,7 @@
 // Offline-shell Service Worker for Diskrete Phone Remote PWA.
 // Strictly caches allowlisted static shell assets ONLY; NEVER caches /api/, /pair, auth, or arbitrary GET paths.
 
-const SHELL_CACHE_NAME = "diskrete-shell-v1";
+const SHELL_CACHE_NAME = "diskrete-shell-v6";
 const SHELL_ASSETS = [
   "./",
   "./index.html",

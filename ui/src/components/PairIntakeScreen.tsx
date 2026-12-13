@@ -1,9 +1,10 @@
 import React, { useEffect, useRef, useState } from "react";
+import "../styles/pair-intake.css";
 import { parsePairingUrl, scrubPairingFragmentFromHistory, type ParsedPairingUrl } from "../security/pairing";
 import type { AccentPaletteId, WorkspaceThemeId } from "../state/uiPreferences";
 import type { ControlTransport } from "../transport/ControlTransport";
 import type { IssuedCredential, RbacScope } from "../types/api";
-import { BrandLogo, useBrandAnimationLatch } from "./BrandLogo";
+import { BrandWordmark, useBrandAnimationLatch } from "./BrandLogo";
 
 export interface PairIntakeScreenProps {
   transport: ControlTransport;
@@ -22,7 +23,7 @@ const AUTH_SUBTITLES: Record<AuthMethod, string> = {
 };
 
 const AUTH_METHOD_LABELS: Record<AuthMethod, string> = {
-  password: "Password Login",
+  password: "Back to Password",
   qr: "QR Pairing URL",
   token: "Bearer Token",
 };
@@ -44,7 +45,7 @@ export const PairIntakeScreen: React.FC<PairIntakeScreenProps> = ({
   transport,
   initialLocationHref,
   theme = "obsidian",
-  accent = "cyan",
+  accent = "gold",
   onAuthenticated,
 }) => {
   const [authTab, setAuthTab] = useState<AuthMethod>(() => {
@@ -251,19 +252,17 @@ export const PairIntakeScreen: React.FC<PairIntakeScreenProps> = ({
           <h1
             className="pair-wordmark"
             aria-label="Diskrete Remote"
+            onClick={triggerBrandAnimation}
             onMouseEnter={triggerBrandAnimation}
           >
-            <BrandLogo tight animating={isBrandAnimating} />
-            <span className="pair-wordmark-tail" aria-hidden="true">
-              iskrete
-            </span>
+            <BrandWordmark animating={isBrandAnimating} tailClassName="pair-wordmark-tail" />
           </h1>
           <div className="pair-remote-row">
             <span className="pair-remote-pill" aria-hidden="true">
               Remote
             </span>
           </div>
-          <p className="muted-text">{AUTH_SUBTITLES[authTab]}</p>
+          <p className="muted-text pair-subtitle">{AUTH_SUBTITLES[authTab]}</p>
         </div>
 
         {fragmentScrubbed && (
@@ -317,7 +316,7 @@ export const PairIntakeScreen: React.FC<PairIntakeScreenProps> = ({
               disabled={submitting}
               data-testid="redeem-pair-btn"
             >
-              {submitting ? "Pairing..." : "Verify & Pair"}
+              {submitting ? "Pairing..." : "Pair & Connect"}
             </button>
           </form>
         )}
@@ -410,10 +409,10 @@ export const PairIntakeScreen: React.FC<PairIntakeScreenProps> = ({
                 value={bearerScope}
                 onChange={(e) => setBearerScope(e.target.value as RbacScope)}
               >
-                <option value="StandardRemote">Standard Remote — add &amp; manage downloads</option>
-                <option value="ReadOnly">Read Only — view status</option>
-                <option value="StreamOnly">Stream Only — play media</option>
-                <option value="Admin">Admin — full control</option>
+                <option value="StandardRemote">Standard Remote · add &amp; manage downloads</option>
+                <option value="ReadOnly">Read Only · view status</option>
+                <option value="StreamOnly">Stream Only · play media</option>
+                <option value="Admin">Admin · full control</option>
               </select>
             </label>
             <button type="submit" className="btn-primary">

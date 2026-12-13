@@ -30,6 +30,11 @@ describe("Group 1: 10,000-Torrent Virtualized Scroll & rid Delta-Patch DOM Stabi
       expect(initialRows.length).toBeGreaterThan(5);
       expect(initialRows.length).toBeLessThanOrEqual(MAX_RENDERED_ROWS);
 
+      // Opt in to the optional Peers column via Tools menu so we verify both progress and peer delta patching.
+      fireEvent.click(screen.getByTestId("columns-picker-btn"));
+      fireEvent.click(screen.getByLabelText("Peers"));
+      fireEvent.click(screen.getByTestId("columns-picker-btn"));
+
       // Capture exact DOM references for sibling rows 1, 2, 4 and patched row 3.
       const row1Before = screen.getByTestId("torrent-row-1");
       const row2Before = screen.getByTestId("torrent-row-2");
@@ -155,7 +160,7 @@ describe("Group 1: 10,000-Torrent Virtualized Scroll & rid Delta-Patch DOM Stabi
     fireEvent.click(screen.getByRole("button", { name: /^Settings/i }));
     fireEvent.click(screen.getByRole("tab", { name: "Appearance" }));
     fireEvent.click(screen.getByTestId("density-toggle-compact"));
-    fireEvent.click(screen.getByTestId("sidebar-filter-all"));
+    fireEvent.click(screen.getByRole("button", { name: "Downloads" }));
     const serverPagedCheckbox = screen.getByRole("checkbox", { name: /Server Paged/i });
     fireEvent.click(serverPagedCheckbox);
     await act(async () => {
@@ -336,9 +341,12 @@ describe("Group 1: 10,000-Torrent Virtualized Scroll & rid Delta-Patch DOM Stabi
 
     fireEvent.click(screen.getByRole("button", { name: "Settings" }));
     expect(screen.getByTestId("settings-view")).toBeInTheDocument();
+    expect(screen.queryByTestId("sidebar-filter-paused")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Downloads" }));
+    expect(screen.queryByTestId("settings-view")).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByTestId("sidebar-filter-paused"));
-    expect(screen.queryByTestId("settings-view")).not.toBeInTheDocument();
     expect(screen.getByTestId("torrent-row-3")).toBeInTheDocument();
   });
 
@@ -384,7 +392,7 @@ describe("Group 1: 10,000-Torrent Virtualized Scroll & rid Delta-Patch DOM Stabi
     fireEvent.click(screen.getByRole("button", { name: "Settings" }));
     fireEvent.click(screen.getByRole("tab", { name: "Appearance" }));
     fireEvent.click(screen.getByTestId("progress-display-ratio"));
-    fireEvent.click(screen.getByTestId("sidebar-filter-all"));
+    fireEvent.click(screen.getByRole("button", { name: "Downloads" }));
 
     const row1Ratio = screen.getByTestId("torrent-row-1");
     expect(row1Ratio.querySelector(".progress-track")).toBeNull();
@@ -393,7 +401,7 @@ describe("Group 1: 10,000-Torrent Virtualized Scroll & rid Delta-Patch DOM Stabi
     fireEvent.click(screen.getByRole("button", { name: "Settings" }));
     fireEvent.click(screen.getByRole("tab", { name: "Appearance" }));
     fireEvent.click(screen.getByTestId("progress-display-bar"));
-    fireEvent.click(screen.getByTestId("sidebar-filter-all"));
+    fireEvent.click(screen.getByRole("button", { name: "Downloads" }));
 
     expect(screen.getByTestId("torrent-row-1").querySelector(".progress-track")).not.toBeNull();
   });
@@ -437,12 +445,12 @@ describe("Group 1: 10,000-Torrent Virtualized Scroll & rid Delta-Patch DOM Stabi
 
     render(<App transport={transport} initialWizardOpen={false} />);
 
-    // Desktop Add Torrent CTA lives inside the left sidebar with no duplicate in the topbar.
+    // Desktop Add Torrent CTA lives inside the floating top capsule without duplicating in the sidebar.
     const addButtons = screen.getAllByTestId("open-add-torrent-btn");
     expect(addButtons).toHaveLength(1);
     const addBtn = addButtons[0]!;
-    expect(addBtn.closest(".workspace-sidebar")).not.toBeNull();
-    expect(addBtn.closest(".workspace-topbar")).toBeNull();
+    expect(addBtn.closest(".workspace-topbar")).not.toBeNull();
+    expect(addBtn.closest(".workspace-sidebar")).toBeNull();
 
     // All three groups render cleanly.
     const activeGroup = screen.getByTestId("torrent-group-active");

@@ -93,7 +93,7 @@ describe("Group 4: Settings Progressive Disclosure & Transactional Apply / Cance
     expect(transport.updateAdminNetworkSpy).not.toHaveBeenCalled();
   });
 
-  it("supports topbar global settings search across tabs and renders the right diagnostics rail", async () => {
+  it("supports topbar global settings search across tabs and renders the clean 2-column layout", async () => {
     const user = userEvent.setup();
     const transport = new MockControlTransport({ scope: "Admin", authenticated: true });
 
@@ -102,13 +102,13 @@ describe("Group 4: Settings Progressive Disclosure & Transactional Apply / Cance
     const topbarSearch = screen.getByTestId("settings-topbar-search");
     expect(topbarSearch).toBeInTheDocument();
 
-    // Right diagnostics column shows VPN card, built-in protections checklist, and tool actions on Privacy tab.
-    const diagCol = document.querySelector(".settings-diagnostics-col");
-    expect(diagCol).not.toBeNull();
-    expect(screen.getByTestId("settings-auto-detect-card").closest(".settings-diagnostics-col")).not.toBeNull();
-    expect(screen.getByTestId("protection-defaults-bar").closest(".settings-diagnostics-col")).not.toBeNull();
-    expect(screen.getByTestId("open-leak-test-btn").closest(".settings-diagnostics-col")).not.toBeNull();
-    expect(screen.getByTestId("open-phone-qr-btn").closest(".settings-diagnostics-col")).not.toBeNull();
+    // Clean 2-column layout: right diagnostics column removed; VPN banner & shields live in primary col,
+    // and diagnostic tools live quietly at the bottom of the left categories rail.
+    expect(document.querySelector(".settings-diagnostics-col")).toBeNull();
+    expect(screen.getByTestId("settings-auto-detect-card").closest(".settings-primary-col")).not.toBeNull();
+    expect(screen.getByTestId("protection-defaults-bar").closest(".settings-primary-col")).not.toBeNull();
+    expect(screen.getByTestId("open-leak-test-btn").closest(".settings-nav-rail")).not.toBeNull();
+    expect(screen.getByTestId("open-phone-qr-btn").closest(".settings-nav-rail")).not.toBeNull();
 
     // Searching from Privacy & Network filters across all categories immediately.
     await user.type(topbarSearch, "Max Upload Rate");

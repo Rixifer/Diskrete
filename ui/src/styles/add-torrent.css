@@ -1,0 +1,652 @@
+/* Diskrete Wave 2: AddTorrentSheet
+ * Engraved Obsidian & Antique Gold styling with Revolut Business hierarchy
+ * and Opal-inspired tactile dropzone & segmented capsule switch.
+ */
+
+dialog.modal-dialog.add-torrent-dialog {
+  max-width: min(560px, calc(100vw - 24px));
+  padding: 0;
+  overflow: hidden;
+}
+
+dialog.modal-dialog.add-torrent-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+dialog.modal-dialog.add-torrent-dialog .modal-header {
+  margin-bottom: 0;
+  padding: 20px 22px 14px;
+  border-bottom: 1px solid rgba(var(--accent-rgb), 0.14);
+}
+
+.add-torrent-header-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.add-torrent-eyebrow {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.11em;
+  text-transform: uppercase;
+  color: var(--accent);
+  line-height: 1.1;
+}
+
+.add-torrent-form {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.add-torrent-scroll-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 16px 22px 18px;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}
+
+.add-torrent-reveal {
+  animation: diskrete-blur-reveal 220ms var(--ease-spring, cubic-bezier(0.22, 1, 0.36, 1)) both;
+  animation-delay: calc(var(--stagger-index, 0) * var(--dur-stagger, 45ms));
+}
+
+.add-torrent-tabpanel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  animation: diskrete-popover-in 160ms var(--ease-spring, cubic-bezier(0.22, 1, 0.36, 1)) both;
+}
+
+/* Segmented Source Switch: Frosted Full-Pill Capsule */
+dialog.modal-dialog.add-torrent-dialog .segmented-switch {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 4px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-inset);
+  border: 1px solid var(--rim-gold);
+  box-shadow: inset 0 1px 0 rgba(0, 0, 0, 0.45);
+}
+
+dialog.modal-dialog.add-torrent-dialog .segmented-switch .tab-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 34px;
+  padding: 6px 14px;
+  border-radius: var(--radius-pill);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  letter-spacing: 0.005em;
+  box-shadow: none;
+  transition:
+    color var(--dur-micro, 140ms) var(--ease-snappy, cubic-bezier(0.2, 0.9, 0.3, 1)),
+    background-color var(--dur-micro, 140ms) var(--ease-snappy, cubic-bezier(0.2, 0.9, 0.3, 1)),
+    border-color var(--dur-micro, 140ms) var(--ease-snappy, cubic-bezier(0.2, 0.9, 0.3, 1)),
+    transform var(--dur-micro, 140ms) var(--ease-snappy, cubic-bezier(0.2, 0.9, 0.3, 1));
+}
+
+dialog.modal-dialog.add-torrent-dialog .segmented-switch .tab-btn:hover:not(:disabled):not(.is-active) {
+  color: var(--text);
+  background: rgba(var(--accent-rgb), 0.06);
+  border-color: transparent;
+}
+
+dialog.modal-dialog.add-torrent-dialog .segmented-switch .tab-btn.is-active {
+  background: var(--accent-soft);
+  border-color: var(--rim-gold-active);
+  color: var(--text-strong);
+  font-weight: 600;
+  box-shadow:
+    var(--shadow-tile),
+    inset 0 1px 0 rgba(255, 246, 224, 0.16);
+}
+
+dialog.modal-dialog.add-torrent-dialog .segmented-switch .tab-btn svg {
+  flex-shrink: 0;
+  opacity: 0.85;
+}
+
+dialog.modal-dialog.add-torrent-dialog .segmented-switch .tab-btn.is-active svg {
+  color: var(--accent-bright);
+  opacity: 1;
+}
+
+/* Revolut-Style Section Cards */
+.add-torrent-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  border-radius: var(--radius-card-sm);
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+}
+
+.add-torrent-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.add-torrent-section-title {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: var(--muted);
+  line-height: 1.2;
+}
+
+.add-torrent-section-meta {
+  font-size: 11.5px;
+  color: var(--muted-soft);
+  font-family: var(--font-mono);
+}
+
+.add-torrent-field-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.add-torrent-field-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.add-torrent-field-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.add-torrent-clear-btn {
+  padding: 2px 9px;
+  min-height: 22px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  box-shadow: none;
+}
+
+.add-torrent-clear-btn:hover:not(:disabled) {
+  color: var(--text-strong);
+  border-color: var(--rim-gold-top);
+  background: var(--surface-3);
+}
+
+/* Inputs & Custom Select */
+dialog.modal-dialog.add-torrent-dialog .add-torrent-input,
+dialog.modal-dialog.add-torrent-dialog .add-torrent-select {
+  width: 100%;
+  min-height: 40px;
+  padding: 8px 12px;
+  border-radius: var(--radius-control);
+  background: var(--surface-inset);
+  border: 1px solid var(--border);
+  color: var(--text);
+  font-size: 13px;
+  transition:
+    border-color var(--dur-micro, 140ms) var(--ease-snappy, cubic-bezier(0.2, 0.9, 0.3, 1)),
+    background-color var(--dur-micro, 140ms) var(--ease-snappy, cubic-bezier(0.2, 0.9, 0.3, 1)),
+    box-shadow var(--dur-micro, 140ms) var(--ease-snappy, cubic-bezier(0.2, 0.9, 0.3, 1));
+}
+
+dialog.modal-dialog.add-torrent-dialog .add-torrent-input::placeholder {
+  color: var(--muted-soft);
+}
+
+dialog.modal-dialog.add-torrent-dialog .add-torrent-input:hover:not(:disabled),
+dialog.modal-dialog.add-torrent-dialog .add-torrent-select:hover:not(:disabled) {
+  border-color: var(--rim-gold-top);
+}
+
+dialog.modal-dialog.add-torrent-dialog .add-torrent-input:focus,
+dialog.modal-dialog.add-torrent-dialog .add-torrent-select:focus {
+  border-color: var(--accent);
+}
+
+dialog.modal-dialog.add-torrent-dialog .add-torrent-mono-input {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+}
+
+.add-torrent-select-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+dialog.modal-dialog.add-torrent-dialog .add-torrent-select {
+  appearance: none;
+  padding-right: 36px;
+  cursor: pointer;
+}
+
+dialog.modal-dialog.add-torrent-dialog .add-torrent-select:disabled {
+  opacity: 0.52;
+  cursor: not-allowed;
+}
+
+.add-torrent-select-chevron {
+  position: absolute;
+  right: 12px;
+  color: var(--muted);
+  pointer-events: none;
+  display: inline-flex;
+  align-items: center;
+}
+
+/* Parsed Magnet Preview Card */
+.add-torrent-magnet-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  background: var(--surface-inset);
+  border: 1px solid var(--rim-gold);
+}
+
+.add-torrent-magnet-preview-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.add-torrent-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--ok);
+  flex-shrink: 0;
+}
+
+.add-torrent-magnet-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-strong);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.add-torrent-magnet-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.add-torrent-hash-chip {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--accent-bright);
+  background: var(--accent-soft);
+  border: 1px solid rgba(var(--accent-rgb), 0.28);
+  border-radius: var(--radius-pill);
+  padding: 1px 8px;
+}
+
+/* Opal-Inspired Quiet Tactile Dropzone */
+.add-torrent-dropzone {
+  position: relative;
+  border-radius: var(--radius-card-sm);
+  background: var(--surface-inset);
+  border: 1px dashed var(--border-strong);
+  box-shadow: inset 0 1px 0 rgba(var(--accent-rgb), 0.08);
+  transition:
+    border-color var(--dur-micro, 140ms) var(--ease-snappy, cubic-bezier(0.2, 0.9, 0.3, 1)),
+    background-color var(--dur-micro, 140ms) var(--ease-snappy, cubic-bezier(0.2, 0.9, 0.3, 1)),
+    box-shadow var(--dur-micro, 140ms) var(--ease-snappy, cubic-bezier(0.2, 0.9, 0.3, 1));
+}
+
+.add-torrent-dropzone:hover {
+  border-color: var(--rim-gold-active);
+  background:
+    linear-gradient(
+      180deg,
+      rgba(var(--accent-rgb), 0.06) 0%,
+      rgba(var(--accent-rgb), 0) 48%
+    ),
+    var(--surface-inset);
+}
+
+.add-torrent-dropzone.is-dragover {
+  border-style: solid;
+  border-color: var(--accent-bright);
+  background:
+    linear-gradient(
+      180deg,
+      rgba(var(--accent-rgb), 0.14) 0%,
+      rgba(var(--accent-rgb), 0.04) 55%,
+      rgba(var(--accent-rgb), 0) 100%
+    ),
+    var(--surface-inset);
+  box-shadow:
+    var(--shadow-tile),
+    inset 0 1px 0 var(--rim-gold-top);
+}
+
+.add-torrent-dropzone:focus-within {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-color: var(--accent);
+}
+
+.add-torrent-dropzone-trigger {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 8px;
+  padding: 20px 16px;
+  cursor: pointer;
+  width: 100%;
+}
+
+.add-torrent-dropzone-badge {
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--surface-1);
+  border: 1px solid var(--rim-gold-top);
+  color: var(--accent-bright);
+  box-shadow: var(--shadow-tile);
+  transition: transform var(--dur-micro, 140ms) var(--ease-snappy, cubic-bezier(0.2, 0.9, 0.3, 1));
+}
+
+.add-torrent-dropzone:hover .add-torrent-dropzone-badge,
+.add-torrent-dropzone.is-dragover .add-torrent-dropzone-badge {
+  transform: translateY(-1px);
+  border-color: var(--accent);
+}
+
+.add-torrent-dropzone-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-strong);
+  line-height: 1.3;
+}
+
+.add-torrent-dropzone-sub {
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.35;
+}
+
+/* Selected .torrent File Card */
+.add-torrent-file-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  background: var(--surface-inset);
+  border: 1px solid var(--rim-gold);
+}
+
+.add-torrent-file-card-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+
+.add-torrent-file-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--accent-soft);
+  border: 1px solid rgba(var(--accent-rgb), 0.32);
+  color: var(--accent-bright);
+  flex-shrink: 0;
+}
+
+.add-torrent-file-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.add-torrent-file-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-strong);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.add-torrent-file-meta {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+/* Privacy Note Card (preserves data-testid="add-torrent-privacy-note") */
+dialog.modal-dialog.add-torrent-dialog .add-torrent-privacy-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  margin-top: 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  background: var(--surface-inset);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text);
+}
+
+dialog.modal-dialog.add-torrent-dialog .add-torrent-privacy-note.is-private {
+  border-color: rgba(var(--accent-rgb), 0.32);
+}
+
+dialog.modal-dialog.add-torrent-dialog .add-torrent-privacy-note.is-public svg {
+  color: var(--slate-text);
+}
+
+dialog.modal-dialog.add-torrent-dialog .add-torrent-privacy-note svg {
+  margin-top: 2px;
+  flex-shrink: 0;
+}
+
+.add-torrent-privacy-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.add-torrent-privacy-detail {
+  color: var(--muted);
+}
+
+/* Confinement Note & Custom Path */
+.add-torrent-confinement-note {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.add-torrent-confinement-note svg {
+  color: var(--slate-text);
+  flex-shrink: 0;
+}
+
+.add-torrent-custom-path-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* Transfer Options Checklist */
+.add-torrent-options-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.add-torrent-option-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  background: var(--surface-inset);
+  cursor: pointer;
+  transition:
+    background-color var(--dur-micro, 140ms) var(--ease-snappy, cubic-bezier(0.2, 0.9, 0.3, 1)),
+    border-color var(--dur-micro, 140ms) var(--ease-snappy, cubic-bezier(0.2, 0.9, 0.3, 1));
+}
+
+.add-torrent-option-row:hover {
+  background: var(--surface-2);
+  border-color: var(--border);
+}
+
+.add-torrent-option-row.is-checked {
+  border-color: rgba(var(--accent-rgb), 0.28);
+}
+
+.add-torrent-option-row input[type="checkbox"] {
+  margin-top: 2px;
+}
+
+.add-torrent-option-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.add-torrent-option-title {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text);
+  line-height: 1.3;
+}
+
+.add-torrent-option-hint {
+  font-size: 11.5px;
+  color: var(--muted);
+  line-height: 1.35;
+}
+
+/* Inline Alert Above Sticky Footer */
+.add-torrent-error-slot {
+  padding: 0 22px 12px;
+  flex-shrink: 0;
+}
+
+.add-torrent-error-slot .error-banner {
+  margin: 0;
+  border-radius: var(--radius-control);
+  font-size: 12.5px;
+}
+
+/* Sticky Frosted Footer CTA */
+dialog.modal-dialog.add-torrent-dialog .modal-footer.add-torrent-footer {
+  margin-top: 0;
+  padding: 13px 22px 16px;
+  border-top: 1px solid rgba(var(--accent-rgb), 0.16);
+  background: var(--surface);
+  background: color-mix(in srgb, var(--surface) 88%, transparent);
+  backdrop-filter: blur(12px);
+}
+
+dialog.modal-dialog.add-torrent-dialog .modal-footer.add-torrent-footer .btn-primary {
+  min-width: 124px;
+  min-height: 34px;
+  padding: 7px 18px;
+}
+
+dialog.modal-dialog.add-torrent-dialog .modal-footer.add-torrent-footer .btn-compact {
+  min-height: 34px;
+  padding: 7px 14px;
+}
+
+/* Daylight Theme Refinements */
+:root[data-theme="daylight"] dialog.modal-dialog.add-torrent-dialog .segmented-switch {
+  box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.05);
+}
+
+:root[data-theme="daylight"] dialog.modal-dialog.add-torrent-dialog .segmented-switch .tab-btn.is-active {
+  box-shadow: var(--shadow-tile);
+}
+
+:root[data-theme="daylight"] .add-torrent-dropzone {
+  box-shadow: none;
+}
+
+:root[data-theme="daylight"] .add-torrent-hash-chip {
+  color: var(--accent-strong);
+}
+
+@media (max-width: 600px) {
+  dialog.modal-dialog.add-torrent-dialog .modal-header {
+    padding: 16px 16px 12px;
+  }
+
+  .add-torrent-scroll-body {
+    padding: 14px 16px 16px;
+  }
+
+  .add-torrent-error-slot {
+    padding: 0 16px 10px;
+  }
+
+  dialog.modal-dialog.add-torrent-dialog .modal-footer.add-torrent-footer {
+    padding: 12px 16px 14px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .add-torrent-reveal,
+  .add-torrent-tabpanel {
+    animation: none;
+  }
+}

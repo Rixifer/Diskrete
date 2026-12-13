@@ -9,7 +9,8 @@ export interface QrCodeSvgProps {
 
 /**
  * Pure local SVG QR renderer using `qrcode-generator` (MIT).
- * Zero external requests, zero raw HTML injection, zero dynamic code execution.
+ * Always renders dark `#050506` modules over a pure `#ffffff` quiet-zone plate
+ * for reliable mobile camera scanning across all themes.
  */
 export const QrCodeSvg: React.FC<QrCodeSvgProps> = ({
   value,
@@ -32,7 +33,7 @@ export const QrCodeSvg: React.FC<QrCodeSvgProps> = ({
     return { count, pathData: cells.join("") };
   }, [value]);
 
-  const quietZone = 2;
+  const quietZone = 3;
   const viewSize = matrix.count + quietZone * 2;
 
   return (
@@ -53,7 +54,7 @@ export const QrCodeSvg: React.FC<QrCodeSvgProps> = ({
         height={viewSize}
         fill="#ffffff"
       />
-      <path d={matrix.pathData} fill="#0b1220" />
+      <path d={matrix.pathData} fill="#050506" />
     </svg>
   );
 };

@@ -25,7 +25,8 @@ describe("SEC-22 & BUG-07 UI hardening regressions", () => {
 
     render(<App transport={transport} initialWizardOpen={false} />);
     await user.click(screen.getByRole("button", { name: /^Settings/i }));
-    await user.click(screen.getByRole("button", { name: /Sign Out/i }));
+    await user.click(screen.getByTestId("top-session-menu-btn"));
+    await user.click(screen.getByRole("menuitem", { name: /Sign Out/i }));
 
     await waitFor(() => {
       expect(transport.logoutSpy).toHaveBeenCalledTimes(1);

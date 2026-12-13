@@ -1,0 +1,291 @@
+/* Diskrete Shared Primitives — Quiet Dark Glass, Luminous Pill CTAs, Focus & Telemetry */
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.glass-card {
+  position: relative;
+  isolation: isolate;
+  background: var(--surface);
+  border: 1px solid var(--rim-gold);
+  border-radius: var(--radius-card);
+  box-shadow: var(--shadow-tile);
+}
+
+.glass-card::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background:
+    linear-gradient(
+      180deg,
+      rgba(218, 192, 130, 0.045) 0%,
+      rgba(218, 192, 130, 0) 26%
+    ),
+    var(--surface-dither);
+  opacity: 0.024;
+  mix-blend-mode: normal;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.glass-card > * {
+  position: relative;
+  z-index: 1;
+}
+
+/* Primary Luminous Pill CTA */
+.btn-primary {
+  background: var(--cta-gold-bg);
+  color: var(--accent-ink);
+  border: 1px solid rgba(229, 203, 137, 0.55);
+  border-radius: var(--radius-pill);
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 246, 224, 0.42);
+  transition:
+    filter var(--dur-micro) var(--ease-snappy),
+    transform var(--dur-micro) var(--ease-snappy),
+    box-shadow var(--dur-micro) var(--ease-snappy);
+}
+
+.btn-primary:hover:not(:disabled) {
+  background: var(--cta-gold-bg);
+  color: var(--accent-ink);
+  border-color: rgba(229, 203, 137, 0.72);
+  filter: brightness(1.08);
+  box-shadow: 0 2px 8px rgba(var(--accent-rgb), 0.28), inset 0 1px 0 rgba(255, 246, 224, 0.56);
+}
+
+.btn-primary:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+/* Secondary & Compact Glass Pill Controls */
+.btn-compact,
+.btn-xs {
+  background: var(--surface-1);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  transition:
+    background-color var(--dur-micro) var(--ease-snappy),
+    border-color var(--dur-micro) var(--ease-snappy),
+    transform var(--dur-micro) var(--ease-snappy);
+}
+
+.btn-compact:not(.btn-primary):not(.btn-danger):hover:not(:disabled),
+.btn-xs:not(.btn-primary):not(.btn-danger):hover:not(:disabled) {
+  background: var(--surface-2);
+  border-color: var(--border-strong);
+}
+
+.btn-compact:active:not(:disabled),
+.btn-xs:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.btn-xs.btn-primary,
+.btn-compact.btn-primary {
+  background: var(--cta-gold-bg);
+  color: var(--accent-ink);
+  border-color: rgba(229, 203, 137, 0.52);
+  font-weight: 700;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 246, 224, 0.42);
+}
+
+.btn-xs.btn-primary:hover:not(:disabled),
+.btn-compact.btn-primary:hover:not(:disabled) {
+  background: var(--cta-gold-bg);
+  color: var(--accent-ink);
+  border-color: rgba(229, 203, 137, 0.72);
+  filter: brightness(1.08);
+  box-shadow: 0 2px 8px rgba(var(--accent-rgb), 0.28), inset 0 1px 0 rgba(255, 246, 224, 0.56);
+}
+
+.btn-xs.btn-danger {
+  background: transparent;
+  color: var(--crimson-text);
+  border-color: rgba(200, 34, 50, 0.38);
+}
+
+.btn-xs.btn-danger:hover:not(:disabled) {
+  background: var(--crimson-soft);
+  border-color: rgba(229, 88, 102, 0.55);
+}
+
+/* Accessible Antique Gold Focus Rings */
+.app-shell button:focus-visible,
+.app-shell input:focus-visible,
+.app-shell select:focus-visible,
+.app-shell a:focus-visible,
+.app-shell [tabindex]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Floating Toast Feedback */
+.floating-toast-stack {
+  z-index: 95;
+}
+
+.toast-card {
+  background: var(--surface-2);
+  border: 1px solid var(--rim-gold-top);
+  border-radius: var(--radius-pill);
+  box-shadow: var(--shadow-elevated);
+  animation: diskrete-popover-in var(--dur-panel) var(--ease-spring) both;
+}
+
+.toast-card .toast-dot {
+  background: var(--accent);
+}
+
+.toast-card.toast-success .toast-dot {
+  background: var(--ok);
+}
+
+.toast-card.toast-warn .toast-dot {
+  background: var(--warn);
+}
+
+.toast-card.toast-error .toast-dot {
+  background: var(--crimson-text);
+}
+
+/* Custom Dark Popovers */
+.sort-menu-popover,
+.columns-menu-popover,
+.row-actions-menu,
+.session-menu-popover {
+  background: var(--surface-2);
+  border: 1px solid var(--rim-gold-top);
+  border-radius: 14px;
+  box-shadow: var(--shadow-popover);
+  animation: diskrete-popover-in 160ms var(--ease-spring) both;
+}
+
+/* Engraved Obsidian & Antique Gold Alert Banners + Calm Notice Strip */
+.calm-notice-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: var(--radius-control);
+  border: 1px solid rgba(var(--accent-rgb), 0.34);
+  background:
+    linear-gradient(90deg, rgba(var(--accent-rgb), 0.08) 0%, rgba(var(--accent-rgb), 0.015) 42%, rgba(var(--accent-rgb), 0) 75%),
+    var(--surface);
+  box-shadow: var(--shadow-tile);
+  font-size: 12px;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.calm-notice-body {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.calm-notice-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--accent);
+}
+
+.mono-calm {
+  font-family: var(--font-mono);
+  color: var(--text-strong);
+}
+
+.danger-banner {
+  padding: 11px 14px;
+  border-radius: 14px;
+  border: 1px solid rgba(200, 34, 50, 0.44);
+  background:
+    linear-gradient(90deg, rgba(200, 34, 50, 0.13) 0%, rgba(200, 34, 50, 0.03) 40%, rgba(200, 34, 50, 0) 75%),
+    var(--surface);
+  color: var(--text);
+  box-shadow: var(--shadow-tile);
+  margin-bottom: 10px;
+}
+
+.danger-banner.compact-alert {
+  padding: 8px 11px;
+  margin-bottom: 6px;
+  font-size: 12px;
+}
+
+.danger-banner-title {
+  font-weight: 600;
+  color: var(--crimson-text);
+  margin-bottom: 4px;
+}
+
+.danger-banner-desc {
+  margin: 0 0 6px;
+  font-size: 12px;
+  color: var(--text);
+}
+
+.danger-banner-list {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 12px;
+  color: var(--text);
+  max-height: 132px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.mono-danger {
+  font-family: var(--font-mono);
+  color: var(--crimson-text);
+}
+
+:root[data-theme="daylight"] .calm-notice-strip,
+.app-shell[data-theme="daylight"] .calm-notice-strip {
+  background:
+    linear-gradient(90deg, rgba(var(--accent-rgb), 0.08) 0%, rgba(var(--accent-rgb), 0.015) 45%, rgba(var(--accent-rgb), 0) 80%),
+    var(--surface);
+  border: 1px solid rgba(var(--accent-rgb), 0.34);
+  color: var(--muted);
+}
+
+:root[data-theme="daylight"] .calm-notice-strip .mono-calm,
+.app-shell[data-theme="daylight"] .calm-notice-strip .mono-calm {
+  color: var(--text-strong);
+}
+
+:root[data-theme="daylight"] .danger-banner,
+.app-shell[data-theme="daylight"] .danger-banner {
+  background:
+    linear-gradient(90deg, rgba(185, 28, 44, 0.09) 0%, rgba(185, 28, 44, 0.02) 48%, rgba(254, 242, 242, 0) 80%),
+    #fef2f2;
+  border: 1px solid rgba(185, 28, 28, 0.38);
+  color: #7f1d1d;
+}
+
+:root[data-theme="daylight"] .danger-banner-title,
+:root[data-theme="daylight"] .danger-banner-desc,
+:root[data-theme="daylight"] .danger-banner-list,
+:root[data-theme="daylight"] .danger-banner code,
+:root[data-theme="daylight"] .danger-banner li,
+:root[data-theme="daylight"] .mono-danger,
+.app-shell[data-theme="daylight"] .danger-banner-title,
+.app-shell[data-theme="daylight"] .danger-banner-desc,
+.app-shell[data-theme="daylight"] .danger-banner-list,
+.app-shell[data-theme="daylight"] .danger-banner code,
+.app-shell[data-theme="daylight"] .danger-banner li,
+.app-shell[data-theme="daylight"] .mono-danger {
+  color: #7f1d1d;
+}

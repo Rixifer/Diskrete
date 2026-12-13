@@ -88,6 +88,7 @@ Root: HKA; Subkey: "Software\Classes\magnet\shell\open\command"; ValueType: stri
 
 [Run]
 Filename: "{app}\diskrete-desktop.exe"; Description: "{cm:LaunchProgram,Diskrete}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\diskrete-desktop.exe"; Flags: nowait skipifnotsilent; Check: ShouldAutoRelaunch
 
 [Code]
 const
@@ -158,4 +159,9 @@ function InitializeUninstall(): Boolean;
 begin
   StopRunningDiskrete(ExpandConstant('{app}'));
   Result := True;
+end;
+
+function ShouldAutoRelaunch(): Boolean;
+begin
+  Result := ExpandConstant('{param:LAUNCHAFTER|0}') = '1';
 end;

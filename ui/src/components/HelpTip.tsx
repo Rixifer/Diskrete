@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import "../styles/helptip.css";
 
 export interface HelpTipProps {
   topic: string;
@@ -119,7 +120,10 @@ export const HelpTip: React.FC<HelpTipProps> = ({
   }, [align]);
 
   useLayoutEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      setPos((prev) => (prev === null ? prev : null));
+      return;
+    }
     const raf = window.requestAnimationFrame(() => updatePosition());
     updatePosition();
     const onScrollOrResize = () => updatePosition();
@@ -130,11 +134,12 @@ export const HelpTip: React.FC<HelpTipProps> = ({
       window.removeEventListener("scroll", onScrollOrResize, true);
       window.removeEventListener("resize", onScrollOrResize);
     };
-  }, [isOpen, updatePosition, pos]);
+  }, [isOpen, updatePosition]);
 
   useEffect(() => {
-    if (!pinned) return;
+    if (!isOpen) return;
     const onDocPointerDown = (e: PointerEvent) => {
+      if (!pinned) return;
       const target = e.target as Node | null;
       const inWrap = wrapRef.current && target ? wrapRef.current.contains(target) : false;
       const inPopover = popoverRef.current && target ? popoverRef.current.contains(target) : false;
@@ -149,13 +154,15 @@ export const HelpTip: React.FC<HelpTipProps> = ({
         setFocused(false);
       }
     };
-    document.addEventListener("pointerdown", onDocPointerDown);
+    if (pinned) {
+      document.addEventListener("pointerdown", onDocPointerDown);
+    }
     document.addEventListener("keydown", onDocKeyDown);
     return () => {
       document.removeEventListener("pointerdown", onDocPointerDown);
       document.removeEventListener("keydown", onDocKeyDown);
     };
-  }, [pinned]);
+  }, [isOpen, pinned]);
 
   const popoverStyle: React.CSSProperties | undefined = pos
     ? {
@@ -165,7 +172,6 @@ export const HelpTip: React.FC<HelpTipProps> = ({
         width: `${pos.maxWidth}px`,
         maxHeight: "calc(100dvh - 24px)",
         overflowY: "auto",
-        transform: pos.placement === "above" ? "translateY(-100%)" : undefined,
         zIndex: 80,
       }
     : undefined;
@@ -175,6 +181,7 @@ export const HelpTip: React.FC<HelpTipProps> = ({
       ref={popoverRef}
       id={tooltipId}
       role="tooltip"
+      data-placement={pos?.placement}
       style={popoverStyle}
       className={`help-tip-popover ${pos ? "is-portaled" : ""} ${align === "right" ? "is-align-right" : ""}`}
       onMouseEnter={openHover}
@@ -183,9 +190,9 @@ export const HelpTip: React.FC<HelpTipProps> = ({
       <div className="help-tip-title">{topic}</div>
       <p className="help-tip-body">{summary}</p>
       {items && items.length > 0 && (
-        <dl className="help-tip-list">
+        <dl className="help-tip-items help-tip-list">
           {items.map((item) => (
-            <div key={item.label} className="help-tip-list-item">
+            <div key={item.label} className="help-tip-item help-tip-list-item">
               <dt>{item.label}</dt>
               <dd>{item.detail}</dd>
             </div>
@@ -216,6 +223,7 @@ export const HelpTip: React.FC<HelpTipProps> = ({
         aria-description={`Explain ${topic}`}
         data-testid={testId}
         aria-expanded={isOpen}
+        aria-controls={isOpen ? tooltipId : undefined}
         aria-describedby={isOpen ? tooltipId : undefined}
         onFocus={() => setFocused(true)}
         onBlur={() => setFocused(false)}

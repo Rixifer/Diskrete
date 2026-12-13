@@ -1,0 +1,217 @@
+/* Diskrete Shared Modal Primitive: Engraved Obsidian & Antique Gold Native <dialog> Chrome */
+
+dialog.modal-dialog,
+dialog.modal-dialog.modal-card {
+  margin: auto;
+  width: 100%;
+  max-width: min(560px, calc(100vw - 24px));
+  max-height: 90vh;
+  max-height: 90dvh;
+  overflow-y: auto;
+  isolation: isolate;
+  padding: 22px;
+  color: var(--text);
+  background: var(--tri-wash-surface), var(--surface);
+  background-repeat: no-repeat;
+  border: 1px solid var(--rim-gold);
+  border-radius: var(--radius-card);
+  box-shadow: var(--shadow-elevated);
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}
+
+dialog.modal-dialog::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: var(--surface-dither);
+  opacity: 0.024;
+  mix-blend-mode: normal;
+  pointer-events: none;
+  z-index: -1;
+}
+
+dialog.modal-dialog:not([open]) {
+  display: none;
+}
+
+dialog.modal-dialog[open] {
+  display: block;
+  animation: diskrete-sheet-rise var(--dur-panel, 240ms) var(--ease-spring, cubic-bezier(0.22, 1, 0.36, 1)) both;
+}
+
+dialog.modal-dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog.modal-dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: rgba(5, 5, 6, 0.76);
+  backdrop-filter: blur(8px);
+}
+
+/* Variant Sizing Preserved */
+dialog.modal-dialog.modal-wide {
+  max-width: min(780px, calc(100vw - 24px));
+}
+
+dialog.modal-dialog.modal-wizard-b {
+  max-width: min(580px, calc(100vw - 24px));
+  padding: 18px 24px;
+}
+
+dialog.modal-dialog.modal-palette {
+  max-width: min(580px, calc(100vw - 24px));
+  padding: 16px 18px;
+}
+
+dialog.modal-dialog.modal-palette[open] {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+/* Shared Modal Header, Title, Subtitle & Close Button */
+dialog.modal-dialog .modal-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 14px;
+  margin-bottom: 14px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid rgba(var(--accent-rgb), 0.14);
+  flex-shrink: 0;
+}
+
+dialog.modal-dialog .modal-header > div:first-child {
+  min-width: 0;
+  flex: 1;
+}
+
+dialog.modal-dialog .modal-header h1,
+dialog.modal-dialog .modal-header h2,
+dialog.modal-dialog .modal-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.25;
+  color: var(--text-strong);
+}
+
+dialog.modal-dialog .modal-subtitle,
+dialog.modal-dialog .modal-header .muted-text {
+  margin: 4px 0 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+dialog.modal-dialog .modal-close-btn,
+dialog.modal-dialog .modal-header > button.btn-ghost {
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1;
+  flex-shrink: 0;
+  transition:
+    background-color var(--dur-micro, 140ms) var(--ease-snappy, cubic-bezier(0.2, 0.9, 0.3, 1)),
+    border-color var(--dur-micro, 140ms) var(--ease-snappy, cubic-bezier(0.2, 0.9, 0.3, 1)),
+    color var(--dur-micro, 140ms) var(--ease-snappy, cubic-bezier(0.2, 0.9, 0.3, 1)),
+    transform var(--dur-micro, 140ms) var(--ease-snappy, cubic-bezier(0.2, 0.9, 0.3, 1));
+}
+
+dialog.modal-dialog .modal-close-btn:hover:not(:disabled),
+dialog.modal-dialog .modal-header > button.btn-ghost:hover:not(:disabled) {
+  background: var(--surface-2);
+  border-color: var(--rim-gold-top);
+  color: var(--text-strong);
+}
+
+dialog.modal-dialog .modal-close-btn:active:not(:disabled),
+dialog.modal-dialog .modal-header > button.btn-ghost:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+/* Shared Modal Body & Footer */
+dialog.modal-dialog .modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+dialog.modal-dialog .modal-footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid rgba(var(--accent-rgb), 0.14);
+  flex-shrink: 0;
+}
+
+dialog.modal-dialog .modal-footer .btn-primary,
+dialog.modal-dialog .modal-footer .btn-compact,
+dialog.modal-dialog .modal-footer .btn-danger {
+  min-height: 32px;
+  padding: 6px 14px;
+  border-radius: var(--radius-pill);
+  font-size: 12.5px;
+}
+
+/* Focus Visibility Inside Top-Layer Modal */
+dialog.modal-dialog :is(button, input, select, textarea, a, [tabindex]):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Daylight Theme Support */
+:root[data-theme="daylight"] dialog.modal-dialog,
+:root[data-theme="daylight"] dialog.modal-dialog.modal-card {
+  color: var(--text);
+  background: var(--tri-wash-surface), var(--surface);
+  background-repeat: no-repeat;
+  border-color: var(--rim-gold);
+  box-shadow: var(--shadow-elevated);
+}
+
+/* Responsive Touch Sizing & Reduced Motion */
+@media (max-width: 768px) {
+  dialog.modal-dialog,
+  dialog.modal-dialog.modal-card {
+    padding: 18px;
+  }
+
+  dialog.modal-dialog.modal-wizard-b {
+    padding: 16px;
+  }
+
+  dialog.modal-dialog .modal-close-btn,
+  dialog.modal-dialog .modal-header > button.btn-ghost {
+    width: 36px;
+    height: 36px;
+    min-width: 36px;
+    min-height: 36px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  dialog.modal-dialog[open] {
+    animation: none;
+  }
+}

@@ -36,6 +36,110 @@ export interface TorrentRowProps {
   onNotify?: (message: string, tone?: "info" | "success" | "warn") => void;
 }
 
+function renderStateIcon(stateClassName: string): React.ReactNode {
+  switch (stateClassName) {
+    case "state-downloading":
+      return (
+        <svg viewBox="0 0 16 16" width="12.5" height="12.5" fill="none" aria-hidden="true">
+          <path
+            d="M8 2.5v8.2m0 0-3-3m3 3 3-3M3.5 13.2h9"
+            stroke="currentColor"
+            strokeWidth="1.65"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </svg>
+      );
+    case "state-seeding":
+      return (
+        <svg viewBox="0 0 16 16" width="12.5" height="12.5" fill="none" aria-hidden="true">
+          <path
+            d="M8 12.8V4.6m0 0-3 3m3-3 3 3M3.5 2.8h9"
+            stroke="currentColor"
+            strokeWidth="1.65"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </svg>
+      );
+    case "state-quarantined":
+    case "state-error":
+      return (
+        <svg viewBox="0 0 16 16" width="12.5" height="12.5" fill="none" aria-hidden="true">
+          <path
+            d="M8 2.2 13 4.3v3.5c0 3-2 5.4-5 6.2-3-.8-5-3.2-5-6.2V4.3L8 2.2Z"
+            stroke="currentColor"
+            strokeWidth="1.5"
+            strokeLinejoin="round"
+          />
+          <path
+            d="M8 5.6v3.1m0 2h.01"
+            stroke="currentColor"
+            strokeWidth="1.6"
+            strokeLinecap="round"
+          />
+        </svg>
+      );
+    case "state-select-files":
+      return (
+        <svg viewBox="0 0 16 16" width="12.5" height="12.5" fill="none" aria-hidden="true">
+          <rect x="2.5" y="2.8" width="11" height="10.4" rx="2.2" stroke="currentColor" strokeWidth="1.5" />
+          <path
+            d="M5.2 6.4h5.6M5.2 9.4h3.8"
+            stroke="currentColor"
+            strokeWidth="1.5"
+            strokeLinecap="round"
+          />
+        </svg>
+      );
+    case "state-completed":
+      return (
+        <svg viewBox="0 0 16 16" width="12.5" height="12.5" fill="none" aria-hidden="true">
+          <circle cx="8" cy="8" r="5.6" stroke="currentColor" strokeWidth="1.5" />
+          <path
+            d="m5.6 8.1 1.6 1.6 3.2-3.4"
+            stroke="currentColor"
+            strokeWidth="1.55"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </svg>
+      );
+    case "state-paused":
+      return (
+        <svg viewBox="0 0 16 16" width="12.5" height="12.5" fill="none" aria-hidden="true">
+          <path
+            d="M6 4.4v7.2M10 4.4v7.2"
+            stroke="currentColor"
+            strokeWidth="1.8"
+            strokeLinecap="round"
+          />
+        </svg>
+      );
+    default:
+      return (
+        <svg viewBox="0 0 16 16" width="12.5" height="12.5" fill="none" aria-hidden="true">
+          <circle cx="8" cy="8" r="5.2" stroke="currentColor" strokeWidth="1.5" strokeDasharray="3 2.5" />
+        </svg>
+      );
+  }
+}
+
+function progressToneClass(stateClassName: string): string {
+  switch (stateClassName) {
+    case "state-seeding":
+      return "is-seeding";
+    case "state-completed":
+      return "is-completed";
+    case "state-quarantined":
+      return "is-quarantined";
+    case "state-error":
+      return "is-error";
+    default:
+      return "is-downloading";
+  }
+}
+
 function TorrentRowInner({
   torrent,
   etaText = "—",
@@ -108,7 +212,8 @@ function TorrentRowInner({
             className={`state-pill ${displayState.className}`}
             title={displayState.hint}
           >
-            {displayState.label}
+            <span className="state-pill-icon">{renderStateIcon(displayState.className)}</span>
+            <span>{displayState.label}</span>
           </span>
         </div>
 
@@ -120,7 +225,7 @@ function TorrentRowInner({
           ) : (
             <div className="comfortable-progress-wrap">
               <div className="progress-track" aria-hidden="true">
-                <div className="progress-fill" style={{ width: pctWidth }} />
+                <div className={`progress-fill ${progressToneClass(displayState.className)}`} style={{ width: pctWidth }} />
               </div>
               <span className="metric-strong">{pctText}</span>
             </div>
@@ -226,7 +331,8 @@ function TorrentRowInner({
               className={`state-pill ${displayState.className}`}
               title={displayState.hint}
             >
-              {displayState.label}
+              <span className="state-pill-icon">{renderStateIcon(displayState.className)}</span>
+              <span>{displayState.label}</span>
             </span>
             {hasHighRiskFlag && (
               <span className="badge badge-danger" title={safety.reasons.join("; ")}>
@@ -244,7 +350,7 @@ function TorrentRowInner({
               ) : (
                 <div className="comfortable-progress-wrap">
                   <div className="progress-track" aria-hidden="true">
-                    <div className="progress-fill" style={{ width: pctWidth }} />
+                    <div className={`progress-fill ${progressToneClass(displayState.className)}`} style={{ width: pctWidth }} />
                   </div>
                   <span className="metric-strong">{pctText}</span>
                 </div>
@@ -376,8 +482,8 @@ function TorrentRowInner({
           className="cell-tracker col-tracker"
           title={
             torrent.is_private
-              ? "Private tracker — DHT and peer exchange disabled"
-              : "Public torrent — DHT and peer exchange enabled"
+              ? "Private tracker: DHT and peer exchange disabled"
+              : "Public torrent: DHT and peer exchange enabled"
           }
         >
           <span
@@ -416,7 +522,8 @@ function TorrentRowInner({
             className={`state-pill ${displayState.className}`}
             title={displayState.hint}
           >
-            {displayState.label}
+            <span className="state-pill-icon">{renderStateIcon(displayState.className)}</span>
+            <span>{displayState.label}</span>
           </span>
         </div>
       )}
@@ -432,7 +539,7 @@ function TorrentRowInner({
         ) : (
           <div role="gridcell" className="cell-progress col-progress is-bar">
             <div className="progress-track" aria-hidden="true">
-              <div className="progress-fill" style={{ width: pctWidth }} />
+              <div className={`progress-fill ${progressToneClass(displayState.className)}`} style={{ width: pctWidth }} />
             </div>
             <span className="progress-pct-inline">{pctText}</span>
           </div>
@@ -447,8 +554,18 @@ function TorrentRowInner({
 
       {showCol("speed") && (
         <div role="gridcell" className="cell-speed col-speed">
-          <span title="Download speed">↓ {dlSpeedText}</span>
-          <span className="cell-sub-muted" title="Upload speed">↑ {ulSpeedText}</span>
+          {downloadRateBps > 0 && uploadRateBps > 0 ? (
+            <>
+              <span title="Download speed">↓ {dlSpeedText}</span>
+              <span className="cell-sub-muted" title="Upload speed">↑ {ulSpeedText}</span>
+            </>
+          ) : downloadRateBps > 0 ? (
+            <span title="Download speed">↓ {dlSpeedText}</span>
+          ) : uploadRateBps > 0 ? (
+            <span className="cell-sub-muted" title="Upload speed">↑ {ulSpeedText}</span>
+          ) : (
+            <span className="cell-sub-muted" title="Idle">—</span>
+          )}
         </div>
       )}
 

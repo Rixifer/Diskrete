@@ -312,6 +312,70 @@ async fn desktop_execute_migration(
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+async fn desktop_install_verified_update(
+    app: tauri::AppHandle,
+    state: State<'_, DesktopAppState>,
+) -> Result<(), String> {
+    let handler = state.backend.wait_ready().await?;
+    let prepared = handler
+        .prepare_verified_update_install()
+        .await
+        .map_err(|e| e.to_string())?;
+    let target = bt_sys::fs::resolve_in_place_update_target()
+        .map_err(|e| format!("in-place update unavailable: {e}"))?;
+
+    if state.backend.exiting.swap(true, Ordering::AcqRel) {
+        return Ok(());
+    }
+    state
+        .backend
+        .shutdown_requested
+        .store(true, Ordering::Release);
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.hide();
+    }
+
+    let subs: Vec<DeltaSyncSubscription> = {
+        let mut guard = state.subscriptions.lock().await;
+        std::mem::take(&mut *guard).into_values().collect()
+    };
+    for sub in subs {
+        sub.unsubscribe().await;
+    }
+
+    let _ = handler.handle_tray_action(TrayMenuAction::Quit).await;
+
+    let artifact_path = prepared.artifact_path;
+    let apply_res = tokio::task::spawn_blocking(move || {
+        bt_sys::fs::apply_verified_in_place_update(&artifact_path, &target)
+    })
+    .await
+    .map_err(|e| format!("update launcher join error: {e}"))
+    .and_then(|res| res.map_err(|e| format!("failed to launch verified update: {e}")));
+
+    if let Err(err) = apply_res {
+        eprintln!("Diskrete in-place update launch failed: {err}");
+        state
+            .backend
+            .shutdown_requested
+            .store(false, Ordering::Release);
+        state.backend.exiting.store(false, Ordering::Release);
+        if let Some(win) = app.get_webview_window("main") {
+            let _ = win.show();
+            let _ = win.set_focus();
+        }
+        return Err(err);
+    }
+
+    let app_for_exit = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        app_for_exit.exit(0);
+    });
+    Ok(())
+}
+
 fn default_data_dir() -> PathBuf {
     if let Some(val) = std::env::var_os("BT_DATA_DIR")
         && !val.is_empty()
@@ -734,6 +798,7 @@ fn main() {
             desktop_pick_import_source,
             desktop_preview_migration,
             desktop_execute_migration,
+            desktop_install_verified_update,
         ])
         .setup(move |app| {
             let _ = setup_backend.app_handle.set(app.handle().clone());

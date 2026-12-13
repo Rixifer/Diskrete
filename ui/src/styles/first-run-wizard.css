@@ -1,0 +1,887 @@
+/* Diskrete Wave 4: FirstRunWizard
+ * Engraved Obsidian & Antique Gold styling with Opal edge-bleed atmospheric header wash,
+ * elongating antique-gold step pills, staggered dark-glass cards, and sticky frosted footer.
+ */
+
+dialog.modal-dialog.modal-wizard-b.first-run-wizard-dialog {
+  max-width: min(608px, calc(100vw - 24px));
+  padding: 0;
+  overflow: hidden;
+}
+
+dialog.modal-dialog.modal-wizard-b.first-run-wizard-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+/* Tri-Tone Atmospheric Hero Header (Crimson -> Antique Gold -> Weathered Slate Blue) */
+dialog.modal-dialog.first-run-wizard-dialog .wizard-hero-header {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  flex-shrink: 0;
+  padding: 16px 24px 16px;
+  border-bottom: 1px solid rgba(var(--accent-rgb), 0.14);
+  background: var(--tri-wash-hero-wide), var(--surface);
+  background-repeat: no-repeat;
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-hero-header > * {
+  position: relative;
+  z-index: 1;
+}
+
+/* Elongating Antique-Gold Step Progress Pills */
+dialog.modal-dialog.first-run-wizard-dialog .wizard-progress-bars {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-progress-seg {
+  flex: 1 1 0;
+  display: flex;
+  align-items: center;
+  min-height: 26px;
+  padding: 8px 0;
+  border: none;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  box-shadow: none;
+  cursor: pointer;
+  transition:
+    flex-grow var(--dur-meter, 350ms) var(--ease-spring, cubic-bezier(0.22, 1, 0.36, 1)),
+    opacity var(--dur-micro, 140ms) var(--ease-snappy, cubic-bezier(0.2, 0.9, 0.3, 1));
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-progress-seg.is-active {
+  flex: 2.15 1 0;
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-progress-track {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: rgba(237, 229, 212, 0.11);
+  border: 1px solid rgba(200, 168, 98, 0.14);
+  overflow: hidden;
+  transition:
+    background-color var(--dur-micro, 140ms) var(--ease-snappy, cubic-bezier(0.2, 0.9, 0.3, 1)),
+    border-color var(--dur-micro, 140ms) var(--ease-snappy, cubic-bezier(0.2, 0.9, 0.3, 1));
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-progress-fill {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  transform-origin: left center;
+  transform: scaleX(0);
+  opacity: 0;
+  transition:
+    transform var(--dur-meter, 350ms) var(--ease-spring, cubic-bezier(0.22, 1, 0.36, 1)),
+    opacity var(--dur-micro, 140ms) var(--ease-snappy, cubic-bezier(0.2, 0.9, 0.3, 1));
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-progress-seg:hover .wizard-progress-track {
+  background: rgba(237, 229, 212, 0.20);
+  border-color: var(--rim-gold-top);
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-progress-seg.is-active .wizard-progress-track {
+  background: rgba(var(--accent-rgb), 0.16);
+  border-color: var(--rim-gold-active);
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-progress-seg.is-active .wizard-progress-fill {
+  transform: scaleX(1);
+  opacity: 1;
+  background: var(--cta-gold-bg);
+  box-shadow: inset 0 1px 0 rgba(255, 246, 224, 0.45);
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-progress-seg.is-completed .wizard-progress-track {
+  background: rgba(var(--accent-rgb), 0.12);
+  border-color: rgba(var(--accent-rgb), 0.32);
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-progress-seg.is-completed .wizard-progress-fill {
+  transform: scaleX(1);
+  opacity: 1;
+  background: rgba(var(--accent-rgb), 0.48);
+}
+
+/* Header Copy & Skip CTA */
+dialog.modal-dialog.first-run-wizard-dialog .wizard-b-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  margin-bottom: 0;
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-header-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-eyebrow {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.11em;
+  text-transform: uppercase;
+  color: var(--accent);
+  line-height: 1.15;
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-b-header h2 {
+  margin: 0;
+  font-size: 19px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.25;
+  color: var(--text-strong);
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-b-sub {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-skip-btn {
+  flex-shrink: 0;
+  min-height: 30px;
+  padding: 5px 12px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-skip-btn:hover:not(:disabled) {
+  background: var(--surface-2);
+  border-color: var(--rim-gold-top);
+  color: var(--text-strong);
+}
+
+/* Clean Quiet Scroll Body (zero engraving behind inputs/rows/warnings) */
+dialog.modal-dialog.first-run-wizard-dialog .modal-body.wizard-scroll-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 16px 24px 18px;
+  background: var(--surface);
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}
+
+/* Staggered Dark-Glass Step Card Reveal */
+dialog.modal-dialog.first-run-wizard-dialog .wizard-stagger-card {
+  animation: diskrete-blur-reveal 220ms var(--ease-spring, cubic-bezier(0.22, 1, 0.36, 1)) both;
+  animation-delay: calc(var(--stagger-index, 0) * var(--dur-stagger, 45ms));
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-radio-stack,
+dialog.modal-dialog.first-run-wizard-dialog .wizard-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+/* Tactile Option Cards */
+dialog.modal-dialog.first-run-wizard-dialog .wizard-option-card {
+  position: relative;
+  border-radius: var(--radius-card-sm);
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  padding: 13px 15px;
+  box-shadow: var(--shadow-tile);
+  transition:
+    border-color var(--dur-micro, 140ms) var(--ease-snappy, cubic-bezier(0.2, 0.9, 0.3, 1)),
+    background-color var(--dur-micro, 140ms) var(--ease-snappy, cubic-bezier(0.2, 0.9, 0.3, 1)),
+    transform var(--dur-micro, 140ms) var(--ease-snappy, cubic-bezier(0.2, 0.9, 0.3, 1));
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-option-card:hover:not(.is-selected) {
+  background: var(--surface-2);
+  border-color: var(--border-strong);
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-option-card.is-selected {
+  background:
+    linear-gradient(
+      145deg,
+      rgba(var(--accent-rgb), 0.10) 0%,
+      rgba(var(--accent-rgb), 0.025) 46%,
+      rgba(var(--accent-rgb), 0) 100%
+    ),
+    var(--surface-1);
+  border-color: var(--rim-gold-active);
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-opt-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  cursor: pointer;
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-opt-left {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+  position: relative;
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-radio-input {
+  position: absolute;
+  opacity: 0;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-radio-circle {
+  width: 18px;
+  height: 18px;
+  border-radius: var(--radius-pill);
+  border: 1.5px solid var(--border-strong);
+  background: var(--surface-inset);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition:
+    border-color var(--dur-micro, 140ms) var(--ease-snappy),
+    background-color var(--dur-micro, 140ms) var(--ease-snappy);
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-radio-input:checked + .wizard-radio-circle {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-radio-input:checked + .wizard-radio-circle::after {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-radio-input:focus-visible + .wizard-radio-circle {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-opt-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 10px;
+  background: var(--surface-inset);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  flex-shrink: 0;
+  transition:
+    color var(--dur-micro, 140ms) var(--ease-snappy),
+    border-color var(--dur-micro, 140ms) var(--ease-snappy),
+    background-color var(--dur-micro, 140ms) var(--ease-snappy);
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-option-card.is-selected .wizard-opt-icon {
+  color: var(--accent-bright);
+  border-color: var(--rim-gold-top);
+  background: rgba(var(--accent-rgb), 0.12);
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-option-card.is-exposed-option.is-selected .wizard-opt-icon {
+  color: var(--crimson-text);
+  border-color: rgba(200, 34, 50, 0.42);
+  background: var(--crimson-soft);
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-opt-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-opt-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-strong);
+  line-height: 1.3;
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-opt-sub {
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.4;
+}
+
+/* Semantic Status Pills */
+dialog.modal-dialog.first-run-wizard-dialog .wizard-badge-rec {
+  flex-shrink: 0;
+  padding: 2px 9px;
+  border-radius: var(--radius-pill);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ok);
+  background: rgba(78, 196, 147, 0.12);
+  border: 1px solid rgba(78, 196, 147, 0.34);
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-badge-warn {
+  flex-shrink: 0;
+  padding: 2px 9px;
+  border-radius: var(--radius-pill);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--warn);
+  background: rgba(224, 180, 88, 0.12);
+  border: 1px solid rgba(224, 180, 88, 0.34);
+}
+
+/* Expanded Option Body */
+dialog.modal-dialog.first-run-wizard-dialog .wizard-opt-body {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid rgba(var(--accent-rgb), 0.14);
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  animation: diskrete-popover-in 160ms var(--ease-spring, cubic-bezier(0.22, 1, 0.36, 1)) both;
+}
+
+/* Detected Adapter Strip */
+dialog.modal-dialog.first-run-wizard-dialog .wizard-detect-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 11px;
+  border-radius: var(--radius-control);
+  font-size: 12px;
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-detect-strip.is-found {
+  background: rgba(78, 196, 147, 0.08);
+  border: 1px solid rgba(78, 196, 147, 0.28);
+  color: var(--text);
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-detect-strip.is-missing {
+  background: var(--surface-inset);
+  border: 1px solid var(--border);
+  color: var(--muted);
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-detect-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-detect-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-pill);
+  flex-shrink: 0;
+  background: var(--muted-soft);
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-detect-strip.is-found .wizard-detect-dot {
+  background: var(--ok);
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-detect-text code {
+  font-family: var(--font-mono);
+  font-weight: 600;
+  color: var(--ok);
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-detect-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* Fields, Inputs & Selects */
+dialog.modal-dialog.first-run-wizard-dialog .wizard-fields-2col {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .field-label {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text);
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .field-label-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .field-title {
+  display: block;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text);
+  margin-bottom: 6px;
+}
+
+dialog.modal-dialog.first-run-wizard-dialog input[type="text"],
+dialog.modal-dialog.first-run-wizard-dialog input[type="number"],
+dialog.modal-dialog.first-run-wizard-dialog select {
+  width: 100%;
+  min-width: 0;
+  min-height: 36px;
+  padding: 7px 11px;
+  border-radius: var(--radius-control);
+  background: var(--surface-inset);
+  border: 1px solid var(--border);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.35;
+  transition:
+    border-color var(--dur-micro, 140ms) var(--ease-snappy),
+    background-color var(--dur-micro, 140ms) var(--ease-snappy);
+}
+
+dialog.modal-dialog.first-run-wizard-dialog input.wizard-mono-input {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+}
+
+dialog.modal-dialog.first-run-wizard-dialog input[type="text"]:hover,
+dialog.modal-dialog.first-run-wizard-dialog input[type="number"]:hover,
+dialog.modal-dialog.first-run-wizard-dialog select:hover {
+  border-color: var(--border-strong);
+}
+
+dialog.modal-dialog.first-run-wizard-dialog input[type="text"]:focus,
+dialog.modal-dialog.first-run-wizard-dialog input[type="number"]:focus,
+dialog.modal-dialog.first-run-wizard-dialog select:focus {
+  border-color: var(--accent);
+}
+
+/* Switch Rows & Toggle Cards */
+dialog.modal-dialog.first-run-wizard-dialog .wizard-switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 2px;
+  font-size: 12.5px;
+  color: var(--text);
+  cursor: pointer;
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-switch-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-toggle-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 13px 15px;
+  border-radius: var(--radius-card-sm);
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-tile);
+  cursor: pointer;
+  transition:
+    border-color var(--dur-micro, 140ms) var(--ease-snappy),
+    background-color var(--dur-micro, 140ms) var(--ease-snappy);
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-toggle-card:hover {
+  background: var(--surface-2);
+  border-color: var(--border-strong);
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-toggle-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-toggle-title-row {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+/* Antique-Gold Toggle Switch */
+dialog.modal-dialog.first-run-wizard-dialog input[type="checkbox"].toggle-switch {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  flex-shrink: 0;
+  width: 38px;
+  height: 20px;
+  margin: 0;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-inset);
+  cursor: pointer;
+  transition:
+    background-color var(--dur-micro, 140ms) var(--ease-snappy),
+    border-color var(--dur-micro, 140ms) var(--ease-snappy);
+}
+
+dialog.modal-dialog.first-run-wizard-dialog input[type="checkbox"].toggle-switch::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: var(--radius-pill);
+  background: var(--muted);
+  transition:
+    transform var(--dur-micro, 140ms) var(--ease-spring, cubic-bezier(0.22, 1, 0.36, 1)),
+    background-color var(--dur-micro, 140ms) var(--ease-snappy);
+}
+
+dialog.modal-dialog.first-run-wizard-dialog input[type="checkbox"].toggle-switch:checked {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+
+dialog.modal-dialog.first-run-wizard-dialog input[type="checkbox"].toggle-switch:checked::after {
+  transform: translateX(18px);
+  background: var(--accent-bright);
+}
+
+/* Revolut-Style Dark-Glass Section Cards */
+dialog.modal-dialog.first-run-wizard-dialog .wizard-section-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 15px;
+  border-radius: var(--radius-card-sm);
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-tile);
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .inline-add-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .inline-add-row input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .inline-add-row .btn-compact {
+  flex-shrink: 0;
+  min-height: 36px;
+  padding: 6px 14px;
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .roots-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 4px;
+  border-top: 1px solid rgba(var(--accent-rgb), 0.10);
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-roots-chips {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-root-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px 4px 10px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-inset);
+  border: 1px solid var(--rim-gold);
+  font-size: 12px;
+  color: var(--text);
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-root-pill code {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-chip-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  min-height: 0;
+  padding: 0;
+  border-radius: var(--radius-pill);
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-chip-remove:hover {
+  background: rgba(var(--accent-rgb), 0.14);
+  color: var(--text-strong);
+}
+
+/* Step 3 Privacy & Kill-Switch Summary Card */
+dialog.modal-dialog.first-run-wizard-dialog .wizard-selftest-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-summary-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-summary-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  border-radius: var(--radius-control);
+  background: var(--surface-inset);
+  border: 1px solid var(--border);
+  min-width: 0;
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-summary-k {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-summary-v {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-strong);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-summary-v.is-ok {
+  color: var(--ok);
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-summary-v.is-warn {
+  color: var(--crimson-text);
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-leak-result {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  background: var(--surface-inset);
+  border: 1px solid var(--rim-gold);
+  font-size: 12.5px;
+  color: var(--text);
+}
+
+/* Alert & Warning Banners (clean solid dark glass, zero background engraving) */
+dialog.modal-dialog.first-run-wizard-dialog .danger-banner,
+dialog.modal-dialog.first-run-wizard-dialog .error-banner {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  border: 1px solid rgba(200, 34, 50, 0.44);
+  background: rgba(200, 34, 50, 0.12);
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .danger-banner strong,
+dialog.modal-dialog.first-run-wizard-dialog .error-banner strong {
+  color: var(--crimson-text);
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .warn-banner {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  border: 1px solid rgba(224, 180, 88, 0.36);
+  background: rgba(224, 180, 88, 0.10);
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+/* Sticky Frosted Footer Action Bar */
+dialog.modal-dialog.first-run-wizard-dialog .modal-footer.wizard-b-footer {
+  margin-top: 0;
+  padding: 13px 24px 16px;
+  border-top: 1px solid rgba(var(--accent-rgb), 0.16);
+  background: var(--surface);
+  background: color-mix(in srgb, var(--surface) 88%, transparent);
+  backdrop-filter: blur(12px);
+  flex-shrink: 0;
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .wizard-foot-note {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .modal-footer.wizard-b-footer .btn-primary {
+  min-width: 112px;
+  min-height: 36px;
+  padding: 7px 18px;
+}
+
+dialog.modal-dialog.first-run-wizard-dialog .modal-footer.wizard-b-footer .btn-compact {
+  min-height: 36px;
+  padding: 7px 14px;
+}
+
+/* Daylight Theme Support */
+:root[data-theme="daylight"] dialog.modal-dialog.first-run-wizard-dialog .wizard-progress-track {
+  background: rgba(28, 25, 23, 0.09);
+  border-color: rgba(28, 25, 23, 0.14);
+}
+
+:root[data-theme="daylight"] dialog.modal-dialog.first-run-wizard-dialog .wizard-progress-seg:hover .wizard-progress-track {
+  background: rgba(28, 25, 23, 0.16);
+}
+
+:root[data-theme="daylight"] dialog.modal-dialog.first-run-wizard-dialog .wizard-progress-seg.is-completed .wizard-progress-fill {
+  background: var(--accent);
+}
+
+:root[data-theme="daylight"] dialog.modal-dialog.first-run-wizard-dialog .wizard-badge-rec {
+  background: #ecfdf5;
+  border-color: rgba(4, 120, 87, 0.34);
+  color: #065f46;
+}
+
+:root[data-theme="daylight"] dialog.modal-dialog.first-run-wizard-dialog .wizard-badge-warn {
+  background: #fffbeb;
+  border-color: rgba(180, 83, 9, 0.34);
+  color: #92400e;
+}
+
+:root[data-theme="daylight"] dialog.modal-dialog.first-run-wizard-dialog .wizard-detect-strip.is-found {
+  background: #ecfdf5;
+  border-color: rgba(4, 120, 87, 0.30);
+  color: #065f46;
+}
+
+:root[data-theme="daylight"] dialog.modal-dialog.first-run-wizard-dialog .wizard-detect-text code {
+  color: #047857;
+}
+
+:root[data-theme="daylight"] dialog.modal-dialog.first-run-wizard-dialog input[type="checkbox"].toggle-switch {
+  background: #cbd5e1;
+  border-color: #94a3b8;
+}
+
+:root[data-theme="daylight"] dialog.modal-dialog.first-run-wizard-dialog input[type="checkbox"].toggle-switch::after {
+  background: #ffffff;
+}
+
+:root[data-theme="daylight"] dialog.modal-dialog.first-run-wizard-dialog input[type="checkbox"].toggle-switch:checked {
+  background: var(--accent-strong);
+  border-color: var(--accent);
+}
+
+:root[data-theme="daylight"] dialog.modal-dialog.first-run-wizard-dialog .danger-banner,
+:root[data-theme="daylight"] dialog.modal-dialog.first-run-wizard-dialog .error-banner {
+  background: #fef2f2;
+  border-color: rgba(185, 28, 28, 0.34);
+  color: #7f1d1d;
+}
+
+:root[data-theme="daylight"] dialog.modal-dialog.first-run-wizard-dialog .warn-banner {
+  background: #fffbeb;
+  border-color: rgba(180, 83, 9, 0.34);
+  color: #78350f;
+}
+
+@media (max-width: 600px) {
+  dialog.modal-dialog.first-run-wizard-dialog .wizard-hero-header {
+    padding: 14px 16px 14px;
+  }
+
+  dialog.modal-dialog.first-run-wizard-dialog .modal-body.wizard-scroll-body {
+    padding: 14px 16px 16px;
+  }
+
+  dialog.modal-dialog.first-run-wizard-dialog .wizard-fields-2col,
+  dialog.modal-dialog.first-run-wizard-dialog .wizard-summary-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  dialog.modal-dialog.first-run-wizard-dialog .modal-footer.wizard-b-footer {
+    padding: 12px 16px 14px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  dialog.modal-dialog.first-run-wizard-dialog .wizard-stagger-card,
+  dialog.modal-dialog.first-run-wizard-dialog .wizard-opt-body {
+    animation: none;
+  }
+}

@@ -8,11 +8,42 @@ import type {
   UpdateStatusSnapshot,
 } from "../types/api";
 import { formatBytes } from "../utils/format";
+import "../styles/settings-updates.css";
 
 export interface UpdatesSettingsSectionProps {
   transport: ControlTransport;
   capabilities: RbacCapabilities;
+  canApplyInPlaceUpdate?: boolean;
+  onSnapshotChange?: (snapshot: UpdateStatusSnapshot) => void;
   onNotify?: (message: string, tone?: "info" | "success" | "warn") => void;
+}
+
+export function supportsInPlaceArtifact(targetTriple: string, filename: string): boolean {
+  const lower = filename.toLowerCase();
+  if (targetTriple.includes("windows")) {
+    return lower.endsWith(".exe");
+  }
+  if (targetTriple.includes("linux")) {
+    return lower.endsWith(".appimage");
+  }
+  return false;
+}
+
+export function canInstallUpdateInPlace(
+  snapshot: UpdateStatusSnapshot | null,
+  filename: string | null | undefined,
+  canApplyInPlaceUpdate?: boolean,
+): boolean {
+  if (!snapshot || !filename || snapshot.install_method !== "standalone") {
+    return false;
+  }
+  if (canApplyInPlaceUpdate === false) {
+    return false;
+  }
+  if (typeof window === "undefined" || !window.__BT_DESKTOP_BRIDGE__?.installVerifiedUpdate) {
+    return false;
+  }
+  return supportsInPlaceArtifact(snapshot.target_triple, filename);
 }
 
 interface UpdatesDraft {
@@ -107,9 +138,74 @@ function defaultPackageHint(method: UpdateInstallMethod): string {
   return "Installed via system package manager. Update using your OS package manager.";
 }
 
+const ShieldCheckIcon: React.FC = () => (
+  <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+    <path
+      d="M8 1.5L13 3.5V7.5C13 10.9 10.8 13.4 8 14.5C5.2 13.4 3 10.9 3 7.5V3.5L8 1.5Z"
+      stroke="currentColor"
+      strokeWidth="1.4"
+      strokeLinejoin="round"
+    />
+    <path
+      d="M5.6 8.1L7.2 9.7L10.5 6.3"
+      stroke="currentColor"
+      strokeWidth="1.4"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  </svg>
+);
+
+const AlertTriangleIcon: React.FC = () => (
+  <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+    <path
+      d="M8 2.2L14.2 13.2H1.8L8 2.2Z"
+      stroke="currentColor"
+      strokeWidth="1.4"
+      strokeLinejoin="round"
+    />
+    <path d="M8 6.2V9.3" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+    <circle cx="8" cy="11.4" r="0.75" fill="currentColor" />
+  </svg>
+);
+
+const CheckCircleIcon: React.FC = () => (
+  <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+    <circle cx="8" cy="8" r="6" stroke="currentColor" strokeWidth="1.4" />
+    <path
+      d="M5.5 8.1L7.2 9.8L10.6 6.3"
+      stroke="currentColor"
+      strokeWidth="1.4"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  </svg>
+);
+
+const RefreshIcon: React.FC<{ spinning?: boolean }> = ({ spinning }) => (
+  <svg
+    viewBox="0 0 16 16"
+    width="13"
+    height="13"
+    fill="none"
+    className={`updates-btn-icon${spinning ? " is-spinning" : ""}`}
+    aria-hidden="true"
+  >
+    <path
+      d="M13.5 8A5.5 5.5 0 1 1 11.9 4.1M13.5 2.5V5.3H10.7"
+      stroke="currentColor"
+      strokeWidth="1.45"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  </svg>
+);
+
 export const UpdatesSettingsSection: React.FC<UpdatesSettingsSectionProps> = ({
   transport,
   capabilities,
+  canApplyInPlaceUpdate,
+  onSnapshotChange,
   onNotify,
 }) => {
   const headingId = useId();
@@ -131,18 +227,23 @@ export const UpdatesSettingsSection: React.FC<UpdatesSettingsSectionProps> = ({
   const [saving, setSaving] = useState(false);
   const [checking, setChecking] = useState(false);
   const [downloading, setDownloading] = useState(false);
+  const [installing, setInstalling] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
-  const applySnapshot = useCallback((nextSnap: UpdateStatusSnapshot) => {
-    const nextDraft = draftFromSnapshot(nextSnap);
-    setSnapshot(nextSnap);
-    setCommittedDraft(nextDraft);
-    setDraft(nextDraft);
-    setManifestTouched(false);
-    setManifestError(null);
-  }, []);
+  const applySnapshot = useCallback(
+    (nextSnap: UpdateStatusSnapshot) => {
+      const nextDraft = draftFromSnapshot(nextSnap);
+      setSnapshot(nextSnap);
+      setCommittedDraft(nextDraft);
+      setDraft(nextDraft);
+      setManifestTouched(false);
+      setManifestError(null);
+      onSnapshotChange?.(nextSnap);
+    },
+    [onSnapshotChange],
+  );
 
   useEffect(() => {
     if (!capabilities.canManageUpdates || !transport.getUpdateStatus) {
@@ -267,6 +368,7 @@ export const UpdatesSettingsSection: React.FC<UpdatesSettingsSectionProps> = ({
       setSnapshot(nextSnap);
       setCommittedDraft(draftFromSnapshot(nextSnap));
       setDraft(draftFromSnapshot(nextSnap));
+      onSnapshotChange?.(nextSnap);
       if (nextSnap.last_error) {
         setActionError(nextSnap.last_error);
       } else if (nextSnap.candidate?.is_newer_than_current) {
@@ -282,7 +384,7 @@ export const UpdatesSettingsSection: React.FC<UpdatesSettingsSectionProps> = ({
   };
 
   const handleDownloadInstaller = async () => {
-    if (!transport.downloadUpdate || !snapshot?.candidate || downloading) {
+    if (!transport.downloadUpdate || !snapshot?.candidate || downloading || installing) {
       return;
     }
     const targetArtifact =
@@ -294,7 +396,12 @@ export const UpdatesSettingsSection: React.FC<UpdatesSettingsSectionProps> = ({
       const report = await transport.downloadUpdate(
         targetArtifact ? { artifact_filename: targetArtifact.filename } : {},
       );
-      setSnapshot((prev) => (prev ? { ...prev, downloaded: report } : prev));
+      setSnapshot((prev) => {
+        if (!prev) return prev;
+        const nextSnap = { ...prev, downloaded: report };
+        onSnapshotChange?.(nextSnap);
+        return nextSnap;
+      });
       setStatusMessage(
         report.already_downloaded
           ? `Verified installer ${report.version} is already downloaded.`
@@ -306,6 +413,72 @@ export const UpdatesSettingsSection: React.FC<UpdatesSettingsSectionProps> = ({
     } finally {
       setDownloading(false);
     }
+  };
+
+  const applyVerifiedInstall = async () => {
+    const bridge = typeof window !== "undefined" ? window.__BT_DESKTOP_BRIDGE__ : undefined;
+    if (!bridge?.installVerifiedUpdate) {
+      return;
+    }
+    setInstalling(true);
+    try {
+      setStatusMessage("Restarting Diskrete to apply verified update...");
+      await bridge.installVerifiedUpdate();
+    } catch (err) {
+      setStatusMessage(null);
+      setActionError(err instanceof Error ? err.message : "Failed to apply verified update");
+      setInstalling(false);
+    }
+  };
+
+  const handleInstallAndRestart = async () => {
+    if (!snapshot?.candidate || downloading || installing) {
+      return;
+    }
+    const bridge = typeof window !== "undefined" ? window.__BT_DESKTOP_BRIDGE__ : undefined;
+    if (!bridge?.installVerifiedUpdate) {
+      return;
+    }
+    setActionError(null);
+    setStatusMessage(null);
+
+    const alreadyStaged =
+      snapshot.downloaded?.verified && snapshot.downloaded.version === snapshot.candidate.version;
+    if (!alreadyStaged) {
+      if (!transport.downloadUpdate) {
+        return;
+      }
+      const targetArtifact =
+        snapshot.candidate.recommended_artifact ?? snapshot.candidate.artifacts[0] ?? null;
+      setDownloading(true);
+      try {
+        const report = await transport.downloadUpdate(
+          targetArtifact ? { artifact_filename: targetArtifact.filename } : {},
+        );
+        setSnapshot((prev) => {
+          if (!prev) return prev;
+          const nextSnap = { ...prev, downloaded: report };
+          onSnapshotChange?.(nextSnap);
+          return nextSnap;
+        });
+      } catch (err) {
+        setActionError(err instanceof Error ? err.message : "Installer download failed");
+        return;
+      } finally {
+        setDownloading(false);
+      }
+    }
+
+    await applyVerifiedInstall();
+  };
+
+  const handleRestartToUpdate = async () => {
+    if (downloading || installing) {
+      return;
+    }
+    setActionError(null);
+    setStatusMessage(null);
+    await applyVerifiedInstall();
   };
 
   const handleRevealUpdatesFolder = () => {
@@ -331,181 +504,411 @@ export const UpdatesSettingsSection: React.FC<UpdatesSettingsSectionProps> = ({
   const downloaded = snapshot?.downloaded ?? null;
   const canRevealFolder =
     typeof window !== "undefined" && Boolean(window.__BT_DESKTOP_BRIDGE__?.revealPath);
+  const canInPlaceForCandidate = canInstallUpdateInPlace(
+    snapshot,
+    recommendedArtifact?.filename,
+    canApplyInPlaceUpdate,
+  );
+  const canInPlaceForDownloaded = canInstallUpdateInPlace(
+    snapshot,
+    downloaded?.filename,
+    canApplyInPlaceUpdate,
+  );
   const safeEffectiveManifestUrl = snapshot
     ? revealAndEscapeBidi(snapshot.effective_manifest_url).safeDisplayName
     : "";
+  const hasCandidateAction = Boolean(
+    candidate &&
+      (candidate.is_newer_than_current || (installMethod === "standalone" && downloaded)),
+  );
+  const hasNotice = Boolean(
+    loadError ||
+      (snapshot?.last_error && !actionError) ||
+      actionError ||
+      statusMessage ||
+      (snapshot && installMethod !== "standalone"),
+  );
 
   return (
     <section
-      className="appearance-block updates-card"
+      className="updates-section"
       aria-labelledby={headingId}
       data-testid="updates-settings-section"
     >
-      <div className="schedule-card-head">
-        <div>
-          <h3 id={headingId} className="setting-label">
-            Software Updates
-          </h3>
-          <p className="setting-desc">
-            Automatic release checks are off by default. Checks and downloads route through the
-            active network compartment and verify Ed25519 signatures and SHA-256 digests.
-          </p>
+      <div className="glass-card updates-glass-card">
+        <div className="updates-card-head">
+          <div className="updates-card-head-copy">
+            <span className="updates-eyebrow">Verified Release Channel</span>
+            <h3 id={headingId} className="updates-card-title">
+              Software Updates
+            </h3>
+            <p className="updates-card-desc">
+              Automatic release checks are off by default. Checks and downloads route through the
+              active network compartment and verify Ed25519 signatures and SHA-256 digests.
+            </p>
+          </div>
+          <button
+            type="button"
+            className={`${hasCandidateAction ? "btn-compact" : "btn-primary btn-compact"} updates-check-btn`}
+            disabled={loading || checking || !transport.checkForUpdates}
+            onClick={() => void handleCheckNow()}
+            data-testid="updates-check-now-btn"
+          >
+            <RefreshIcon spinning={checking} />
+            <span>{checking ? "Checking..." : "Check for Updates"}</span>
+          </button>
         </div>
-        <button
-          type="button"
-          className="btn-compact"
-          disabled={loading || checking || !transport.checkForUpdates}
-          onClick={() => void handleCheckNow()}
-          data-testid="updates-check-now-btn"
+
+        {snapshot && (
+          <dl className="updates-env-grid" data-testid="updates-environment-summary">
+            <div className="updates-stat-tile">
+              <dt className="updates-stat-label">Current version</dt>
+              <dd className="updates-stat-value tabular-nums" data-testid="updates-current-version">
+                {snapshot.current_version}
+              </dd>
+            </div>
+            <div className="updates-stat-tile">
+              <dt className="updates-stat-label">Target platform</dt>
+              <dd className="updates-stat-mono" dir="ltr" data-testid="updates-target-triple">
+                {snapshot.target_triple}
+              </dd>
+            </div>
+            <div className="updates-stat-tile">
+              <dt className="updates-stat-label">Install channel</dt>
+              <dd className="updates-stat-value" data-testid="updates-install-method">
+                {formatInstallMethodLabel(snapshot.install_method)}
+              </dd>
+            </div>
+            <div className="updates-stat-tile">
+              <dt className="updates-stat-label">Signing key</dt>
+              <dd className="updates-stat-value">
+                <span
+                  className={`updates-inline-status ${snapshot.pinned_key_configured ? "is-ok" : "is-warn"}`}
+                  data-testid="updates-pinned-key-status"
+                >
+                  {snapshot.pinned_key_configured ? <ShieldCheckIcon /> : <AlertTriangleIcon />}
+                  <span>
+                    {snapshot.pinned_key_configured
+                      ? "Pinned Ed25519 key configured"
+                      : "Pinned Ed25519 key missing"}
+                  </span>
+                </span>
+              </dd>
+            </div>
+
+            <div className="updates-telemetry-strip">
+              <div className="updates-telemetry-cell">
+                <dt className="updates-stat-label">Last checked</dt>
+                <dd className="tabular-nums" data-testid="updates-last-checked">
+                  {formatLastChecked(snapshot.last_checked_unix_secs)}
+                </dd>
+              </div>
+              <div className="updates-telemetry-cell">
+                <dt className="updates-stat-label">Network route</dt>
+                <dd>
+                  <span
+                    className={`updates-inline-status ${snapshot.compartment_ready ? "is-ok" : "is-warn"}`}
+                    data-testid="updates-compartment-note"
+                  >
+                    {snapshot.compartment_ready ? <CheckCircleIcon /> : <AlertTriangleIcon />}
+                    <span>
+                      Active network compartment: {snapshot.compartment_mode} (
+                      {snapshot.compartment_ready ? "ready" : "not ready"})
+                    </span>
+                  </span>
+                </dd>
+              </div>
+            </div>
+
+            <div className="updates-manifest-well">
+              <dt className="updates-stat-label">Manifest source</dt>
+              <dd>
+                <code
+                  dir="ltr"
+                  className="updates-mono-value"
+                  data-testid="updates-effective-manifest-url"
+                >
+                  {safeEffectiveManifestUrl}
+                </code>
+              </dd>
+            </div>
+          </dl>
+        )}
+
+        <form
+          noValidate
+          className="updates-form"
+          aria-labelledby={headingId}
+          onSubmit={(e) => void handleSave(e)}
+          data-testid="updates-settings-form"
         >
-          {checking ? "Checking..." : "Check now"}
-        </button>
+          <div className="updates-toggle-row">
+            <div className="updates-toggle-copy">
+              <label htmlFor={autoCheckId} className="updates-field-title">
+                Check for updates automatically
+              </label>
+              <p id={autoCheckHelpId} className="updates-field-desc">
+                Off by default. Periodic checks route through the active network compartment and
+                stage verified updates for standalone installs so you can apply them on restart.
+              </p>
+            </div>
+            <div className="setting-control">
+              <input
+                id={autoCheckId}
+                name="auto_check_enabled"
+                type="checkbox"
+                className="toggle-switch"
+                aria-describedby={autoCheckHelpId}
+                checked={draft.autoCheckEnabled}
+                onChange={(e) => {
+                  setStatusMessage(null);
+                  setDraft((prev) => ({ ...prev, autoCheckEnabled: e.target.checked }));
+                }}
+                data-testid="updates-auto-check-toggle"
+              />
+            </div>
+          </div>
+
+          <div
+            className={`updates-controls-grid${capabilities.canConfigureUpdateSource ? "" : " is-single-col"}`}
+          >
+            <div className="updates-field">
+              <label htmlFor={intervalId}>Check interval</label>
+              <select
+                id={intervalId}
+                name="check_interval_hours"
+                className="tabular-nums"
+                value={String(draft.checkIntervalHours)}
+                onChange={(e) => {
+                  const parsed = Number(e.target.value);
+                  if (Number.isFinite(parsed)) {
+                    setStatusMessage(null);
+                    setDraft((prev) => ({ ...prev, checkIntervalHours: parsed }));
+                  }
+                }}
+                data-testid="updates-interval-select"
+              >
+                {intervalChoices.map((opt) => (
+                  <option key={opt.hours} value={String(opt.hours)}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {capabilities.canConfigureUpdateSource && (
+              <div className="updates-field">
+                <label htmlFor={manifestUrlId}>Custom manifest URL (optional)</label>
+                <input
+                  ref={manifestUrlRef}
+                  id={manifestUrlId}
+                  name="manifest_url"
+                  type="url"
+                  autoComplete="off"
+                  autoCorrect="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  placeholder="releases.example/release-manifest.json"
+                  value={draft.manifestUrlText}
+                  aria-invalid={manifestError ? "true" : "false"}
+                  aria-describedby={
+                    manifestError ? `${manifestUrlHelpId} ${manifestUrlErrId}` : manifestUrlHelpId
+                  }
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    setStatusMessage(null);
+                    setDraft((prev) => ({ ...prev, manifestUrlText: nextVal }));
+                    if (manifestError && !validateManifestUrl(nextVal)) {
+                      setManifestError(null);
+                    }
+                  }}
+                  onBlur={() => {
+                    if (
+                      manifestTouched ||
+                      draft.manifestUrlText.trim() !== committedDraft.manifestUrlText.trim()
+                    ) {
+                      setManifestTouched(true);
+                      setManifestError(validateManifestUrl(draft.manifestUrlText));
+                    }
+                  }}
+                  data-testid="updates-manifest-url-input"
+                />
+                <span id={manifestUrlHelpId} className="updates-field-desc">
+                  Leave blank to use the official release manifest. Must be an HTTPS file URL with a
+                  detached .sig file alongside it.
+                </span>
+                {manifestError && (
+                  <span
+                    id={manifestUrlErrId}
+                    className="updates-field-error"
+                    data-testid="updates-manifest-url-error"
+                  >
+                    {manifestError}
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div className="updates-form-footer">
+            <span className={`updates-dirty-hint${isDirty ? " is-dirty" : ""}`}>
+              {isDirty ? "Unsaved update preferences" : "Preferences saved"}
+            </span>
+            <div className="updates-actions-row">
+              <button
+                type="button"
+                className="btn-compact"
+                disabled={!isDirty || saving}
+                onClick={handleDiscard}
+                data-testid="updates-discard-btn"
+              >
+                Discard
+              </button>
+              <button
+                type="submit"
+                className={`btn-compact${isDirty ? " btn-primary" : ""}`}
+                disabled={saving || !isDirty || !transport.updateUpdateConfig}
+                data-testid="updates-save-btn"
+              >
+                {saving ? "Saving..." : "Save update settings"}
+              </button>
+            </div>
+          </div>
+        </form>
       </div>
 
-      {snapshot && (
-        <dl className="updates-meta-grid" data-testid="updates-environment-summary">
-          <div className="updates-meta-item">
-            <dt className="updates-meta-label">Current version</dt>
-            <dd data-testid="updates-current-version">{snapshot.current_version}</dd>
-          </div>
-          <div className="updates-meta-item">
-            <dt className="updates-meta-label">Target platform</dt>
-            <dd className="updates-mono-value" dir="ltr" data-testid="updates-target-triple">
-              {snapshot.target_triple}
-            </dd>
-          </div>
-          <div className="updates-meta-item">
-            <dt className="updates-meta-label">Install channel</dt>
-            <dd data-testid="updates-install-method">
-              {formatInstallMethodLabel(snapshot.install_method)}
-            </dd>
-          </div>
-          <div className="updates-meta-item">
-            <dt className="updates-meta-label">Signing key</dt>
-            <dd>
-              <span
-                className={`badge ${snapshot.pinned_key_configured ? "badge-pass" : "badge-warn"}`}
-                data-testid="updates-pinned-key-status"
-              >
-                {snapshot.pinned_key_configured
-                  ? "Pinned Ed25519 key configured"
-                  : "Pinned Ed25519 key missing"}
+      {hasNotice && (
+        <>
+          {loadError && (
+            <div role="alert" className="updates-notice is-error" data-testid="updates-load-error">
+              <span className="updates-notice-icon">
+                <AlertTriangleIcon />
               </span>
-            </dd>
-          </div>
-          <div className="updates-meta-item">
-            <dt className="updates-meta-label">Last checked</dt>
-            <dd data-testid="updates-last-checked">
-              {formatLastChecked(snapshot.last_checked_unix_secs)}
-            </dd>
-          </div>
-          <div className="updates-meta-item">
-            <dt className="updates-meta-label">Network route</dt>
-            <dd data-testid="updates-compartment-note">
-              Active network compartment: {snapshot.compartment_mode} (
-              {snapshot.compartment_ready ? "ready" : "not ready"})
-            </dd>
-          </div>
-          <div className="updates-meta-item updates-meta-wide">
-            <dt className="updates-meta-label">Manifest source</dt>
-            <dd>
-              <code
-                dir="ltr"
-                className="updates-mono-value"
-                data-testid="updates-effective-manifest-url"
-              >
-                {safeEffectiveManifestUrl}
-              </code>
-            </dd>
-          </div>
-        </dl>
-      )}
+              <span>{loadError}</span>
+            </div>
+          )}
 
-      {loadError && (
-        <div role="alert" className="error-banner" data-testid="updates-load-error">
-          {loadError}
-        </div>
-      )}
+          {snapshot?.last_error && !actionError && (
+            <div role="alert" className="updates-notice is-error" data-testid="updates-last-error">
+              <span className="updates-notice-icon">
+                <AlertTriangleIcon />
+              </span>
+              <span>{snapshot.last_error}</span>
+            </div>
+          )}
 
-      {snapshot?.last_error && !actionError && (
-        <div role="alert" className="error-banner" data-testid="updates-last-error">
-          {snapshot.last_error}
-        </div>
-      )}
+          {actionError && (
+            <div role="alert" className="updates-notice is-error" data-testid="updates-action-error">
+              <span className="updates-notice-icon">
+                <AlertTriangleIcon />
+              </span>
+              <span>{actionError}</span>
+            </div>
+          )}
 
-      {actionError && (
-        <div role="alert" className="error-banner" data-testid="updates-action-error">
-          {actionError}
-        </div>
-      )}
+          {statusMessage && (
+            <div role="status" className="updates-notice is-success" data-testid="updates-status-msg">
+              <span className="updates-notice-icon">
+                <CheckCircleIcon />
+              </span>
+              <span>{statusMessage}</span>
+            </div>
+          )}
 
-      {statusMessage && (
-        <div role="status" className="success-banner" data-testid="updates-status-msg">
-          {statusMessage}
-        </div>
-      )}
-
-      {snapshot && installMethod !== "standalone" && (
-        <div role="status" className="warn-banner" data-testid="updates-package-manager-hint">
-          {snapshot.package_manager_hint ?? defaultPackageHint(installMethod)}
-        </div>
+          {snapshot && installMethod !== "standalone" && (
+            <div
+              role="status"
+              className="updates-notice is-warn"
+              data-testid="updates-package-manager-hint"
+            >
+              <span className="updates-notice-icon">
+                <AlertTriangleIcon />
+              </span>
+              <span>{snapshot.package_manager_hint ?? defaultPackageHint(installMethod)}</span>
+            </div>
+          )}
+        </>
       )}
 
       {candidate && !candidate.is_newer_than_current && (
-        <div className="create-result-card" data-testid="updates-up-to-date">
-          <div className="updates-candidate-head">
-            <strong>Up to date ({candidate.version})</strong>
+        <div className="glass-card updates-glass-card" data-testid="updates-up-to-date">
+          <div className="updates-release-head">
+            <div className="updates-card-head-copy">
+              <span className="updates-eyebrow">Release Verification</span>
+              <h4 className="updates-card-title tabular-nums">Up to date ({candidate.version})</h4>
+              <p className="updates-release-meta tabular-nums">
+                Installed version {snapshot?.current_version} matches the latest signed release{" "}
+                {candidate.tag} ({candidate.published_at}).
+              </p>
+            </div>
             <span
-              className={`badge ${candidate.signature_verified ? "badge-pass" : "badge-warn"}`}
+              className={`updates-inline-status ${candidate.signature_verified ? "is-ok" : "is-warn"}`}
               data-testid="updates-signature-badge"
             >
-              {candidate.signature_verified ? "Ed25519 verified" : "Unverified"}
+              {candidate.signature_verified ? <ShieldCheckIcon /> : <AlertTriangleIcon />}
+              <span>{candidate.signature_verified ? "Ed25519 verified" : "Unverified"}</span>
             </span>
           </div>
-          <p className="setting-desc">
-            Installed version {snapshot?.current_version} matches the latest signed release{" "}
-            {candidate.tag} ({candidate.published_at}).
-          </p>
+          {candidate.manifest_sha256 && (
+            <div className="updates-digest-well">
+              <div className="updates-digest-row">
+                <span className="updates-stat-label">Manifest SHA-256</span>
+                <code dir="ltr" className="updates-mono-value updates-sha256">
+                  {candidate.manifest_sha256}
+                </code>
+              </div>
+            </div>
+          )}
         </div>
       )}
 
       {candidate && candidate.is_newer_than_current && (
-        <div className="create-result-card" data-testid="updates-candidate-card">
-          <div className="updates-candidate-head">
-            <div>
-              <strong>
+        <div className="glass-card updates-glass-card" data-testid="updates-candidate-card">
+          <div className="updates-release-head">
+            <div className="updates-card-head-copy">
+              <span className="updates-eyebrow">Available Release</span>
+              <h4 className="updates-card-title tabular-nums">
                 Release {candidate.version} ({candidate.tag})
-              </strong>
-              <div className="muted-text">Published: {candidate.published_at}</div>
+              </h4>
+              <div className="updates-release-meta tabular-nums">
+                Published: {candidate.published_at}
+                {candidate.seq != null ? ` · Seq #${candidate.seq}` : ""}
+              </div>
             </div>
             <span
-              className={`badge ${candidate.signature_verified ? "badge-pass" : "badge-warn"}`}
+              className={`updates-inline-status ${candidate.signature_verified ? "is-ok" : "is-warn"}`}
               data-testid="updates-signature-badge"
             >
-              {candidate.signature_verified ? "Ed25519 verified" : "Unverified"}
+              {candidate.signature_verified ? <ShieldCheckIcon /> : <AlertTriangleIcon />}
+              <span>{candidate.signature_verified ? "Ed25519 verified" : "Unverified"}</span>
             </span>
           </div>
 
           {recommendedArtifact && (
-            <div className="updates-candidate-meta">
-              <div>
-                Installer:{" "}
-                <code
-                  dir="ltr"
-                  className="updates-mono-value"
-                  data-testid="updates-artifact-filename"
-                >
-                  {revealAndEscapeBidi(recommendedArtifact.filename).safeDisplayName}
-                </code>{" "}
-                <span className="muted-text" data-testid="updates-artifact-size">
-                  ({formatBytes(recommendedArtifact.size_bytes)})
-                </span>
+            <div className="updates-digest-well">
+              <div className="updates-digest-row">
+                <span className="updates-stat-label">Installer</span>
+                <div className="updates-digest-inline">
+                  <code
+                    dir="ltr"
+                    className="updates-mono-value"
+                    data-testid="updates-artifact-filename"
+                  >
+                    {revealAndEscapeBidi(recommendedArtifact.filename).safeDisplayName}
+                  </code>
+                  <span
+                    className="updates-artifact-size tabular-nums"
+                    data-testid="updates-artifact-size"
+                  >
+                    ({formatBytes(recommendedArtifact.size_bytes)})
+                  </span>
+                </div>
               </div>
-              <div>
-                SHA-256:{" "}
+              <div className="updates-digest-row">
+                <span className="updates-stat-label">SHA-256</span>
                 <code
                   dir="ltr"
-                  className="updates-mono-value"
+                  className="updates-mono-value updates-sha256"
                   data-testid="updates-artifact-sha256"
                 >
                   {recommendedArtifact.sha256}
@@ -514,201 +917,207 @@ export const UpdatesSettingsSection: React.FC<UpdatesSettingsSectionProps> = ({
             </div>
           )}
 
+          <div className="updates-notes-well" tabIndex={0} aria-label="Release verification details">
+            <span className="updates-notes-title">Release &amp; Verification Summary</span>
+            <ul className="updates-notes-list">
+              <li className="updates-notes-item">
+                <span className="updates-notes-key">Signed tag</span>
+                <span className="updates-notes-val tabular-nums">{candidate.tag}</span>
+              </li>
+              <li className="updates-notes-item">
+                <span className="updates-notes-key">Manifest SHA-256</span>
+                <code dir="ltr" className="updates-mono-value updates-notes-val">
+                  {candidate.manifest_sha256}
+                </code>
+              </li>
+              {snapshot?.min_seq != null && (
+                <li className="updates-notes-item">
+                  <span className="updates-notes-key">Anti-rollback floor</span>
+                  <span className="updates-notes-val tabular-nums">
+                    Seq #{snapshot.min_seq} minimum
+                  </span>
+                </li>
+              )}
+              <li className="updates-notes-item">
+                <span className="updates-notes-key">Verification</span>
+                <span className="updates-notes-val">
+                  Detached Ed25519 signature and artifact SHA-256 verified before install
+                </span>
+              </li>
+            </ul>
+          </div>
+
+          {(downloading || installing) && (
+            <div className="updates-progress-well">
+              <div className="updates-progress-head">
+                <span className="updates-progress-label">
+                  {installing
+                    ? "Applying verified update and restarting..."
+                    : "Downloading and verifying installer..."}
+                </span>
+                <span className="updates-progress-metrics tabular-nums">
+                  {recommendedArtifact ? formatBytes(recommendedArtifact.size_bytes) : "In progress"}
+                </span>
+              </div>
+              <progress
+                className="updates-progress-bar"
+                aria-label="Update download and verification progress"
+              />
+            </div>
+          )}
+
           {installMethod === "standalone" && recommendedArtifact && (
-            <div className="lifecycle-actions-row">
-              <button
-                type="button"
-                className="btn-primary btn-compact"
-                disabled={downloading || !transport.downloadUpdate}
-                onClick={() => void handleDownloadInstaller()}
-                data-testid="updates-download-btn"
-              >
-                {downloading ? "Downloading..." : "Download verified installer"}
-              </button>
+            <div className="updates-actions-row">
+              {canInPlaceForCandidate ? (
+                <>
+                  <button
+                    type="button"
+                    className="btn-primary btn-compact"
+                    disabled={downloading || installing || !transport.downloadUpdate}
+                    onClick={() => void handleInstallAndRestart()}
+                    data-testid="updates-install-now-btn"
+                  >
+                    {installing
+                      ? "Restarting..."
+                      : downloading
+                        ? "Downloading..."
+                        : "Update and restart"}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-compact"
+                    disabled={downloading || installing || !transport.downloadUpdate}
+                    onClick={() => void handleDownloadInstaller()}
+                    data-testid="updates-download-btn"
+                  >
+                    {downloading ? "Downloading..." : "Download only"}
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  className="btn-primary btn-compact"
+                  disabled={downloading || installing || !transport.downloadUpdate}
+                  onClick={() => void handleDownloadInstaller()}
+                  data-testid="updates-download-btn"
+                >
+                  {downloading ? "Downloading..." : "Download verified installer"}
+                </button>
+              )}
             </div>
           )}
         </div>
       )}
 
       {installMethod === "standalone" && downloaded && (
-        <div className="create-result-card" data-testid="updates-downloaded-card">
-          <div className="updates-candidate-head">
-            <div>
-              <strong>Installer ready ({downloaded.version})</strong>
-              <div className="muted-text">
+        <div className="glass-card updates-glass-card" data-testid="updates-downloaded-card">
+          <div className="updates-release-head">
+            <div className="updates-card-head-copy">
+              <span className="updates-eyebrow">
+                {canInPlaceForDownloaded && downloaded.verified
+                  ? "Ready to Restart"
+                  : "Staged Installer"}
+              </span>
+              <h4 className="updates-card-title tabular-nums">
+                Installer ready ({downloaded.version})
+              </h4>
+              <div className="updates-release-meta tabular-nums">
                 {revealAndEscapeBidi(downloaded.filename).safeDisplayName} (
                 {formatBytes(downloaded.size_bytes)})
               </div>
             </div>
             <span
-              className={`badge ${downloaded.verified ? "badge-pass" : "badge-warn"}`}
+              className={`updates-inline-status ${downloaded.verified ? "is-ok" : "is-warn"}`}
               data-testid="updates-download-verified-badge"
             >
-              {downloaded.verified ? "SHA-256 verified" : "Verification pending"}
+              {downloaded.verified ? <CheckCircleIcon /> : <AlertTriangleIcon />}
+              <span>{downloaded.verified ? "SHA-256 verified" : "Verification pending"}</span>
             </span>
           </div>
-          <div className="updates-candidate-meta">
-            <div>
-              Saved to:{" "}
-              <code dir="ltr" className="updates-mono-value" data-testid="updates-downloaded-path">
+
+          <div className={`updates-progress-well${downloaded.verified ? " is-verified" : ""}`}>
+            <div className="updates-progress-head">
+              <span className="updates-progress-label">
+                {downloaded.verified ? "Staged & verified" : "Verification pending"}
+              </span>
+              <span className="updates-progress-metrics tabular-nums">
+                {formatBytes(downloaded.size_bytes)} · {downloaded.verified ? "100%" : "Pending"}
+              </span>
+            </div>
+            <progress
+              className={`updates-progress-bar${downloaded.verified ? " is-verified" : ""}`}
+              value={downloaded.verified ? 100 : 75}
+              max={100}
+              aria-label="Staged installer verification status"
+            />
+          </div>
+
+          <div className="updates-digest-well">
+            <div className="updates-digest-row">
+              <span className="updates-stat-label">Saved to</span>
+              <code
+                dir="ltr"
+                className="updates-mono-value"
+                data-testid="updates-downloaded-path"
+              >
                 {revealAndEscapeBidi(downloaded.downloaded_path).safeDisplayName}
               </code>
             </div>
-            <div>
-              SHA-256:{" "}
-              <code dir="ltr" className="updates-mono-value">
+            <div className="updates-digest-row">
+              <span className="updates-stat-label">SHA-256</span>
+              <code dir="ltr" className="updates-mono-value updates-sha256">
                 {downloaded.sha256}
               </code>
             </div>
-            <p className="muted-text">
-              Diskrete verifies the file digest before saving and never executes installers
-              automatically.
-            </p>
           </div>
-          {canRevealFolder && (
-            <div className="lifecycle-actions-row">
-              <button
-                type="button"
-                className="btn-compact"
-                onClick={handleRevealUpdatesFolder}
-                data-testid="updates-reveal-folder-btn"
-              >
-                Open updates folder
-              </button>
+
+          <p className="updates-security-note">
+            {canInPlaceForDownloaded
+              ? "Diskrete verifies the Ed25519 signature and SHA-256 digest before applying. Restarting installs the update in place and reopens Diskrete."
+              : "Diskrete verifies the file digest before saving and never executes installers automatically."}
+          </p>
+
+          {(canInPlaceForDownloaded || canRevealFolder) && (
+            <div className="updates-actions-row">
+              {canInPlaceForDownloaded && downloaded.verified && (
+                <button
+                  type="button"
+                  className="btn-primary btn-compact"
+                  disabled={downloading || installing}
+                  onClick={() => void handleRestartToUpdate()}
+                  data-testid="updates-restart-apply-btn"
+                >
+                  {installing ? "Restarting..." : "Restart to update"}
+                </button>
+              )}
+              {canRevealFolder && (
+                <button
+                  type="button"
+                  className="btn-compact"
+                  disabled={installing}
+                  onClick={handleRevealUpdatesFolder}
+                  data-testid="updates-reveal-folder-btn"
+                >
+                  Open updates folder
+                </button>
+              )}
             </div>
           )}
         </div>
       )}
 
-      <form
-        noValidate
-        className="lifecycle-form"
-        aria-labelledby={headingId}
-        onSubmit={(e) => void handleSave(e)}
-        data-testid="updates-settings-form"
-      >
-        <div className="setting-row">
-          <div className="setting-meta">
-            <label htmlFor={autoCheckId} className="setting-label">
-              Check for updates automatically
-            </label>
-            <p id={autoCheckHelpId} className="setting-desc">
-              Off by default. Periodic manifest checks route through the active network compartment.
+      {snapshot && !candidate && !downloaded && !loading && !loadError && (
+        <div className="glass-card updates-glass-card">
+          <div className="updates-card-head-copy">
+            <span className="updates-eyebrow">Release Status</span>
+            <h4 className="updates-card-title">No release manifest loaded yet</h4>
+            <p className="updates-idle-note">
+              Select Check for Updates above to fetch and verify the latest signed release manifest
+              through your active network compartment.
             </p>
           </div>
-          <div className="setting-control">
-            <input
-              id={autoCheckId}
-              name="auto_check_enabled"
-              type="checkbox"
-              className="toggle-switch"
-              aria-describedby={autoCheckHelpId}
-              checked={draft.autoCheckEnabled}
-              onChange={(e) => {
-                setStatusMessage(null);
-                setDraft((prev) => ({ ...prev, autoCheckEnabled: e.target.checked }));
-              }}
-              data-testid="updates-auto-check-toggle"
-            />
-          </div>
         </div>
-
-        <div className="field-label">
-          <label htmlFor={intervalId}>Check interval</label>
-          <select
-            id={intervalId}
-            name="check_interval_hours"
-            value={String(draft.checkIntervalHours)}
-            onChange={(e) => {
-              const parsed = Number(e.target.value);
-              if (Number.isFinite(parsed)) {
-                setStatusMessage(null);
-                setDraft((prev) => ({ ...prev, checkIntervalHours: parsed }));
-              }
-            }}
-            data-testid="updates-interval-select"
-          >
-            {intervalChoices.map((opt) => (
-              <option key={opt.hours} value={String(opt.hours)}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
-        </div>
-
-        {capabilities.canConfigureUpdateSource && (
-          <div className="field-label">
-            <label htmlFor={manifestUrlId}>Custom manifest URL (optional)</label>
-            <span id={manifestUrlHelpId} className="muted-text">
-              Leave blank to use the official release manifest. Must be an HTTPS file URL with a
-              detached .sig file alongside it.
-            </span>
-            <input
-              ref={manifestUrlRef}
-              id={manifestUrlId}
-              name="manifest_url"
-              type="url"
-              autoComplete="off"
-              autoCorrect="off"
-              autoCapitalize="none"
-              spellCheck={false}
-              placeholder="releases.example/release-manifest.json"
-              value={draft.manifestUrlText}
-              aria-invalid={manifestError ? "true" : "false"}
-              aria-describedby={
-                manifestError ? `${manifestUrlHelpId} ${manifestUrlErrId}` : manifestUrlHelpId
-              }
-              onChange={(e) => {
-                const nextVal = e.target.value;
-                setStatusMessage(null);
-                setDraft((prev) => ({ ...prev, manifestUrlText: nextVal }));
-                if (manifestError && !validateManifestUrl(nextVal)) {
-                  setManifestError(null);
-                }
-              }}
-              onBlur={() => {
-                if (
-                  manifestTouched ||
-                  draft.manifestUrlText.trim() !== committedDraft.manifestUrlText.trim()
-                ) {
-                  setManifestTouched(true);
-                  setManifestError(validateManifestUrl(draft.manifestUrlText));
-                }
-              }}
-              data-testid="updates-manifest-url-input"
-            />
-            {manifestError && (
-              <span
-                id={manifestUrlErrId}
-                className="field-error"
-                data-testid="updates-manifest-url-error"
-              >
-                {manifestError}
-              </span>
-            )}
-          </div>
-        )}
-
-        <div className="lifecycle-actions-row">
-          <button
-            type="button"
-            className="btn-compact"
-            disabled={!isDirty || saving}
-            onClick={handleDiscard}
-            data-testid="updates-discard-btn"
-          >
-            Discard
-          </button>
-          <button
-            type="submit"
-            className="btn-primary btn-compact"
-            disabled={saving || !isDirty || !transport.updateUpdateConfig}
-            data-testid="updates-save-btn"
-          >
-            {saving ? "Saving..." : "Save update settings"}
-          </button>
-        </div>
-      </form>
+      )}
     </section>
   );
 };

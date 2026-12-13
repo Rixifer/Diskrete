@@ -99,6 +99,8 @@ export class DesktopBridgeControlTransport implements ControlTransport {
         approvedSaveRoots: env.approvedSaveRoots ?? this.sessionCtx.approvedSaveRoots,
         allowStandardRemoteDeleteFiles:
           env.allowStandardRemoteDeleteFiles ?? this.sessionCtx.allowStandardRemoteDeleteFiles,
+        canApplyInPlaceUpdate:
+          env.canApplyInPlaceUpdate ?? this.sessionCtx.canApplyInPlaceUpdate,
       };
     }
     return this.getSessionContext();
