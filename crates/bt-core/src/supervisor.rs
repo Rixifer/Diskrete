@@ -2139,16 +2139,18 @@ impl SessionHandle {
         for jh in joins {
             let _ = jh.await;
         }
-        let mut sup_set = tokio::task::JoinSet::new();
-        for jh in self.inner.supervisor_tasks.lock().drain(..) {
-            sup_set.spawn(async move {
-                let _ = jh.await;
-            });
-        }
-        tokio::select! {
-            () = async { while sup_set.join_next().await.is_some() {} } => {}
-            () = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
-                sup_set.abort_all();
+        let mut sup_handles: Vec<tokio::task::JoinHandle<()>> =
+            self.inner.supervisor_tasks.lock().drain(..).collect();
+        let started = tokio::time::Instant::now();
+        let budget = std::time::Duration::from_millis(100);
+        for jh in &mut sup_handles {
+            let rem = budget.saturating_sub(started.elapsed());
+            if rem.is_zero() {
+                jh.abort();
+                continue;
+            }
+            if tokio::time::timeout(rem, &mut *jh).await.is_err() {
+                jh.abort();
             }
         }
     }
@@ -2762,17 +2764,24 @@ async fn maybe_lazy_dht_bootstrap(
     }
     *last_bootstrap_ms = Some(now_ms);
 
+    let mut shutdown_rx = handle.inner.shutdown_tx.subscribe();
     let mut addrs = Vec::new();
     for &(host, port) in &DEFAULT_DHT_BOOTSTRAP_ROUTERS {
-        let res = tokio::time::timeout(
-            std::time::Duration::from_secs(3),
-            handle
-                .inner
-                .transport
-                .dns()
-                .resolve(host, bt_net::AddressFamilyPolicy::AutoFromInterface),
-        )
-        .await;
+        if handle.inner.shutdown_flag.load(Ordering::Acquire) {
+            return;
+        }
+        let res = tokio::select! {
+            biased;
+            () = wait_shutdown(&mut shutdown_rx) => return,
+            r = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                handle
+                    .inner
+                    .transport
+                    .dns()
+                    .resolve(host, bt_net::AddressFamilyPolicy::AutoFromInterface),
+            ) => r,
+        };
         match res {
             Ok(Ok(ips)) => {
                 for ip in ips {

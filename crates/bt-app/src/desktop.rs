@@ -370,6 +370,70 @@ pub struct PreparedInPlaceUpdate {
     pub artifact_path: PathBuf,
 }
 
+/// SHA-256 verifier binding [`bt_sys::fs`] handle-pinned update staging/execution to the signed
+/// manifest digest without adding cryptographic dependencies to `bt-sys`.
+struct Sha256UpdateVerifier {
+    hasher: Sha256,
+    expected_sha256_lower: String,
+}
+
+impl Sha256UpdateVerifier {
+    fn new(expected_sha256: &str) -> Self {
+        Self {
+            hasher: Sha256::new(),
+            expected_sha256_lower: expected_sha256.to_ascii_lowercase(),
+        }
+    }
+}
+
+impl bt_sys::fs::UpdateDigestVerifier for Sha256UpdateVerifier {
+    fn update(&mut self, chunk: &[u8]) {
+        self.hasher.update(chunk);
+    }
+
+    fn verify(self) -> std::io::Result<()> {
+        let actual = hex_encode(&self.hasher.finalize());
+        if actual != self.expected_sha256_lower {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "update artifact SHA-256 mismatch: expected {}, got {actual}",
+                    self.expected_sha256_lower
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Stages and stream-verifies a prepared in-place update before daemon shutdown.
+pub fn stage_verified_in_place_update(
+    prepared: &PreparedInPlaceUpdate,
+    target: &bt_sys::fs::InPlaceUpdateTarget,
+) -> std::io::Result<bt_sys::fs::StagedInPlaceUpdate> {
+    bt_sys::fs::stage_verified_in_place_update(
+        &prepared.artifact_path,
+        target,
+        prepared.size_bytes,
+        Sha256UpdateVerifier::new(&prepared.sha256),
+    )
+}
+
+/// Commits a pre-staged in-place update after daemon shutdown with handle-pinned SHA-256
+/// verification on Windows and atomic rename + spawn on Linux.
+pub fn commit_staged_in_place_update(
+    prepared: &PreparedInPlaceUpdate,
+    staged: bt_sys::fs::StagedInPlaceUpdate,
+    target: &bt_sys::fs::InPlaceUpdateTarget,
+) -> std::io::Result<()> {
+    bt_sys::fs::commit_staged_in_place_update(
+        staged,
+        target,
+        prepared.size_bytes,
+        Sha256UpdateVerifier::new(&prepared.sha256),
+    )
+}
+
 /// Allowed HTTP verbs for [`DesktopBridgeRequest`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
@@ -1257,14 +1321,16 @@ impl DesktopBridgeHandler {
         Ok(plan.summary)
     }
 
-    /// Scans an authorized client folder, optionally approves existing destination folders, merges
-    /// categories, and imports eligible torrents into the daemon without re-hashing.
-    pub async fn execute_client_migration(
+    /// Computes new, non-sensitive, existing destination directories referenced by an authorized
+    /// migration source folder that are not already in `approved_save_roots`.
+    ///
+    /// Used by the native desktop shell to display a host-controlled OS confirmation dialog
+    /// before forwarding any destination folder to the supervisor's `Admin` root-approval channel.
+    pub async fn plan_migration_destination_roots(
         &self,
         source_dir: &Path,
         opts: &bt_core::MigrationScanOptions,
-        authorize_destination_roots: bool,
-    ) -> Result<bt_core::MigrationExecutionReport, AppError> {
+    ) -> Result<Vec<String>, AppError> {
         let verified_dir = self.require_authorized_import_source(source_dir)?;
         let client = self
             .client
@@ -1280,8 +1346,108 @@ impl DesktopBridgeHandler {
         .map_err(|e| AppError::InvalidArgs(format!("migration scan task failed: {e}")))?
         .map_err(|e| AppError::InvalidArgs(e.to_string()))?;
 
+        let current_roots = self
+            .approved_save_roots
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let data_dir = self
+            .updates_dir
+            .as_ref()
+            .and_then(|u| u.parent())
+            .map(Path::to_path_buf);
+
+        let mut candidates = Vec::new();
+        for root in &plan.summary.unique_save_roots {
+            let root_path = Path::new(root);
+            if !root_path.is_dir() {
+                continue;
+            }
+            if is_sensitive_migration_root(root_path, data_dir.as_deref()) {
+                return Err(AppError::InvalidArgs(format!(
+                    "refusing to auto-authorize sensitive host directory '{}'",
+                    root_path.display()
+                )));
+            }
+            let canon =
+                std::fs::canonicalize(root_path).unwrap_or_else(|_| root_path.to_path_buf());
+            if is_sensitive_migration_root(&canon, data_dir.as_deref()) {
+                return Err(AppError::InvalidArgs(format!(
+                    "refusing to auto-authorize sensitive host directory '{}'",
+                    canon.display()
+                )));
+            }
+            let clean_canon = strip_windows_verbatim_prefix(&canon);
+            let canon_str = clean_canon.display().to_string();
+            let already_approved = current_roots.iter().any(|r| {
+                let rp = Path::new(r);
+                rp == root_path
+                    || rp == clean_canon.as_path()
+                    || rp == canon.as_path()
+                    || std::fs::canonicalize(rp).ok().as_deref() == Some(canon.as_path())
+            });
+            if !already_approved && !candidates.contains(&canon_str) {
+                candidates.push(canon_str);
+            }
+        }
+        Ok(candidates)
+    }
+
+    /// Scans an authorized client folder, optionally approves non-sensitive existing destination
+    /// folders, merges categories, and imports eligible torrents into the daemon without re-hashing.
+    ///
+    /// Consumes the one-shot authorization for `source_dir` once execution runs so a stale
+    /// import-source grant cannot be replayed later with different remap options.
+    pub async fn execute_client_migration(
+        &self,
+        source_dir: &Path,
+        opts: &bt_core::MigrationScanOptions,
+        authorize_destination_roots: bool,
+    ) -> Result<bt_core::MigrationExecutionReport, AppError> {
+        let confirmed_roots = if authorize_destination_roots {
+            self.plan_migration_destination_roots(source_dir, opts)
+                .await?
+        } else {
+            Vec::new()
+        };
+        self.execute_client_migration_with_confirmed_roots(source_dir, opts, &confirmed_roots)
+            .await
+    }
+
+    /// Executes a migration while authorizing ONLY destination directories present in the
+    /// host-confirmed `confirmed_roots` allowlist (rejecting sensitive directories and expiring
+    /// the authorized import source on completion).
+    pub async fn execute_client_migration_with_confirmed_roots(
+        &self,
+        source_dir: &Path,
+        opts: &bt_core::MigrationScanOptions,
+        confirmed_roots: &[String],
+    ) -> Result<bt_core::MigrationExecutionReport, AppError> {
+        let verified_dir = self.require_authorized_import_source(source_dir)?;
+        let verified_key = verified_dir.to_string_lossy().into_owned();
+        let client = self
+            .client
+            .read()
+            .map_err(|_| AppError::InvalidArgs("bridge client lock poisoned".to_owned()))?
+            .clone();
+        let existing = crate::cli::collect_existing_info_hashes(&client).await?;
+        let scan_opts = opts.clone();
+        let verified_for_scan = verified_dir.clone();
+        let plan = tokio::task::spawn_blocking(move || {
+            bt_core::scan_client_directory(&verified_for_scan, &existing, &scan_opts)
+        })
+        .await
+        .map_err(|e| AppError::InvalidArgs(format!("migration scan task failed: {e}")))?
+        .map_err(|e| AppError::InvalidArgs(e.to_string()))?;
+
+        let data_dir = self
+            .updates_dir
+            .as_ref()
+            .and_then(|u| u.parent())
+            .map(Path::to_path_buf);
+
         let mut approved_roots_added = 0_usize;
-        if authorize_destination_roots {
+        if !confirmed_roots.is_empty() {
             let current_roots = self
                 .approved_save_roots
                 .read()
@@ -1289,16 +1455,49 @@ impl DesktopBridgeHandler {
                 .unwrap_or_default();
             for root in &plan.summary.unique_save_roots {
                 let root_path = Path::new(root);
-                if root_path.is_dir()
-                    && !current_roots.iter().any(|r| Path::new(r) == root_path)
-                    && self.authorize_approved_save_root(root_path).await.is_ok()
+                if !root_path.is_dir() {
+                    continue;
+                }
+                let canon =
+                    std::fs::canonicalize(root_path).unwrap_or_else(|_| root_path.to_path_buf());
+                if is_sensitive_migration_root(root_path, data_dir.as_deref())
+                    || is_sensitive_migration_root(&canon, data_dir.as_deref())
+                {
+                    return Err(AppError::InvalidArgs(format!(
+                        "refusing to authorize sensitive host directory '{}'",
+                        canon.display()
+                    )));
+                }
+                let clean_canon = strip_windows_verbatim_prefix(&canon);
+                let canon_str = clean_canon.display().to_string();
+                let is_confirmed = confirmed_roots.iter().any(|c| {
+                    c == &canon_str
+                        || Path::new(c) == clean_canon.as_path()
+                        || Path::new(c) == canon.as_path()
+                });
+                if !is_confirmed {
+                    continue;
+                }
+                if !current_roots.iter().any(|r| {
+                    Path::new(r) == root_path
+                        || Path::new(r) == clean_canon.as_path()
+                        || Path::new(r) == canon.as_path()
+                }) && self
+                    .authorize_approved_save_root(&clean_canon)
+                    .await
+                    .is_ok()
                 {
                     approved_roots_added = approved_roots_added.saturating_add(1);
                 }
             }
         }
 
-        crate::cli::apply_migration_plan(&client, &plan, opts, approved_roots_added).await
+        let res =
+            crate::cli::apply_migration_plan(&client, &plan, opts, approved_roots_added).await;
+        if let Ok(mut guard) = self.approved_import_sources.write() {
+            guard.remove(&verified_key);
+        }
+        res
     }
 
     /// Returns environment capabilities matching `BtDesktopBridge.getEnvironment`.
@@ -1974,9 +2173,27 @@ impl DesktopBridgeHandler {
             ));
         }
 
+        if downloaded.target != snap.target_triple {
+            return Err(AppError::InvalidArgs(format!(
+                "downloaded update target '{}' does not match host target '{}'",
+                downloaded.target, snap.target_triple
+            )));
+        }
+        if candidate.recommended_artifact.as_ref().is_none_or(|rec| {
+            rec.filename != downloaded.filename
+                || rec.target != snap.target_triple
+                || rec.size_bytes != downloaded.size_bytes
+                || !rec.sha256.eq_ignore_ascii_case(&downloaded.sha256)
+        }) {
+            return Err(AppError::InvalidArgs(
+                "downloaded update artifact is not the manifest-recommended installer for this host"
+                    .to_owned(),
+            ));
+        }
+
         let matches_manifest = candidate.artifacts.iter().any(|art| {
             art.filename == downloaded.filename
-                && art.target == downloaded.target
+                && art.target == snap.target_triple
                 && art.size_bytes == downloaded.size_bytes
                 && art.sha256.eq_ignore_ascii_case(&downloaded.sha256)
         });
@@ -3197,6 +3414,93 @@ fn is_real_dir(meta: &std::fs::Metadata) -> bool {
     #[cfg(not(windows))]
     let not_reparse = true;
     meta.is_dir() && !meta.file_type().is_symlink() && not_reparse
+}
+
+fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = path.to_str()
+            && let Some(stripped) = s.strip_prefix(r"\\?\")
+            && !stripped.to_ascii_uppercase().starts_with("UNC\\")
+        {
+            return PathBuf::from(stripped);
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Returns `true` when `candidate` is a filesystem root, user home directory, Diskrete's own
+/// `<data_dir>` (or an ancestor/descendant of it), or a core OS system directory that must
+/// never be auto-authorized as a migration `approved_save_root`.
+fn is_sensitive_migration_root(candidate: &Path, data_dir: Option<&Path>) -> bool {
+    if candidate.parent().is_none() {
+        return true;
+    }
+    let norm = std::fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
+    if norm.parent().is_none() {
+        return true;
+    }
+    if let Some(dd) = data_dir {
+        let dd_norm = std::fs::canonicalize(dd).unwrap_or_else(|_| dd.to_path_buf());
+        if norm == dd_norm || norm.starts_with(&dd_norm) || dd_norm.starts_with(&norm) {
+            return true;
+        }
+    }
+    for env_key in ["HOME", "USERPROFILE"] {
+        if let Some(home) = std::env::var_os(env_key).filter(|v| !v.is_empty()) {
+            let home_norm =
+                std::fs::canonicalize(Path::new(&home)).unwrap_or_else(|_| PathBuf::from(&home));
+            if norm == home_norm {
+                return true;
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let raw = norm
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .trim_end_matches(['\\', '/'])
+            .to_ascii_lowercase();
+        if raw.len() <= 3 && raw.ends_with(':') {
+            return true;
+        }
+        for env_key in [
+            "SystemRoot",
+            "WINDIR",
+            "ProgramFiles",
+            "ProgramFiles(x86)",
+            "ProgramData",
+        ] {
+            if let Some(val) = std::env::var_os(env_key).filter(|v| !v.is_empty()) {
+                let sys_norm =
+                    std::fs::canonicalize(Path::new(&val)).unwrap_or_else(|_| PathBuf::from(&val));
+                if norm == sys_norm || norm.starts_with(&sys_norm) {
+                    return true;
+                }
+            }
+        }
+        if raw == r"c:\users" {
+            return true;
+        }
+    }
+    #[cfg(unix)]
+    {
+        const UNIX_FORBIDDEN: &[&str] = &[
+            "/", "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/var", "/proc", "/sys",
+            "/dev", "/boot", "/root", "/System", "/Library",
+        ];
+        let s = norm.to_string_lossy();
+        let trimmed = s.trim_end_matches('/');
+        let check = if trimmed.is_empty() { "/" } else { trimmed };
+        if UNIX_FORBIDDEN
+            .iter()
+            .any(|&f| check == f || (f != "/" && check.starts_with(&format!("{f}/"))))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_real_regular_file(meta: &std::fs::Metadata) -> bool {

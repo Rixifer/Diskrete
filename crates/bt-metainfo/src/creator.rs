@@ -613,8 +613,23 @@ struct DiscoveredTree {
     skipped_symlinks: usize,
 }
 
-fn check_regular_or_dir(meta: &Metadata, path: &Path) -> Result<bool, CreateTorrentError> {
+fn is_symlink_or_reparse_point(meta: &Metadata) -> bool {
     if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn check_regular_or_dir(meta: &Metadata, path: &Path) -> Result<bool, CreateTorrentError> {
+    if is_symlink_or_reparse_point(meta) {
         return Err(CreateTorrentError::UnsupportedFileType(
             path.to_string_lossy().into_owned(),
         ));
@@ -706,7 +721,7 @@ fn discover_source_tree(
             let entry = entry_res?;
             let entry_path = entry.path();
             let meta = std::fs::symlink_metadata(&entry_path)?;
-            if meta.file_type().is_symlink() {
+            if is_symlink_or_reparse_point(&meta) {
                 skipped_symlinks = skipped_symlinks.saturating_add(1);
                 continue;
             }

@@ -28,8 +28,6 @@ use crate::worker_proto::{WireSandboxReport, read_envelope, write_envelope};
 pub const MAX_EXEC_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
 /// Default wall-clock execution timeout (`15 s`) when `ExecRequest::timeout_ms == 0`.
 pub const DEFAULT_EXEC_TIMEOUT_MS: u64 = 15_000;
-/// Maximum requests served by one persistent `exec-launcher` child process before exit.
-const MAX_REQUESTS_PER_LAUNCHER: usize = 4_096;
 
 #[cfg(windows)]
 const SAFE_BASELINE_ENV_VARS: &[&str] = &[
@@ -312,6 +310,19 @@ impl OutOfProcessExecLauncher {
             report: merged,
         })
     }
+    fn mark_launcher_degraded(&self, reason: &str) {
+        let mut w = self.last_report.write();
+        if let Some(ref mut rep) = *w {
+            rep.tier = SandboxTier::Degraded;
+            rep.detail = reason.to_owned();
+        } else {
+            *w = Some(SandboxReport::empty(
+                SandboxRole::ExecLauncher,
+                SandboxTier::Degraded,
+                reason,
+            ));
+        }
+    }
 }
 
 impl ExecRunner for OutOfProcessExecLauncher {
@@ -320,61 +331,82 @@ impl ExecRunner for OutOfProcessExecLauncher {
         let _ = validate_exec_request(req)?;
 
         let mut guard = self.session.lock();
-        if guard.is_none() {
-            let child = self.spawn_and_handshake().map_err(ExecError::WorkerError)?;
-            *self.last_report.write() = Some(child.report.clone());
-            *guard = Some(child);
-        }
-        let Some(ref mut child) = *guard else {
-            return Err(ExecError::WorkerError(
-                "exec launcher session unavailable".to_owned(),
-            ));
-        };
+        for attempt in 0_u8..2 {
+            if guard.is_none() {
+                match self.spawn_and_handshake() {
+                    Ok(child) => {
+                        *self.last_report.write() = Some(child.report.clone());
+                        *guard = Some(child);
+                    }
+                    Err(err) => {
+                        let msg = format!(
+                            "exec launcher unavailable (respawn failed; restart daemon if engine no-child-exec sandbox is active): {err}"
+                        );
+                        self.mark_launcher_degraded(&msg);
+                        return Err(ExecError::WorkerError(msg));
+                    }
+                }
+            }
+            let Some(ref mut child) = *guard else {
+                return Err(ExecError::WorkerError(
+                    "exec launcher session unavailable".to_owned(),
+                ));
+            };
 
-        let write_res = match child.stdin.as_mut() {
-            Some(stdin) => write_envelope(stdin, req, &[]),
-            None => Err(io::Error::new(io::ErrorKind::BrokenPipe, "stdin closed")),
-        };
-        if let Err(err) = write_res {
-            let dead = guard.take();
-            drop(dead);
-            return Err(ExecError::WorkerError(format!(
-                "failed writing exec request: {err}"
-            )));
-        }
+            let write_res = match child.stdin.as_mut() {
+                Some(stdin) => write_envelope(stdin, req, &[]),
+                None => Err(io::Error::new(io::ErrorKind::BrokenPipe, "stdin closed")),
+            };
+            if let Err(err) = write_res {
+                let dead = guard.take();
+                drop(dead);
+                if attempt == 0 {
+                    continue;
+                }
+                let msg = format!("failed writing exec request: {err}");
+                self.mark_launcher_degraded(&msg);
+                return Err(ExecError::WorkerError(msg));
+            }
 
-        let effective_timeout_ms = if req.timeout_ms == 0 {
-            DEFAULT_EXEC_TIMEOUT_MS
-        } else {
-            req.timeout_ms
-        };
-        let ipc_wait = Duration::from_millis(effective_timeout_ms.saturating_add(5_000));
-        match child.rx.recv_timeout(ipc_wait) {
-            Ok(Ok(Some(ExecWireResponse::Ok(res)))) => Ok(res),
-            Ok(Ok(Some(ExecWireResponse::Err(err)))) => Err(err),
-            Ok(Ok(None)) => {
-                let dead = guard.take();
-                drop(dead);
-                Err(ExecError::WorkerError(
-                    "exec launcher closed stdout unexpectedly".to_owned(),
-                ))
-            }
-            Ok(Err(err)) => {
-                let dead = guard.take();
-                drop(dead);
-                Err(ExecError::WorkerError(format!(
-                    "malformed response frame from exec launcher: {err}"
-                )))
-            }
-            Err(_) => {
-                let _ = child.confined.terminate(1);
-                let dead = guard.take();
-                drop(dead);
-                Err(ExecError::WorkerError(
-                    "exec launcher stalled past IPC timeout".to_owned(),
-                ))
+            let effective_timeout_ms = if req.timeout_ms == 0 {
+                DEFAULT_EXEC_TIMEOUT_MS
+            } else {
+                req.timeout_ms
+            };
+            let ipc_wait = Duration::from_millis(effective_timeout_ms.saturating_add(5_000));
+            match child.rx.recv_timeout(ipc_wait) {
+                Ok(Ok(Some(ExecWireResponse::Ok(res)))) => return Ok(res),
+                Ok(Ok(Some(ExecWireResponse::Err(err)))) => return Err(err),
+                Ok(Ok(None)) => {
+                    let dead = guard.take();
+                    drop(dead);
+                    if attempt == 0 {
+                        continue;
+                    }
+                    let msg = "exec launcher closed stdout unexpectedly".to_owned();
+                    self.mark_launcher_degraded(&msg);
+                    return Err(ExecError::WorkerError(msg));
+                }
+                Ok(Err(err)) => {
+                    let dead = guard.take();
+                    drop(dead);
+                    let msg = format!("malformed response frame from exec launcher: {err}");
+                    self.mark_launcher_degraded(&msg);
+                    return Err(ExecError::WorkerError(msg));
+                }
+                Err(_) => {
+                    let _ = child.confined.terminate(1);
+                    let dead = guard.take();
+                    drop(dead);
+                    let msg = "exec launcher stalled past IPC timeout".to_owned();
+                    self.mark_launcher_degraded(&msg);
+                    return Err(ExecError::WorkerError(msg));
+                }
             }
         }
+        Err(ExecError::WorkerError(
+            "exec launcher exhausted retries".to_owned(),
+        ))
     }
 
     fn last_sandbox_report(&self) -> Option<SandboxReport> {
@@ -445,7 +477,9 @@ pub fn run_exec_launcher_stdio() -> Result<(), String> {
     )
     .map_err(|e| format!("failed emitting exec WorkerHello: {e}"))?;
 
-    for _ in 0..MAX_REQUESTS_PER_LAUNCHER {
+    // Persistent engine-owned exec launcher: run until stdin EOF or framing error rather than
+    // exiting voluntarily after an arbitrary request count (Engine sets allow_child_exec=false).
+    loop {
         let frame = match read_envelope::<_, ExecRequest>(&mut reader) {
             Ok(Some((req, _))) => req,
             Ok(None) => return Ok(()),
@@ -458,8 +492,6 @@ pub fn run_exec_launcher_stdio() -> Result<(), String> {
         write_envelope(&mut writer, &resp, &[])
             .map_err(|e| format!("failed writing exec response frame: {e}"))?;
     }
-
-    Ok(())
 }
 
 struct ValidatedExec {

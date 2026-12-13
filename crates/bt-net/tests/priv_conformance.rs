@@ -728,11 +728,15 @@ async fn priv_04_socks5_udp_associate_quirks_and_security() {
     let Ok(relay_2) = zero_client.bind_udp(0).await else {
         panic!("0.0.0.0 BND.ADDR fallback UDP ASSOCIATE must succeed");
     };
-    // Trigger control-channel drop on proxy -> relay_2 recv_from must tear down immediately!
+    // Trigger control-channel drop on proxy -> relay_2 recv_from must tear down immediately
+    // with a terminal CompartmentClosed error so uTP/DHT actors tear down rather than spin!
     audit_2.force_drop_controls.store(true, Ordering::Release);
     let mut drop_buf = [0_u8; 64];
     let drop_res = relay_2.recv_from(&mut drop_buf).await;
-    assert_eq!(drop_res, Err(NetError::ConnectionReset));
+    assert!(
+        matches!(drop_res, Err(NetError::CompartmentClosed { .. })),
+        "expected CompartmentClosed on SOCKS5 UDP control-channel drop, got {drop_res:?}"
+    );
 
     // (d) Verify `Socks5RetryBackoff` over 60 virtual seconds in `SimClock`: >= 5s backoff, <= 12 attempts!
     let mut backoff = Socks5RetryBackoff::default();

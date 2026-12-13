@@ -573,6 +573,10 @@ export class HttpControlTransport implements ControlTransport {
     if (!safe) {
       return null;
     }
-    return joinBaseUrl(this.base, `/api/v1/torrents/${torrentId}/stream/${fileIndex}`);
+    const resolved = joinBaseUrl(this.base, `/api/v1/torrents/${torrentId}/stream/${fileIndex}`);
+    if (this.base.origin.startsWith("https://")) {
+      return sanitizeStreamUrl(resolved, true, this.base.origin);
+    }
+    return resolved;
   }
 }

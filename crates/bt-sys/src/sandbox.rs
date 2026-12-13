@@ -156,7 +156,9 @@ pub struct SandboxReport {
 
 impl SandboxReport {
     #[cfg_attr(windows, allow(dead_code))]
-    pub(crate) fn empty(role: SandboxRole, tier: SandboxTier, detail: impl Into<String>) -> Self {
+    /// Constructs a baseline report for degraded or unsupported sandbox states.
+    #[must_use]
+    pub fn empty(role: SandboxRole, tier: SandboxTier, detail: impl Into<String>) -> Self {
         Self {
             role,
             tier,

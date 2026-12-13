@@ -245,15 +245,7 @@ pub(super) async fn dispatch_torrent_route<S: StreamIo>(
 
             match (req.method.as_str(), sub, sub2) {
                 ("GET", None, None) => {
-                    if check_rbac_scope(auth.scope, ApiAction::ReadStatus, del_files_allowed)
-                        .is_err()
-                    {
-                        check_rbac_scope(
-                            auth.scope,
-                            ApiAction::ReadFilesOrStreamInfo,
-                            del_files_allowed,
-                        )?;
-                    }
+                    check_rbac_scope(auth.scope, ApiAction::ReadStatus, del_files_allowed)?;
                     let snap =
                         runtime
                             .session
@@ -423,6 +415,13 @@ pub(super) async fn dispatch_torrent_route<S: StreamIo>(
                         .update_torrent_metadata(tid, &snap.save_path, update)?;
                     let mut relocated_path: Option<String> = None;
                     if let Some(target_path) = relocate_to {
+                        if auth.scope != RbacScope::Admin
+                            && let Err(err) =
+                                runtime.validate_save_path(&snap.save_path, auth.scope)
+                        {
+                            runtime.automation.restore_torrent_metadata(tid, prev_meta);
+                            return Err(err);
+                        }
                         let validated = match runtime.validate_save_path(&target_path, auth.scope) {
                             Ok(v) => v,
                             Err(err) => {

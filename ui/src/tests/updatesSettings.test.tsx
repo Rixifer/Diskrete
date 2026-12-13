@@ -637,6 +637,26 @@ describe("Verified Updater Settings UI", () => {
         "Download verified installer",
       );
       unmountUnsupported();
+
+      // If native confirmation is canceled or installVerifiedUpdate rejects, the UI surfaces the
+      // error and re-enables the button cleanly instead of getting stuck.
+      installVerifiedUpdate.mockRejectedValueOnce(new Error("update installation canceled by user"));
+      const { unmount: unmountCancel } = render(
+        <UpdatesSettingsSection
+          transport={stagedTransport}
+          capabilities={getRbacCapabilities("DesktopUi")}
+          canApplyInPlaceUpdate={true}
+        />,
+      );
+      const cancelBtn = await screen.findByTestId("updates-restart-apply-btn");
+      await user.click(cancelBtn);
+      await waitFor(() => {
+        expect(screen.getByTestId("updates-action-error")).toHaveTextContent(
+          /update installation canceled by user/i,
+        );
+      });
+      expect(cancelBtn).not.toBeDisabled();
+      unmountCancel();
     } finally {
       delete window.__BT_DESKTOP_BRIDGE__;
     }

@@ -1197,6 +1197,25 @@ fn passive_external_ip_voter_enforces_prefix_quorum_ttl_and_leak_detection() {
 
     let mut voter = PassiveExternalIpVoter::default();
     let local_leak_v4 = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50));
+    let local_leak_v6 = IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 1, 0, 0, 0, 0, 50));
+
+    // 0. Cross-family peer votes (IPv4 peer claiming IPv6 or IPv6 peer claiming IPv4) are dropped.
+    for idx in 1..=4_u8 {
+        voter.record_peer_vote(
+            IpAddr::V4(Ipv4Addr::new(198, idx.saturating_add(10), 0, 1)),
+            local_leak_v6,
+            900,
+        );
+        voter.record_peer_vote(
+            IpAddr::V6(Ipv6Addr::new(0x2606, u16::from(idx), 0, 0, 0, 0, 0, 1)),
+            local_leak_v4,
+            900,
+        );
+    }
+    let cross = voter.evaluate(&policy, &snap, 900);
+    assert_eq!(cross.v4_reporter_count, 0);
+    assert_eq!(cross.v6_reporter_count, 0);
+    assert!(!cross.leak_suspected);
 
     // 1. 10 Sybil reporters inside the same `/16` collapse to 1 vote -> no quorum!
     for host in 1..=10_u8 {

@@ -704,6 +704,45 @@ fn strict_csp_validation_and_src_tauri_config_and_capabilities_audit() {
         conf_raw.replace("\"withGlobalTauri\": false", "\"withGlobalTauri\": true");
     assert!(audit_tauri_config_json(&bad_global_tauri).is_err());
 
+    // Verify `ui/index.html` `<meta http-equiv="Content-Security-Policy">` matches the desktop
+    // shell CSP (without header-only `frame-ancestors`) and never reintroduces `ws:`/`wss:` wildcards.
+    let ui_index = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .map(|p| p.join("ui").join("index.html"))
+        .unwrap_or_else(|| panic!("failed to locate ui/index.html"));
+    let html = must(std::fs::read_to_string(&ui_index), "read ui/index.html");
+    let meta_pos = html
+        .find("Content-Security-Policy")
+        .unwrap_or_else(|| panic!("ui/index.html missing Content-Security-Policy meta tag"));
+    let after_meta = html
+        .get(meta_pos..)
+        .unwrap_or_else(|| panic!("slice after meta"));
+    let content_start = after_meta
+        .find("content=\"")
+        .map(|idx| idx.saturating_add("content=\"".len()))
+        .unwrap_or_else(|| panic!("ui/index.html CSP meta missing content attribute"));
+    let content_tail = after_meta
+        .get(content_start..)
+        .unwrap_or_else(|| panic!("slice content tail"));
+    let content_end = content_tail
+        .find('"')
+        .unwrap_or_else(|| panic!("unterminated CSP meta content attribute"));
+    let meta_csp = content_tail
+        .get(..content_end)
+        .unwrap_or_else(|| panic!("slice meta_csp"));
+    assert!(!meta_csp.contains("ws:") && !meta_csp.contains("wss:"));
+    let with_frame_ancestors = format!("{meta_csp}; frame-ancestors 'none'");
+    must(
+        validate_strict_csp(Some(&with_frame_ancestors)),
+        "ui/index.html meta CSP must satisfy validate_strict_csp",
+    );
+    let expected_meta_csp = DEFAULT_DESKTOP_CSP.replace(" frame-ancestors 'none';", "");
+    assert_eq!(
+        meta_csp, expected_meta_csp,
+        "ui/index.html meta CSP must stay aligned with DEFAULT_DESKTOP_CSP"
+    );
+
     let mut conf_val: serde_json::Value =
         serde_json::from_str(&conf_raw).unwrap_or_else(|e| panic!("parse conf json failed: {e}"));
     if let Some(obj) = conf_val.as_object_mut() {
@@ -2258,16 +2297,15 @@ async fn prepare_verified_update_install_rehashes_staged_artifact_and_fails_clos
         .await,
         "start daemon for update apply test",
     );
-    daemon.updater().set_pinned_pubkey_hex(Some(pubkey_hex));
-    daemon.updater().set_tls_config(client_tls.clone());
-    daemon.updater().set_current_version("0.4.0");
-    daemon.updater().set_target_triple(target_triple);
-    daemon
-        .updater()
-        .set_install_environment(InstallEnvironment {
-            install_method: "standalone",
-            package_manager_hint: None,
-        });
+    let updater = Arc::clone(daemon.updater());
+    updater.set_pinned_pubkey_hex(Some(pubkey_hex));
+    updater.set_tls_config(client_tls.clone());
+    updater.set_current_version("0.4.0");
+    updater.set_target_triple(target_triple);
+    updater.set_install_environment(InstallEnvironment {
+        install_method: "standalone",
+        package_manager_hint: None,
+    });
 
     let handler = DesktopBridgeHandler::from_embedded_daemon(daemon, ThemePreference::System);
 
@@ -2349,6 +2387,23 @@ async fn prepare_verified_update_install_rehashes_staged_artifact_and_fails_clos
         assert!(
             handler.prepare_verified_update_install().await.is_err(),
             "tampered staged artifact must fail re-verification"
+        );
+
+        // Restoring valid bytes but switching host target_triple (e.g. wrong-arch x86_64 vs aarch64)
+        // must fail closed rather than allowing cross-architecture installer execution.
+        must(
+            std::fs::write(&prepared.artifact_path, &payload),
+            "restore valid staged payload",
+        );
+        let wrong_arch_triple = if cfg!(windows) {
+            "aarch64-pc-windows-msvc"
+        } else {
+            "aarch64-unknown-linux-gnu"
+        };
+        updater.set_target_triple(wrong_arch_triple);
+        assert!(
+            handler.prepare_verified_update_install().await.is_err(),
+            "mismatched target_triple artifact must fail closed"
         );
     }
 

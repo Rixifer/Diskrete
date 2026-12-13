@@ -198,7 +198,21 @@ export const PhonePairingModal: React.FC<PhonePairingModalProps> = ({
   };
 
   useEffect(() => {
-    if (!open || !capabilities.canManageTokensAndQr) return;
+    if (!open) {
+      // Wipe sensitive ephemeral secrets, QR tickets, and copy state whenever modal closes.
+      setMintedSecret(null);
+      setTicket(null);
+      setErrorMsg(null);
+      setCopiedField(null);
+      setCopyStatusAnnouncement("");
+      setSelectedEndpointIdx(0);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+      return;
+    }
+    if (!capabilities.canManageTokensAndQr) return;
     transport
       .listTokens()
       .then(setTokens)
@@ -208,7 +222,7 @@ export const PhonePairingModal: React.FC<PhonePairingModalProps> = ({
   }, [open, capabilities.canManageTokensAndQr, transport]);
 
   useEffect(() => {
-    if (!ticket) return;
+    if (!open || !ticket) return;
     const now = Date.now();
     const deadlineMs =
       ticket.expires_at_ms > 1_000_000_000_000 ? ticket.expires_at_ms : now + 120_000;
@@ -222,7 +236,7 @@ export const PhonePairingModal: React.FC<PhonePairingModalProps> = ({
     updateTick();
     const timer = setInterval(updateTick, 1000);
     return () => clearInterval(timer);
-  }, [ticket]);
+  }, [open, ticket]);
 
   if (!open) {
     return null;

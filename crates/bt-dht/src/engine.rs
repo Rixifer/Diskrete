@@ -71,8 +71,13 @@ impl DualStackConsensusVoter {
     }
 
     fn record_vote(&mut self, reporter: IpAddr, claimed: IpAddr) {
+        let reporter = normalize_ip(reporter);
         let claimed = normalize_ip(claimed);
-        if claimed.is_unspecified() || claimed.is_multicast() {
+        if reporter.is_ipv4() != claimed.is_ipv4()
+            || claimed.is_unspecified()
+            || claimed.is_multicast()
+            || bt_wire::is_bogon_or_local_ip(claimed)
+        {
             return;
         }
         let prefix = ReporterPrefix::from_ip(reporter);
@@ -2070,16 +2075,39 @@ mod sec_tests {
             .unwrap_or_else(|e| panic!("try_with_seed: {e}"));
         let initial_id = eng.node_id();
 
-        let claimed_v4 = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
+        let claimed_v4 = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
         let claimed_v6 = IpAddr::V6(
-            "2001:db8:1::1"
+            "2606:2800:220:1::1"
                 .parse()
                 .unwrap_or_else(|e| panic!("parse ipv6: {e}")),
         );
 
+        // Bogon, documentation, loopback, and cross-family votes must be rejected.
+        for octet in 1_u8..=4 {
+            let v4_reporter = IpAddr::V4(Ipv4Addr::new(45, octet.saturating_add(10), 1, 1));
+            let v6_reporter: IpAddr = format!("2606:280{octet}::1")
+                .parse()
+                .unwrap_or_else(|e| panic!("parse ipv6 reporter: {e}"));
+            eng.external_ip_voter
+                .record_vote(v4_reporter, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)));
+            eng.external_ip_voter
+                .record_vote(v4_reporter, IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)));
+            eng.external_ip_voter.record_vote(v4_reporter, claimed_v6);
+            eng.external_ip_voter.record_vote(v6_reporter, claimed_v4);
+            eng.external_ip_voter.record_vote(
+                v6_reporter,
+                "2001:db8:1::1"
+                    .parse()
+                    .unwrap_or_else(|e| panic!("parse doc v6: {e}")),
+            );
+        }
+        assert_eq!(eng.external_ip_v4(), None);
+        assert_eq!(eng.external_ip_v6(), None);
+        assert_eq!(eng.node_id(), initial_id);
+
         // 5 reporters from the same /16 must NOT achieve BEP 42 consensus.
         for octet in 1_u8..=5 {
-            let voter = IpAddr::V4(Ipv4Addr::new(198, 51, 1, octet));
+            let voter = IpAddr::V4(Ipv4Addr::new(45, 33, 1, octet));
             eng.external_ip_voter.record_vote(voter, claimed_v4);
         }
         assert_eq!(eng.external_ip_v4(), None);
@@ -2118,7 +2146,7 @@ mod sec_tests {
         }
 
         // Establish IPv6 consensus from 3 distinct /32 prefixes first.
-        for (i, prefix) in ["2001:db8::1", "2001:db9::1", "2001:dba::1"]
+        for (i, prefix) in ["2606:2800::1", "2606:2801::1", "2606:2802::1"]
             .into_iter()
             .enumerate()
         {
@@ -2135,14 +2163,14 @@ mod sec_tests {
                 200_u64.saturating_add(u64::from(idx).saturating_mul(10)),
             );
         }
-        assert_eq!(eng.external_ip_v6(), "2001:db8:1::1".parse().ok());
+        assert_eq!(eng.external_ip_v6(), "2606:2800:220:1::1".parse().ok());
         let id_after_v6 = eng.node_id();
         assert!(verify_bep42_node_id(id_after_v6, claimed_v6).is_ok());
 
         // Establish IPv4 consensus from 3 distinct /16 prefixes -> switches once to preferred v4.
         for i in 1_u8..=3 {
             let from = SocketAddr::new(
-                IpAddr::V4(Ipv4Addr::new(198, 50_u8.saturating_add(i), 1, 1)),
+                IpAddr::V4(Ipv4Addr::new(45, 50_u8.saturating_add(i), 1, 1)),
                 6881,
             );
             send_ping_reply(
@@ -2153,13 +2181,13 @@ mod sec_tests {
                 300_u64.saturating_add(u64::from(i).saturating_mul(10)),
             );
         }
-        assert_eq!(eng.external_ip_v4(), Some(Ipv4Addr::new(203, 0, 113, 10)));
+        assert_eq!(eng.external_ip_v4(), Some(Ipv4Addr::new(93, 184, 216, 34)));
         let id_after_v4 = eng.node_id();
         assert!(verify_bep42_node_id(id_after_v4, claimed_v4).is_ok());
 
         // Alternating v6 and v4 replies must NEVER re-key node_id again.
         for round in 0_u64..6 {
-            let v6_addr: Ipv6Addr = format!("2001:db{:x}::2", 8_u64.saturating_add(round % 3))
+            let v6_addr: Ipv6Addr = format!("2606:280{:x}::2", round % 3)
                 .parse()
                 .unwrap_or_else(|e| panic!("parse v6: {e}"));
             let v6_from = SocketAddr::new(IpAddr::V6(v6_addr), 6881);
@@ -2178,7 +2206,7 @@ mod sec_tests {
             );
 
             let v4_from = SocketAddr::new(
-                IpAddr::V4(Ipv4Addr::new(198, 51_u8.saturating_add(round_u8 % 3), 2, 1)),
+                IpAddr::V4(Ipv4Addr::new(45, 51_u8.saturating_add(round_u8 % 3), 2, 1)),
                 6881,
             );
             send_ping_reply(

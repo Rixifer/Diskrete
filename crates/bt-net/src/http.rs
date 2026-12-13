@@ -559,7 +559,7 @@ pub async fn read_http_response_incremental(
                 "HTTP Content-Length {expected_len} exceeds limit {max_body_bytes}"
             )));
         }
-        let mut body = Vec::with_capacity(expected_len);
+        let mut body = Vec::with_capacity(expected_len.min(64 * 1024));
         if initial_body.len() > expected_len {
             keep_alive = false;
             if let Some(head) = initial_body.get(..expected_len) {
@@ -1281,6 +1281,22 @@ const fn is_redirect_status(status: u16) -> bool {
     matches!(status, 301 | 302 | 303 | 307 | 308)
 }
 
+fn redact_url_for_error(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return "[REDACTED_URL]".to_owned();
+    };
+    let without_frag = rest.split('#').next().unwrap_or(rest);
+    let auth_end = without_frag.find(['/', '?']).unwrap_or(without_frag.len());
+    let authority = without_frag.get(..auth_end).unwrap_or("");
+    let host_only = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    if auth_end < without_frag.len() {
+        format!("{scheme}://{host_only}/[REDACTED]")
+    } else {
+        format!("{scheme}://{host_only}")
+    }
+}
+
 fn parse_http_url(raw: &str) -> Result<ParsedHttpUrl, NetError> {
     let trimmed = raw.trim();
     let (is_https, rest) = if trimmed.len() >= 8
@@ -1296,8 +1312,9 @@ fn parse_http_url(raw: &str) -> Result<ParsedHttpUrl, NetError> {
     {
         (false, trimmed.get(7..).unwrap_or(""))
     } else {
+        let safe = redact_url_for_error(raw);
         return Err(NetError::PolicyRejected(format!(
-            "unsupported URL scheme in '{raw}' (only http/https permitted)"
+            "unsupported URL scheme in '{safe}' (only http/https permitted)"
         )));
     };
 
@@ -1321,11 +1338,14 @@ fn parse_http_url(raw: &str) -> Result<ParsedHttpUrl, NetError> {
         None => (None, authority),
     };
     let default_port = if is_https { 443 } else { 80 };
-    let (host, port) = split_host_port(host_port, default_port)
-        .map_err(|e| NetError::InvalidEndpoint(format!("invalid URL '{raw}': {e}")))?;
+    let (host, port) = split_host_port(host_port, default_port).map_err(|e| {
+        let safe = redact_url_for_error(raw);
+        NetError::InvalidEndpoint(format!("invalid URL '{safe}': {e}"))
+    })?;
     if host.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        let safe = redact_url_for_error(raw);
         return Err(NetError::InvalidEndpoint(format!(
-            "invalid host in URL '{raw}'"
+            "invalid host in URL '{safe}'"
         )));
     }
 
@@ -1355,8 +1375,9 @@ fn resolve_redirect_url(base: &ParsedHttpUrl, location: &str) -> Result<ParsedHt
     if trimmed.contains("://") {
         let mut parsed = parse_http_url(trimmed)?;
         if base.is_https && !parsed.is_https {
+            let safe = redact_url_for_error(trimmed);
             return Err(NetError::PolicyRejected(format!(
-                "HTTPS to HTTP redirect downgrade blocked: '{trimmed}'"
+                "HTTPS to HTTP redirect downgrade blocked: '{safe}'"
             )));
         }
         if parsed.origin() != base.origin() {

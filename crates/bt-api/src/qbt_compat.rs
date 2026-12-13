@@ -215,7 +215,7 @@ pub(crate) async fn dispatch_qbt_route<S: StreamIo>(
                         "num_seeds": -1,
                         "num_leeches": -1,
                         "num_downloaded": -1,
-                        "msg": redact_tracker_url_passkey(&t.message),
+                        "msg": bt_state::redact_sensitive(&t.message).replace("[REDACTED]", "<redacted>"),
                     })
                 })
                 .collect();
@@ -445,7 +445,19 @@ pub(crate) async fn dispatch_qbt_route<S: StreamIo>(
                     },
                 )?;
                 if let Some(target_save) = relocate {
-                    let confined = runtime.validate_save_path(&target_save, auth.scope)?;
+                    if auth.scope != RbacScope::Admin
+                        && let Err(err) = runtime.validate_save_path(&t.save_path, auth.scope)
+                    {
+                        runtime.automation.restore_torrent_metadata(tid, prev);
+                        return Err(err);
+                    }
+                    let confined = match runtime.validate_save_path(&target_save, auth.scope) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            runtime.automation.restore_torrent_metadata(tid, prev);
+                            return Err(err);
+                        }
+                    };
                     if let Err(err) = runtime.session.move_storage(tid, confined.clone()).await {
                         runtime.automation.restore_torrent_metadata(tid, prev);
                         return Err(ControlError::Api(ApiError::Core(err)));
@@ -672,7 +684,19 @@ pub(crate) async fn dispatch_qbt_route<S: StreamIo>(
                     },
                 )?;
                 if let Some(target_save) = relocate {
-                    let confined = runtime.validate_save_path(&target_save, auth.scope)?;
+                    if auth.scope != RbacScope::Admin
+                        && let Err(err) = runtime.validate_save_path(&t.save_path, auth.scope)
+                    {
+                        runtime.automation.restore_torrent_metadata(tid, prev);
+                        return Err(err);
+                    }
+                    let confined = match runtime.validate_save_path(&target_save, auth.scope) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            runtime.automation.restore_torrent_metadata(tid, prev);
+                            return Err(err);
+                        }
+                    };
                     if let Err(err) = runtime.session.move_storage(tid, confined.clone()).await {
                         runtime.automation.restore_torrent_metadata(tid, prev);
                         return Err(ControlError::Api(ApiError::Core(err)));
@@ -1273,18 +1297,25 @@ async fn apply_category_relocations(
     scope: RbacScope,
     relocations: Vec<(TorrentId, String)>,
 ) -> Result<(), ControlError> {
+    let mut verified = Vec::with_capacity(relocations.len());
     for (tid, target_save) in relocations {
         if let Some(snap) = runtime.session.torrent_status(tid).await {
+            if scope != RbacScope::Admin {
+                runtime.validate_save_path(&snap.save_path, scope)?;
+            }
             let confined = runtime.validate_save_path(&target_save, scope)?;
-            runtime
-                .session
-                .move_storage(tid, confined.clone())
-                .await
-                .map_err(|e| ControlError::Api(ApiError::Core(e)))?;
-            runtime
-                .automation
-                .record_relocation_committed(tid, Some(snap.save_path), confined);
+            verified.push((tid, snap.save_path, confined));
         }
+    }
+    for (tid, old_save_path, confined) in verified {
+        runtime
+            .session
+            .move_storage(tid, confined.clone())
+            .await
+            .map_err(|e| ControlError::Api(ApiError::Core(e)))?;
+        runtime
+            .automation
+            .record_relocation_committed(tid, Some(old_save_path), confined);
     }
     let _ = runtime
         .snapshots

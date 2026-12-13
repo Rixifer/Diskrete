@@ -848,14 +848,15 @@ fn verify_tar_header_checksum(block: &[u8]) -> bool {
 }
 
 fn parse_tar_octal_or_base256(field: &[u8]) -> Option<u64> {
-    if field.is_empty() {
-        return None;
-    }
-    if field.first().is_some_and(|&b| (b & 0x80) != 0) {
-        // GNU base-256 positive integer encoding.
-        let mut acc = u64::from(field.first().copied().unwrap_or(0) & 0x7F);
+    let first = *field.first()?;
+    if (first & 0x80) != 0 {
+        // GNU base-256 integer encoding: bit 6 (`0x40`) is the sign bit; reject negative sizes.
+        if (first & 0x40) != 0 {
+            return None;
+        }
+        let mut acc = u64::from(first & 0x3F);
         for &b in field.get(1..).unwrap_or(&[]) {
-            acc = acc.checked_shl(8)?.saturating_add(u64::from(b));
+            acc = acc.checked_mul(256)?.checked_add(u64::from(b))?;
         }
         return Some(acc);
     }
@@ -1096,69 +1097,117 @@ fn parse_7z_headers(
     acc.finalize()
 }
 
+fn skip_7z_archive_properties(hdr: &[u8], pos: &mut usize) -> bool {
+    while *pos < hdr.len() {
+        let prop_id = *hdr.get(*pos).unwrap_or(&0);
+        *pos = pos.saturating_add(1);
+        if prop_id == 0x00 {
+            return true;
+        }
+        let Some(sz_u64) = read_7z_u64(hdr, pos) else {
+            return false;
+        };
+        let Ok(sz) = usize::try_from(sz_u64) else {
+            return false;
+        };
+        let Some(next) = pos.checked_add(sz).filter(|&end| end <= hdr.len()) else {
+            return false;
+        };
+        *pos = next;
+    }
+    false
+}
+
 fn parse_7z_uncompressed_names(
     hdr: &[u8],
     acc: &mut ListingAcc<'_>,
 ) -> Result<(), ArchiveInspectError> {
-    // Walk top-level kHeader looking strictly for kFilesInfo (0x05) -> kName (0x11).
+    // Walk top-level kHeader sections in order without byte-scanning raw stream payloads.
     let mut pos = 1_usize;
+    let mut found_files_info = false;
     while pos < hdr.len() {
         let tag = *hdr.get(pos).unwrap_or(&0);
         pos = pos.saturating_add(1);
-        if tag == 0x00 {
-            break;
-        }
-        if tag == 0x05 {
-            let Some(num_files_u64) = read_7z_u64(hdr, &mut pos) else {
-                break;
-            };
-            let num_files = usize::try_from(num_files_u64).unwrap_or(usize::MAX);
-            while pos < hdr.len() {
-                let prop = *hdr.get(pos).unwrap_or(&0);
-                pos = pos.saturating_add(1);
-                if prop == 0x00 {
-                    break;
-                }
-                let Some(prop_sz_u64) = read_7z_u64(hdr, &mut pos) else {
-                    break;
-                };
-                let Ok(prop_sz) = usize::try_from(prop_sz_u64) else {
-                    break;
-                };
-                if pos.saturating_add(prop_sz) > hdr.len() {
-                    break;
-                }
-                let body = hdr.get(pos..pos.saturating_add(prop_sz)).unwrap_or(&[]);
-                pos = pos.saturating_add(prop_sz);
-                if prop == 0x11 && body.first() == Some(&0) {
-                    // External byte == 0: UTF-16LE NUL-terminated names follow inline.
-                    let mut raw_names = body.get(1..).unwrap_or(&[]);
-                    let mut parsed = 0_usize;
-                    while !raw_names.is_empty() && parsed < num_files {
-                        let mut utf16 = Vec::new();
-                        let mut end_bytes = raw_names.len();
-                        for (pair_idx, chunk) in raw_names.as_chunks::<2>().0.iter().enumerate() {
-                            let code = u16::from_le_bytes(*chunk);
-                            if code == 0 {
-                                end_bytes = pair_idx.saturating_add(1).saturating_mul(2);
-                                break;
-                            }
-                            utf16.push(code);
-                        }
-                        let name = String::from_utf16_lossy(&utf16);
-                        if !name.is_empty() {
-                            let is_dir = name.ends_with('/') || name.ends_with('\\');
-                            if !acc.push_entry(name, 0, 0, is_dir, false, false)? {
-                                return Ok(());
-                            }
-                        }
-                        raw_names = raw_names.get(end_bytes..).unwrap_or(&[]);
-                        parsed = parsed.saturating_add(1);
-                    }
+        match tag {
+            0x00 => break,
+            // kArchiveProperties: sequence of (prop_id, prop_size, bytes) terminated by kEnd (0x00).
+            0x02 => {
+                if !skip_7z_archive_properties(hdr, &mut pos) {
+                    acc.listing.warnings.push(
+                        "7z kArchiveProperties malformed; stopped before kFilesInfo".to_owned(),
+                    );
+                    return Ok(());
                 }
             }
-            break;
+            // kFilesInfo: extract inline UTF-16LE kName (0x11) entries.
+            0x05 => {
+                found_files_info = true;
+                let Some(num_files_u64) = read_7z_u64(hdr, &mut pos) else {
+                    break;
+                };
+                let num_files = usize::try_from(num_files_u64).unwrap_or(usize::MAX);
+                while pos < hdr.len() {
+                    let prop = *hdr.get(pos).unwrap_or(&0);
+                    pos = pos.saturating_add(1);
+                    if prop == 0x00 {
+                        break;
+                    }
+                    let Some(prop_sz_u64) = read_7z_u64(hdr, &mut pos) else {
+                        break;
+                    };
+                    let Ok(prop_sz) = usize::try_from(prop_sz_u64) else {
+                        break;
+                    };
+                    if pos.saturating_add(prop_sz) > hdr.len() {
+                        break;
+                    }
+                    let body = hdr.get(pos..pos.saturating_add(prop_sz)).unwrap_or(&[]);
+                    pos = pos.saturating_add(prop_sz);
+                    if prop == 0x11 && body.first() == Some(&0) {
+                        // External byte == 0: UTF-16LE NUL-terminated names follow inline.
+                        let mut raw_names = body.get(1..).unwrap_or(&[]);
+                        let mut parsed = 0_usize;
+                        while !raw_names.is_empty() && parsed < num_files {
+                            let mut utf16 = Vec::new();
+                            let mut end_bytes = raw_names.len();
+                            for (pair_idx, chunk) in raw_names.as_chunks::<2>().0.iter().enumerate()
+                            {
+                                let code = u16::from_le_bytes(*chunk);
+                                if code == 0 {
+                                    end_bytes = pair_idx.saturating_add(1).saturating_mul(2);
+                                    break;
+                                }
+                                utf16.push(code);
+                            }
+                            let name = String::from_utf16_lossy(&utf16);
+                            if !name.is_empty() {
+                                let is_dir = name.ends_with('/') || name.ends_with('\\');
+                                if !acc.push_entry(name, 0, 0, is_dir, false, false)? {
+                                    return Ok(());
+                                }
+                            }
+                            raw_names = raw_names.get(end_bytes..).unwrap_or(&[]);
+                            parsed = parsed.saturating_add(1);
+                        }
+                    }
+                }
+                break;
+            }
+            // kAdditionalStreamsInfo (0x03) / kMainStreamsInfo (0x04) / unknown sections contain
+            // variable-length binary sub-structures where 0x05 bytes can occur inside lengths/CRCs.
+            // Refuse naive byte-scanning so spoofed or unparsed sections never hide real entries.
+            other => {
+                acc.listing.warnings.push(format!(
+                    "7z header section 0x{other:02x} precedes kFilesInfo; entry listing incomplete without full 7z stream parser"
+                ));
+                return Ok(());
+            }
         }
+    }
+    if !found_files_info {
+        acc.listing
+            .warnings
+            .push("7z metadata header contained no kFilesInfo section".to_owned());
     }
     Ok(())
 }
@@ -1535,5 +1584,47 @@ mod tests {
             .unwrap_or_else(|e| panic!("rar5 inspect failed: {e}"));
         assert_eq!(rar_res.format, ArchiveFormat::Rar5);
         assert!(!rar_res.warnings.is_empty());
+    }
+
+    #[test]
+    fn tar_base256_rejects_negative_or_overflow_and_7z_warns_on_main_streams_info() {
+        // GNU base-256 positive value fits u64 cleanly.
+        let mut valid_b256 = [0_u8; 12];
+        valid_b256[0] = 0x80;
+        valid_b256[11] = 42;
+        assert_eq!(parse_tar_octal_or_base256(&valid_b256), Some(42));
+
+        // Negative GNU base-256 (bit 0x40 set) must be rejected.
+        let mut neg_b256 = [0_u8; 12];
+        neg_b256[0] = 0xC0;
+        assert_eq!(parse_tar_octal_or_base256(&neg_b256), None);
+
+        // > 64-bit GNU base-256 value must return None instead of silently overflowing/truncating.
+        let mut huge_b256 = [0_u8; 12];
+        huge_b256[0] = 0x80;
+        huge_b256[1] = 0x01;
+        huge_b256[11] = 0x01;
+        assert_eq!(parse_tar_octal_or_base256(&huge_b256), None);
+
+        // 7z uncompressed header with kMainStreamsInfo (0x04) preceding kFilesInfo must emit a
+        // warning instead of blindly scanning raw stream bytes for 0x05.
+        let mut sz = vec![0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C, 0x00, 0x04];
+        sz.extend_from_slice(&[0_u8; 4]);
+        let body = [0x01_u8, 0x04, 0x05, 0x00]; // kHeader -> kMainStreamsInfo (contains 0x05 byte)
+        sz.extend_from_slice(&0_u64.to_le_bytes());
+        sz.extend_from_slice(&(body.len() as u64).to_le_bytes());
+        sz.extend_from_slice(&[0_u8; 4]);
+        sz.extend_from_slice(&body);
+        let sz_res = inspect_archive_headers(&sz, "streams.7z", &ArchiveInspectLimits::default())
+            .unwrap_or_else(|e| panic!("7z streams inspect failed: {e}"));
+        assert!(sz_res.entries.is_empty());
+        assert!(
+            sz_res
+                .warnings
+                .iter()
+                .any(|w| w.contains("0x04") && w.contains("kFilesInfo")),
+            "expected warning for unparsed 7z section before kFilesInfo, got {:?}",
+            sz_res.warnings
+        );
     }
 }

@@ -6,8 +6,11 @@
 //! communicating over bounded length-prefixed stdin/stdout pipes.
 
 use std::collections::BTreeMap;
+#[cfg(windows)]
+use std::ffi::OsStr;
 use std::io::{self, Write as _};
 use std::path::PathBuf;
+#[cfg(not(windows))]
 use std::process::{ChildStdin, Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -16,10 +19,13 @@ use bt_bencode::BencodeError;
 use bt_metainfo::{
     FileEntry, InfoHashSet, InfoHashV1, InfoHashV2, MetainfoError, TorrentMetainfo, TorrentVersion,
 };
+#[cfg(not(windows))]
+use bt_sys::sandbox::{ConfinedChild, spawn_confined_child};
 use bt_sys::sandbox::{
-    ConfinedChild, SandboxPolicy, SandboxReport, SandboxRole, apply_current_process_sandbox,
-    spawn_confined_child,
+    SandboxPolicy, SandboxReport, SandboxRole, SandboxTier, apply_current_process_sandbox,
 };
+#[cfg(windows)]
+use bt_sys::sandbox_windows::{WindowsRestrictedChild, spawn_windows_restricted_worker};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use sha1::{Digest as _, Sha1};
@@ -35,9 +41,6 @@ use crate::worker_proto::{
 
 /// Default per-request wall-clock timeout enforced on the out-of-process parser worker (`10 s`).
 pub const DEFAULT_PARSER_WORKER_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// Maximum bounded requests served by a single parser worker process before clean exit.
-const MAX_REQUESTS_PER_WORKER: usize = 4_096;
 
 /// High-level request variants handled by a parser worker.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -227,7 +230,13 @@ impl ParserBackend for InProcessParser {
 type WorkerReply = io::Result<Option<(WireResponseHeader, Vec<u8>)>>;
 
 struct PersistentParserChild {
+    #[cfg(windows)]
+    confined: WindowsRestrictedChild,
+    #[cfg(not(windows))]
     confined: ConfinedChild,
+    #[cfg(windows)]
+    stdin: Option<std::fs::File>,
+    #[cfg(not(windows))]
     stdin: Option<ChildStdin>,
     rx: mpsc::Receiver<WorkerReply>,
     reader_join: Option<std::thread::JoinHandle<()>>,
@@ -313,40 +322,58 @@ impl OutOfProcessParserWorker {
     }
 
     fn spawn_and_handshake(&self) -> Result<PersistentParserChild, String> {
-        let mut cmd = Command::new(&self.worker_exe);
-        cmd.arg("--role")
-            .arg("parser-worker")
-            .env_clear()
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+        let policy = SandboxPolicy::for_parser_worker(true);
         #[cfg(windows)]
-        {
-            // Inherit basic system env so Windows Loader finds core system DLLs during AppInit.
-            for key in ["SYSTEMROOT", "SystemRoot", "WINDIR", "windir", "PATH"] {
-                if let Some(val) = std::env::var_os(key) {
-                    cmd.env(key, val);
-                }
-            }
-        }
-
-        let mut confined = spawn_confined_child(&mut cmd, &SandboxPolicy::for_parser_worker(true))
+        let (confined, stdin, mut stdout) = {
+            let mut confined = spawn_windows_restricted_worker(
+                &self.worker_exe,
+                &[OsStr::new("--role"), OsStr::new("parser-worker")],
+                None,
+                &policy,
+            )
             .map_err(|e| {
+                format!(
+                    "failed spawning restricted Windows parser worker '{}': {e}",
+                    self.worker_exe.display()
+                )
+            })?;
+            let stdin = confined
+                .stdin
+                .take()
+                .ok_or_else(|| "parser worker stdin pipe unavailable".to_owned())?;
+            let stdout = confined
+                .stdout
+                .take()
+                .ok_or_else(|| "parser worker stdout pipe unavailable".to_owned())?;
+            (confined, stdin, stdout)
+        };
+        #[cfg(not(windows))]
+        let (mut confined, stdin, mut stdout) = {
+            let mut cmd = Command::new(&self.worker_exe);
+            cmd.arg("--role")
+                .arg("parser-worker")
+                .env_clear()
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            let mut confined = spawn_confined_child(&mut cmd, &policy).map_err(|e| {
                 format!(
                     "failed spawning parser worker '{}': {e}",
                     self.worker_exe.display()
                 )
             })?;
-        let stdin = confined
-            .child
-            .stdin
-            .take()
-            .ok_or_else(|| "parser worker stdin pipe unavailable".to_owned())?;
-        let mut stdout = confined
-            .child
-            .stdout
-            .take()
-            .ok_or_else(|| "parser worker stdout pipe unavailable".to_owned())?;
+            let stdin = confined
+                .child
+                .stdin
+                .take()
+                .ok_or_else(|| "parser worker stdin pipe unavailable".to_owned())?;
+            let stdout = confined
+                .child
+                .stdout
+                .take()
+                .ok_or_else(|| "parser worker stdout pipe unavailable".to_owned())?;
+            (confined, stdin, stdout)
+        };
 
         let (hello_tx, hello_rx) = mpsc::sync_channel(1);
         let (resp_tx, resp_rx) = mpsc::sync_channel(1);
@@ -407,6 +434,18 @@ impl OutOfProcessParserWorker {
         let mut merged = wire_report.into_sandbox_report(SandboxRole::ParserWorker);
         merged.job_object_applied |= confined.report.job_object_applied;
         merged.restricted_token_or_lpac |= confined.report.restricted_token_or_lpac;
+        #[cfg(windows)]
+        {
+            // Cap Windows ParserWorker tier at BestEffort unless both token isolation and
+            // AppContainer enforcement succeeded.
+            if (!merged.restricted_token_or_lpac
+                || confined.report.tier != SandboxTier::Enforced
+                || !merged.mitigations_applied)
+                && merged.tier == SandboxTier::Enforced
+            {
+                merged.tier = SandboxTier::BestEffort;
+            }
+        }
         if !confined.report.detail.is_empty() && !merged.detail.contains(&confined.report.detail) {
             if !merged.detail.is_empty() {
                 merged.detail.push_str("; ");
@@ -423,53 +462,92 @@ impl OutOfProcessParserWorker {
         })
     }
 
+    fn mark_worker_degraded(&self, reason: &str) {
+        let mut w = self.last_report.write();
+        if let Some(ref mut rep) = *w {
+            rep.tier = SandboxTier::Degraded;
+            rep.detail = reason.to_owned();
+        } else {
+            *w = Some(SandboxReport::empty(
+                SandboxRole::ParserWorker,
+                SandboxTier::Degraded,
+                reason,
+            ));
+        }
+    }
+
     fn exchange(
         &self,
         header: &WireRequestHeader,
         blob: &[u8],
     ) -> Result<(WireResponseHeader, Vec<u8>), String> {
         let mut guard = self.session.lock();
-        if guard.is_none() {
-            let worker = self.spawn_and_handshake()?;
-            *self.last_report.write() = Some(worker.report.clone());
-            *guard = Some(worker);
-        }
+        for attempt in 0_u8..2 {
+            if guard.is_none() {
+                match self.spawn_and_handshake() {
+                    Ok(worker) => {
+                        *self.last_report.write() = Some(worker.report.clone());
+                        *guard = Some(worker);
+                    }
+                    Err(err) => {
+                        let msg = format!(
+                            "parser worker unavailable (respawn failed; restart daemon if engine no-child-exec sandbox is active): {err}"
+                        );
+                        self.mark_worker_degraded(&msg);
+                        return Err(msg);
+                    }
+                }
+            }
 
-        let Some(ref mut worker) = *guard else {
-            return Err("parser worker session unavailable".to_owned());
-        };
+            let Some(ref mut worker) = *guard else {
+                return Err("parser worker session unavailable".to_owned());
+            };
 
-        let write_res = match worker.stdin.as_mut() {
-            Some(stdin) => write_envelope(stdin, header, blob),
-            None => Err(io::Error::new(io::ErrorKind::BrokenPipe, "stdin closed")),
-        };
-        if let Err(err) = write_res {
-            let dead = guard.take();
-            drop(dead);
-            return Err(format!("failed writing request to parser worker: {err}"));
-        }
-
-        match worker.rx.recv_timeout(self.request_timeout) {
-            Ok(Ok(Some(pair))) => Ok(pair),
-            Ok(Ok(None)) => {
+            let write_res = match worker.stdin.as_mut() {
+                Some(stdin) => write_envelope(stdin, header, blob),
+                None => Err(io::Error::new(io::ErrorKind::BrokenPipe, "stdin closed")),
+            };
+            if let Err(err) = write_res {
                 let dead = guard.take();
                 drop(dead);
-                Err("parser worker closed stdout unexpectedly".to_owned())
+                if attempt == 0 {
+                    continue;
+                }
+                let msg = format!("failed writing request to parser worker: {err}");
+                self.mark_worker_degraded(&msg);
+                return Err(msg);
             }
-            Ok(Err(err)) => {
-                let dead = guard.take();
-                drop(dead);
-                Err(format!(
-                    "malformed response frame from parser worker: {err}"
-                ))
-            }
-            Err(_) => {
-                let _ = worker.confined.terminate(1);
-                let dead = guard.take();
-                drop(dead);
-                Err("parser worker timed out".to_owned())
+
+            match worker.rx.recv_timeout(self.request_timeout) {
+                Ok(Ok(Some(pair))) => return Ok(pair),
+                Ok(Ok(None)) => {
+                    let dead = guard.take();
+                    drop(dead);
+                    if attempt == 0 {
+                        continue;
+                    }
+                    let msg = "parser worker closed stdout unexpectedly".to_owned();
+                    self.mark_worker_degraded(&msg);
+                    return Err(msg);
+                }
+                Ok(Err(err)) => {
+                    let dead = guard.take();
+                    drop(dead);
+                    let msg = format!("malformed response frame from parser worker: {err}");
+                    self.mark_worker_degraded(&msg);
+                    return Err(msg);
+                }
+                Err(_) => {
+                    let _ = worker.confined.terminate(1);
+                    let dead = guard.take();
+                    drop(dead);
+                    let msg = "parser worker timed out".to_owned();
+                    self.mark_worker_degraded(&msg);
+                    return Err(msg);
+                }
             }
         }
+        Err("parser worker exchange exhausted retries".to_owned())
     }
 }
 
@@ -628,7 +706,9 @@ pub fn run_parser_worker_stdio() -> Result<(), String> {
     )
     .map_err(|e| format!("failed emitting parser WorkerHello: {e}"))?;
 
-    for _ in 0..MAX_REQUESTS_PER_WORKER {
+    // Persistent engine-owned parser worker: run until stdin EOF or framing error rather than
+    // exiting voluntarily after an arbitrary request count (Engine sets allow_child_exec=false).
+    loop {
         let frame = match read_envelope::<_, WireRequestHeader>(&mut reader) {
             Ok(Some(pair)) => pair,
             Ok(None) => return Ok(()),
@@ -639,8 +719,6 @@ pub fn run_parser_worker_stdio() -> Result<(), String> {
         write_envelope(&mut writer, &resp_hdr, &resp_blob)
             .map_err(|e| format!("failed writing parser response frame: {e}"))?;
     }
-
-    Ok(())
 }
 
 fn dispatch_wire_request(req: WireRequestHeader, blob: &[u8]) -> (WireResponseHeader, Vec<u8>) {

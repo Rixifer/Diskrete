@@ -265,6 +265,17 @@ fn out_of_process_parser_worker_parses_valid_inputs_and_reports_sandbox_tier() {
         matches!(report.tier, SandboxTier::Enforced | SandboxTier::BestEffort),
         "expected Enforced or BestEffort parser worker sandbox tier, got {report:?}"
     );
+    #[cfg(windows)]
+    {
+        assert!(
+            report.job_object_applied,
+            "Windows parser worker must run in a confined Job Object: {report:?}"
+        );
+        assert!(
+            report.restricted_token_or_lpac,
+            "Windows parser worker must run under AppContainer or Low-Integrity restricted token: {report:?}"
+        );
+    }
     assert!(worker.last_sandbox_report().is_some());
 
     // 1. Valid .torrent

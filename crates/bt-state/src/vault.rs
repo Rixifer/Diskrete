@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
@@ -399,11 +399,15 @@ impl SecretVault {
             return Err(StateError::VaultLocked);
         };
         let (nonce, ciphertext) = encrypt_secret(master_key, key_name, secret)?;
-        guard
-            .entries
-            .insert(key_name.to_owned(), EncryptedRecord { nonce, ciphertext });
+        let record = EncryptedRecord { nonce, ciphertext };
         if let Some(path) = &self.path {
-            persist_vault_file(path, &guard.entries)?;
+            // Persist from a candidate copy first so in-memory state never diverges from disk on I/O failure.
+            let mut candidate = guard.entries.clone();
+            candidate.insert(key_name.to_owned(), record);
+            persist_vault_file(path, &candidate)?;
+            guard.entries = candidate;
+        } else {
+            guard.entries.insert(key_name.to_owned(), record);
         }
         Ok(())
     }
@@ -429,17 +433,40 @@ impl SecretVault {
         if guard.key.is_none() {
             return Err(StateError::VaultLocked);
         }
-        let removed = guard.entries.remove(key_name).is_some();
-        if removed && let Some(path) = &self.path {
-            persist_vault_file(path, &guard.entries)?;
+        if !guard.entries.contains_key(key_name) {
+            return Ok(false);
         }
-        Ok(removed)
+        if let Some(path) = &self.path {
+            let mut candidate = guard.entries.clone();
+            let _ = candidate.remove(key_name);
+            persist_vault_file(path, &candidate)?;
+            guard.entries = candidate;
+        } else {
+            let _ = guard.entries.remove(key_name);
+        }
+        Ok(true)
     }
 
     /// Lists stored secret names (never values).
     #[must_use]
     pub fn list_keys(&self) -> Vec<String> {
         self.state.read().entries.keys().cloned().collect()
+    }
+}
+
+struct VaultTempGuard(Option<PathBuf>);
+
+impl VaultTempGuard {
+    fn defuse(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for VaultTempGuard {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.0 {
+            let _ = std::fs::remove_file(p);
+        }
     }
 }
 
@@ -467,6 +494,7 @@ fn persist_vault_file(
 ) -> Result<(), StateError> {
     let encoded = encode_vault_blob(entries)?;
     let tmp_path = path.with_extension("vault.tmp");
+    let mut tmp_guard = VaultTempGuard(Some(tmp_path.clone()));
     {
         let mut tmp_file = open_private_file_0600(&tmp_path, true, true)?;
         tmp_file.write_all(&encoded).map_err(|err| {
@@ -483,7 +511,14 @@ fn persist_vault_file(
             path.display()
         ))
     })?;
+    tmp_guard.defuse();
     restrict_existing_file_0600(path)?;
+    #[cfg(unix)]
+    if let Some(parent) = path.parent()
+        && let Ok(dir) = std::fs::File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
     Ok(())
 }
 

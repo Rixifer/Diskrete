@@ -27,7 +27,7 @@ use bt_sys::{AdvisoryLockMode, LocalIpcEndpoint};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{Emitter, Manager, State, WebviewWindowBuilder};
-use tauri_plugin_dialog::{DialogExt as _, FilePath};
+use tauri_plugin_dialog::{DialogExt as _, FilePath, MessageDialogButtons, MessageDialogKind};
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
 const MAX_ACTIVE_SUBSCRIPTIONS: usize = 8;
@@ -300,14 +300,58 @@ async fn desktop_preview_migration(
 
 #[tauri::command]
 async fn desktop_execute_migration(
+    app: tauri::AppHandle,
     state: State<'_, DesktopAppState>,
     source_dir: String,
     options: bt_core::MigrationScanOptions,
     authorize_roots: bool,
 ) -> Result<bt_core::MigrationExecutionReport, String> {
     let handler = state.backend.wait_ready().await?;
+    let source_path = std::path::Path::new(&source_dir);
+    let confirmed_roots = if authorize_roots {
+        let planned = handler
+            .plan_migration_destination_roots(source_path, &options)
+            .await
+            .map_err(|e| e.to_string())?;
+        if !planned.is_empty() {
+            let preview_lines: Vec<String> = planned
+                .iter()
+                .take(12)
+                .map(|r| format!("  - {r}"))
+                .collect();
+            let extra = planned.len().saturating_sub(preview_lines.len());
+            let mut prompt = format!(
+                "Allow Diskrete to add {} destination folder(s) to your approved save roots?\n\n{}",
+                planned.len(),
+                preview_lines.join("\n")
+            );
+            if extra > 0 {
+                prompt.push_str(&format!("\n  ... and {extra} more"));
+            }
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            app.dialog()
+                .message(prompt)
+                .title("Authorize Migration Folders")
+                .kind(MessageDialogKind::Warning)
+                .buttons(MessageDialogButtons::OkCancelCustom(
+                    "Authorize".to_owned(),
+                    "Cancel".to_owned(),
+                ))
+                .show(move |confirmed| {
+                    let _ = tx.send(confirmed);
+                });
+            let approved = rx.await.unwrap_or(false);
+            if !approved {
+                return Err("migration folder authorization canceled by user".to_owned());
+            }
+        }
+        planned
+    } else {
+        Vec::new()
+    };
+
     handler
-        .execute_client_migration(std::path::Path::new(&source_dir), &options, authorize_roots)
+        .execute_client_migration_with_confirmed_roots(source_path, &options, &confirmed_roots)
         .await
         .map_err(|e| e.to_string())
 }
@@ -324,6 +368,44 @@ async fn desktop_install_verified_update(
         .map_err(|e| e.to_string())?;
     let target = bt_sys::fs::resolve_in_place_update_target()
         .map_err(|e| format!("in-place update unavailable: {e}"))?;
+
+    // Require an explicit native OS confirmation dialog constructed in Rust (outside WebView
+    // control) showing the exact version, filename, and SHA-256 prefix before shutting down or
+    // launching any update binary.
+    let sha_preview = prepared
+        .sha256
+        .get(..16)
+        .unwrap_or(prepared.sha256.as_str());
+    let prompt = format!(
+        "Install Diskrete v{} and restart?\n\nInstaller: {}\nSHA-256: {}...",
+        prepared.version, prepared.filename, sha_preview
+    );
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .message(prompt)
+        .title("Install Verified Update")
+        .kind(MessageDialogKind::Info)
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            "Install & Restart".to_owned(),
+            "Cancel".to_owned(),
+        ))
+        .show(move |confirmed| {
+            let _ = tx.send(confirmed);
+        });
+    if !rx.await.unwrap_or(false) {
+        return Err("update installation canceled by user".to_owned());
+    }
+
+    // Stage and stream-verify the update BEFORE stopping the daemon or hiding the UI so any
+    // disk/permission/hash error aborts cleanly while the app remains fully functional.
+    let prepared_for_stage = prepared.clone();
+    let target_for_stage = target.clone();
+    let staged = tokio::task::spawn_blocking(move || {
+        bt_app::stage_verified_in_place_update(&prepared_for_stage, &target_for_stage)
+    })
+    .await
+    .map_err(|e| format!("update staging join error: {e}"))?
+    .map_err(|e| format!("failed to stage verified update: {e}"))?;
 
     if state.backend.exiting.swap(true, Ordering::AcqRel) {
         return Ok(());
@@ -346,9 +428,9 @@ async fn desktop_install_verified_update(
 
     let _ = handler.handle_tray_action(TrayMenuAction::Quit).await;
 
-    let artifact_path = prepared.artifact_path;
+    let prepared_for_commit = prepared.clone();
     let apply_res = tokio::task::spawn_blocking(move || {
-        bt_sys::fs::apply_verified_in_place_update(&artifact_path, &target)
+        bt_app::commit_staged_in_place_update(&prepared_for_commit, staged, &target)
     })
     .await
     .map_err(|e| format!("update launcher join error: {e}"))
@@ -356,15 +438,22 @@ async fn desktop_install_verified_update(
 
     if let Err(err) = apply_res {
         eprintln!("Diskrete in-place update launch failed: {err}");
-        state
-            .backend
-            .shutdown_requested
-            .store(false, Ordering::Release);
-        state.backend.exiting.store(false, Ordering::Release);
-        if let Some(win) = app.get_webview_window("main") {
-            let _ = win.show();
-            let _ = win.set_focus();
-        }
+        // The embedded daemon and delta-sync subscriptions have already shut down; do not
+        // restore a dead WebView. Inform the user natively and exit cleanly.
+        let err_msg = format!(
+            "Diskrete could not launch the verified update after shutdown:\n\n{err}\n\nStaged file: {}",
+            prepared.artifact_path.display()
+        );
+        let (err_tx, err_rx) = tokio::sync::oneshot::channel();
+        app.dialog()
+            .message(err_msg)
+            .title("Diskrete Update Failed")
+            .kind(MessageDialogKind::Error)
+            .show(move |_| {
+                let _ = err_tx.send(());
+            });
+        let _ = err_rx.await;
+        app.exit(1);
         return Err(err);
     }
 

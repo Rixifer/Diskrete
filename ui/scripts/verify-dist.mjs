@@ -31,12 +31,21 @@ const ALLOWED_INERT_URLS = new Set([
   "http://www.w3.org/XML/1998/namespace",
 ]);
 
+// Tauri v2 local custom-protocol origins allowed strictly inside dist/index.html's CSP <meta>.
+const ALLOWED_INDEX_CSP_ORIGINS = new Set([
+  "http://diskrete-stream.localhost",
+  "https://diskrete-stream.localhost",
+  "http://ipc.localhost",
+  "https://ipc.localhost",
+]);
+
 const errors = [];
 const allFiles = walk(distDir);
 for (const file of allFiles) {
   if (!/\.(js|mjs|html|css|svg|webmanifest)$/.test(file)) continue;
   const content = fs.readFileSync(file, "utf8");
   const rel = path.relative(uiRoot, file);
+  const isIndexHtml = path.basename(file) === "index.html";
 
   if (/\beval\s*\(/.test(content)) {
     errors.push(`${rel}: contains eval(`);
@@ -45,9 +54,10 @@ for (const file of allFiles) {
     errors.push(`${rel}: contains new Function(`);
   }
 
-  const urls = content.match(/https?:\/\/[^\s"'`<>\\)]+/gi) ?? [];
+  const urls = content.match(/https?:\/\/[^\s"'`<>\\);]+/gi) ?? [];
   for (const u of urls) {
     if (ALLOWED_INERT_URLS.has(u)) continue;
+    if (isIndexHtml && ALLOWED_INDEX_CSP_ORIGINS.has(u)) continue;
     // React's compiled production error helper contains https://react.dev/errors/ (inert doc URL string, never fetched).
     if (u.startsWith("https://react.dev/errors")) continue;
     errors.push(`${rel}: unexpected external URL '${u}'`);

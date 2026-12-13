@@ -34,6 +34,67 @@ const filesToScan = [
   path.join(uiRoot, "index.html"),
 ];
 
+const ALLOWED_META_CSP_ORIGINS = new Set([
+  "http://www.w3.org/2000/svg",
+  "http://diskrete-stream.localhost",
+  "https://diskrete-stream.localhost",
+  "http://ipc.localhost",
+  "https://ipc.localhost",
+]);
+
+function validateIndexMetaCsp(htmlContent) {
+  const match = htmlContent.match(
+    /<meta\s+[^>]*http-equiv=["']Content-Security-Policy["'][^>]*content=(?:"([^"]+)"|'([^']+)')[^>]*>/i,
+  );
+  if (!match) {
+    return ["index.html: missing <meta http-equiv=\"Content-Security-Policy\">"];
+  }
+  const csp = (match[1] ?? match[2] ?? "").trim();
+  const issues = [];
+  if (!csp) {
+    issues.push("index.html: empty Content-Security-Policy meta tag");
+    return issues;
+  }
+  const directives = new Map();
+  for (const rawDir of csp.split(";")) {
+    const trimmed = rawDir.trim();
+    if (!trimmed) continue;
+    const parts = trimmed.split(/\s+/);
+    const name = parts[0].toLowerCase();
+    const values = parts.slice(1).map((v) => v.toLowerCase());
+    directives.set(name, values);
+    for (const val of values) {
+      if (
+        val === "*" ||
+        val === "'unsafe-eval'" ||
+        val === "'unsafe-inline'" ||
+        val === "ws:" ||
+        val === "wss:" ||
+        val === "http:" ||
+        val === "https:"
+      ) {
+        issues.push(`index.html: CSP directive '${name}' forbids wildcard/unsafe source '${val}'`);
+      }
+    }
+  }
+  if (!directives.get("default-src")?.includes("'self'")) {
+    issues.push("index.html: CSP missing default-src 'self'");
+  }
+  if (!directives.get("script-src")?.includes("'self'")) {
+    issues.push("index.html: CSP missing script-src 'self'");
+  }
+  if (!directives.get("object-src")?.includes("'none'")) {
+    issues.push("index.html: CSP missing object-src 'none'");
+  }
+  if (!directives.get("media-src")?.includes("diskrete-stream:")) {
+    issues.push("index.html: CSP media-src missing diskrete-stream: alignment with Tauri");
+  }
+  if (!directives.get("connect-src")?.includes("ipc:")) {
+    issues.push("index.html: CSP connect-src missing ipc: alignment with Tauri");
+  }
+  return issues;
+}
+
 const violations = [];
 for (const file of filesToScan) {
   const content = fs.readFileSync(file, "utf8");
@@ -42,10 +103,17 @@ for (const file of filesToScan) {
       violations.push(`${path.relative(uiRoot, file)}: matched forbidden ${rule.name}`);
     }
   }
+  if (path.basename(file) === "index.html") {
+    violations.push(...validateIndexMetaCsp(content));
+  }
   if (!file.endsWith(".ts") && !file.endsWith(".tsx")) {
-    const externalRefs = content.match(/https?:\/\/[^\s"'`)>]+/gi) ?? [];
+    const externalRefs = content.match(/https?:\/\/[^\s"'`)>;]+/gi) ?? [];
     for (const url of externalRefs) {
-      if (url !== "http://www.w3.org/2000/svg") {
+      const allowed =
+        path.basename(file) === "index.html"
+          ? ALLOWED_META_CSP_ORIGINS.has(url)
+          : url === "http://www.w3.org/2000/svg";
+      if (!allowed) {
         violations.push(`${path.relative(uiRoot, file)}: external URL ${url}`);
       }
     }

@@ -584,14 +584,23 @@ pub async fn relocate_torrent_cluster(
     .await
     .map_err(|e| ClusterError::Io(format!("relocate entry planning panicked: {e}")))??;
 
-    // Pause active cluster members and close disk FDs before moving files.
+    // Pause active cluster members and flush dirty disk cache before closing FDs and moving files.
     for &(mid, _, _, was_paused) in &snapshots {
         if !was_paused {
             session.pause_torrent(mid).await?;
         }
     }
     for &mid in &member_ids {
-        let _ = session.disk().flush_torrent_cache(mid).await;
+        if let Err(err) = session.disk().flush_torrent_cache(mid).await {
+            for &(restore_id, _, _, was_paused) in &snapshots {
+                if !was_paused {
+                    let _ = session.resume_torrent(restore_id).await;
+                }
+            }
+            return Err(ClusterError::Disk(err));
+        }
+    }
+    for &mid in &member_ids {
         let _ = session.disk().unregister_torrent_layout(mid).await;
     }
 

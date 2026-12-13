@@ -111,8 +111,21 @@ fn named_pipe_ipc_roundtrip_and_frame_limits_without_elevation() {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use diskrete_wfp_helper::canary::CanaryResult;
-    use diskrete_wfp_helper::ipc::{HelperResponse, send_pipe_request, serve_named_pipe};
+    use diskrete_wfp_helper::ipc::{
+        HelperResponse, is_current_process_elevated, send_pipe_request,
+        send_pipe_request_same_user_for_tests, serve_named_pipe,
+        serve_named_pipe_same_user_for_tests,
+    };
     use diskrete_wfp_helper::wfp::WfpStatus;
+
+    let elevated = is_current_process_elevated();
+    let send_req = |pipe_name: &str, req: &HelperRequest| {
+        if elevated {
+            send_pipe_request(pipe_name, req)
+        } else {
+            send_pipe_request_same_user_for_tests(pipe_name, req)
+        }
+    };
 
     static PIPE_SEQ: AtomicU64 = AtomicU64::new(1);
     let seq = PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -136,7 +149,7 @@ fn named_pipe_ipc_roundtrip_and_frame_limits_without_elevation() {
             target_exe_path: Some(r"C:\Diskrete\diskreted.exe".to_owned()),
             detail: "mock active".to_owned(),
         };
-        serve_named_pipe(&pipe_for_srv, move |req| match req {
+        let handler = move |req| match req {
             HelperRequest::Status => (HelperResponse::ok_status(state.clone()), false),
             HelperRequest::SetVpnLuid { luid } => {
                 state.active_vpn_luid = Some(luid);
@@ -159,12 +172,17 @@ fn named_pipe_ipc_roundtrip_and_frame_limits_without_elevation() {
                 state.persistent_filters_verified = 0;
                 (HelperResponse::ok_status(state.clone()), true)
             }
-        })
+        };
+        if elevated {
+            serve_named_pipe(&pipe_for_srv, handler)
+        } else {
+            serve_named_pipe_same_user_for_tests(&pipe_for_srv, handler)
+        }
     });
 
     let mut status_resp = None;
     for _ in 0..40 {
-        match send_pipe_request(&pipe, &HelperRequest::Status) {
+        match send_req(&pipe, &HelperRequest::Status) {
             Ok(resp) => {
                 status_resp = Some(resp);
                 break;
@@ -180,17 +198,17 @@ fn named_pipe_ipc_roundtrip_and_frame_limits_without_elevation() {
     assert_eq!(st_val.persistent_filters_verified, 4);
     assert_eq!(st_val.active_vpn_luid, None);
 
-    let set_resp = send_pipe_request(&pipe, &HelperRequest::SetVpnLuid { luid: 77 })
+    let set_resp = send_req(&pipe, &HelperRequest::SetVpnLuid { luid: 77 })
         .unwrap_or_else(|e| panic!("SetVpnLuid failed: {e}"));
     assert!(set_resp.ok);
     assert_eq!(set_resp.status.and_then(|s| s.active_vpn_luid), Some(77));
 
-    let clear_resp = send_pipe_request(&pipe, &HelperRequest::ClearPermit)
+    let clear_resp = send_req(&pipe, &HelperRequest::ClearPermit)
         .unwrap_or_else(|e| panic!("ClearPermit failed: {e}"));
     assert!(clear_resp.ok);
     assert_eq!(clear_resp.status.and_then(|s| s.active_vpn_luid), None);
 
-    let canary_resp = send_pipe_request(&pipe, &HelperRequest::RunNegativeCanary)
+    let canary_resp = send_req(&pipe, &HelperRequest::RunNegativeCanary)
         .unwrap_or_else(|e| panic!("RunNegativeCanary failed: {e}"));
     assert!(canary_resp.ok);
     assert!(canary_resp.canary.is_some());
@@ -252,11 +270,20 @@ fn named_pipe_ipc_roundtrip_and_frame_limits_without_elevation() {
         assert!(!big_reply.ok);
     }
 
-    let after_err = send_pipe_request(&pipe, &HelperRequest::Status)
+    // Stalled silent client must be disconnected by the server's 2 s overlapped I/O timeout so
+    // subsequent legitimate requests never deadlock.
+    {
+        let _stalled_client = open_raw_pipe();
+        let after_stall = send_req(&pipe, &HelperRequest::Status)
+            .unwrap_or_else(|e| panic!("Status after stalled client failed: {e}"));
+        assert!(after_stall.ok);
+    }
+
+    let after_err = send_req(&pipe, &HelperRequest::Status)
         .unwrap_or_else(|e| panic!("Status after bad frames failed: {e}"));
     assert!(after_err.ok);
 
-    let uninst = send_pipe_request(&pipe, &HelperRequest::UninstallPersistentBlock)
+    let uninst = send_req(&pipe, &HelperRequest::UninstallPersistentBlock)
         .unwrap_or_else(|e| panic!("UninstallPersistentBlock failed: {e}"));
     assert!(uninst.ok);
 

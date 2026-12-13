@@ -14,10 +14,10 @@ use super::types::{
     WebhookTestRequest, WebhooksPutPayload,
 };
 use super::wire::{current_unix_secs, parse_json_body, write_json_response};
-use crate::ApiError;
 use crate::auth::{ApiAction, AuthContext, check_rbac_scope};
 use crate::error::ControlError;
 use crate::stream_io::StreamIo;
+use crate::{ApiError, RbacScope};
 
 pub(super) async fn dispatch_automation_route<S: StreamIo>(
     stream: &mut S,
@@ -58,6 +58,7 @@ pub(super) async fn dispatch_automation_route<S: StreamIo>(
                     }
                 }
             }
+            let prev_categories = runtime.automation.list_categories();
             let relocations = match parsed {
                 CategoriesPutPayload::List(cats) => runtime.automation.replace_categories(cats)?,
                 CategoriesPutPayload::Wrapped { categories, upsert } => {
@@ -71,21 +72,41 @@ pub(super) async fn dispatch_automation_route<S: StreamIo>(
                     rels
                 }
             };
-            let mut relocated_ids = Vec::new();
+            // SECURITY: Verify source save_path confinement for every affected torrent before
+            // moving storage so confined scopes cannot move Admin-only out-of-root torrents.
+            let mut verified_relocations = Vec::with_capacity(relocations.len());
             for (tid, target_save) in relocations {
                 if let Some(snap) = runtime.session.torrent_status(tid).await {
-                    runtime
-                        .session
-                        .move_storage(tid, target_save.clone())
-                        .await
-                        .map_err(|e| ControlError::Api(ApiError::Core(e)))?;
-                    runtime.automation.record_relocation_committed(
-                        tid,
-                        Some(snap.save_path),
-                        target_save,
-                    );
-                    relocated_ids.push(tid.0);
+                    if auth.scope != RbacScope::Admin
+                        && let Err(err) = runtime.validate_save_path(&snap.save_path, auth.scope)
+                    {
+                        let _ = runtime.automation.replace_categories(prev_categories);
+                        return Err(err);
+                    }
+                    let confined_target = match runtime.validate_save_path(&target_save, auth.scope)
+                    {
+                        Ok(v) => v,
+                        Err(err) => {
+                            let _ = runtime.automation.replace_categories(prev_categories);
+                            return Err(err);
+                        }
+                    };
+                    verified_relocations.push((tid, snap.save_path, confined_target));
                 }
+            }
+            let mut relocated_ids = Vec::new();
+            for (tid, old_save_path, target_save) in verified_relocations {
+                runtime
+                    .session
+                    .move_storage(tid, target_save.clone())
+                    .await
+                    .map_err(|e| ControlError::Api(ApiError::Core(e)))?;
+                runtime.automation.record_relocation_committed(
+                    tid,
+                    Some(old_save_path),
+                    target_save,
+                );
+                relocated_ids.push(tid.0);
             }
             let rid = runtime
                 .snapshots

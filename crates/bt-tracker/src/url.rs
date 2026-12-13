@@ -149,7 +149,9 @@ impl ParsedTrackerUrl {
 pub fn parse_tracker_url_basic(raw: &str) -> Result<ParsedTrackerUrl, TrackerError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7F) {
-        return Err(TrackerError::UnsupportedScheme(raw.to_owned()));
+        return Err(TrackerError::UnsupportedScheme(
+            bt_metainfo::redact_tracker_url_passkey(raw),
+        ));
     }
 
     let (scheme, rest) = if starts_with_ignore_ascii_case(trimmed, "https://") {
@@ -159,7 +161,9 @@ pub fn parse_tracker_url_basic(raw: &str) -> Result<ParsedTrackerUrl, TrackerErr
     } else if starts_with_ignore_ascii_case(trimmed, "udp://") {
         (TrackerScheme::Udp, trimmed.get(6..).unwrap_or(""))
     } else {
-        return Err(TrackerError::UnsupportedScheme(raw.to_owned()));
+        return Err(TrackerError::UnsupportedScheme(
+            bt_metainfo::redact_tracker_url_passkey(raw),
+        ));
     };
 
     let without_fragment = rest.split('#').next().unwrap_or(rest);
@@ -169,8 +173,9 @@ pub fn parse_tracker_url_basic(raw: &str) -> Result<ParsedTrackerUrl, TrackerErr
     let authority = without_fragment.get(..auth_end).unwrap_or("");
     let tail = without_fragment.get(auth_end..).unwrap_or("");
     if authority.is_empty() {
+        let safe = bt_metainfo::redact_tracker_url_passkey(raw);
         return Err(TrackerError::Transport(NetError::InvalidEndpoint(format!(
-            "missing tracker host in '{raw}'"
+            "missing tracker host in '{safe}'"
         ))));
     }
 
@@ -204,13 +209,15 @@ pub fn parse_tracker_url_basic(raw: &str) -> Result<ParsedTrackerUrl, TrackerErr
 
     let (host, port) = split_tracker_host_port(host_port, default_port, raw)?;
     if port == 0 {
+        let safe = bt_metainfo::redact_tracker_url_passkey(raw);
         return Err(TrackerError::Transport(NetError::InvalidEndpoint(format!(
-            "tracker port 0 invalid in '{raw}'"
+            "tracker port 0 invalid in '{safe}'"
         ))));
     }
     if host.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+        let safe = bt_metainfo::redact_tracker_url_passkey(raw);
         return Err(TrackerError::Transport(NetError::InvalidEndpoint(format!(
-            "invalid tracker host in '{raw}'"
+            "invalid tracker host in '{safe}'"
         ))));
     }
 
@@ -259,11 +266,14 @@ pub fn validate_redirect_url(
     let mut next = if trimmed.contains("://") {
         let parsed = parse_tracker_url_basic(trimmed)?;
         if !matches!(parsed.scheme, TrackerScheme::Http | TrackerScheme::Https) {
-            return Err(TrackerError::UnsupportedScheme(trimmed.to_owned()));
+            return Err(TrackerError::UnsupportedScheme(
+                bt_metainfo::redact_tracker_url_passkey(trimmed),
+            ));
         }
         if base.scheme == TrackerScheme::Https && parsed.scheme != TrackerScheme::Https {
+            let safe = bt_metainfo::redact_tracker_url_passkey(trimmed);
             return Err(TrackerError::SsrfBlocked(format!(
-                "HTTPS to HTTP redirect downgrade blocked: '{trimmed}'"
+                "HTTPS to HTTP redirect downgrade blocked: '{safe}'"
             )));
         }
         parsed
@@ -397,16 +407,18 @@ pub fn validate_ssrf_host_and_path(
 
     if is_localhost_name(clean) {
         if is_redirect || policy == SsrfPolicy::Strict || path != "/announce" {
+            let safe_path = redact_path_for_error(path);
             return Err(TrackerError::SsrfBlocked(format!(
-                "loopback hostname '{host}' blocked on path '{path}'"
+                "loopback hostname '{host}' blocked on path '{safe_path}'"
             )));
         }
         return Ok(());
     }
 
     if (policy == SsrfPolicy::Strict || is_redirect) && is_internal_or_mdns_hostname(clean) {
+        let safe_path = redact_path_for_error(path);
         return Err(TrackerError::SsrfBlocked(format!(
-            "internal/local hostname '{host}' blocked on path '{path}'"
+            "internal/local hostname '{host}' blocked on path '{safe_path}'"
         )));
     }
 
@@ -488,8 +500,9 @@ pub fn validate_ssrf_ip(
     if is_private_or_loopback_ssrf_ip(norm)
         && (is_redirect || policy == SsrfPolicy::Strict || path != "/announce")
     {
+        let safe_path = redact_path_for_error(path);
         return Err(TrackerError::SsrfBlocked(format!(
-            "private/loopback IP {ip} blocked (path='{path}', redirect={is_redirect})"
+            "private/loopback IP {ip} blocked (path='{safe_path}', redirect={is_redirect})"
         )));
     }
 
@@ -503,44 +516,54 @@ fn starts_with_ignore_ascii_case(haystack: &str, prefix: &str) -> bool {
             .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
 }
 
+fn redact_path_for_error(path: &str) -> String {
+    let synthetic = format!("https://tracker.invalid{path}");
+    let redacted = bt_metainfo::redact_tracker_url_passkey(&synthetic);
+    redacted
+        .strip_prefix("https://tracker.invalid")
+        .unwrap_or("[REDACTED]")
+        .to_owned()
+}
+
 fn split_tracker_host_port(
     authority: &str,
     default_port: Option<u16>,
     raw_url: &str,
 ) -> Result<(String, u16), TrackerError> {
+    let safe_url = bt_metainfo::redact_tracker_url_passkey(raw_url);
     let trimmed = authority.trim();
     if trimmed.is_empty() {
         return Err(TrackerError::Transport(NetError::InvalidEndpoint(format!(
-            "empty authority in '{raw_url}'"
+            "empty authority in '{safe_url}'"
         ))));
     }
     if let Some(rest) = trimmed.strip_prefix('[') {
         let Some((ip_str, tail)) = rest.split_once(']') else {
             return Err(TrackerError::Transport(NetError::InvalidEndpoint(format!(
-                "unclosed IPv6 bracket in '{raw_url}'"
+                "unclosed IPv6 bracket in '{safe_url}'"
             ))));
         };
         if ip_str.is_empty() {
             return Err(TrackerError::Transport(NetError::InvalidEndpoint(format!(
-                "empty IPv6 literal in '{raw_url}'"
+                "empty IPv6 literal in '{safe_url}'"
             ))));
         }
         if tail.is_empty() {
             let port = default_port.ok_or_else(|| {
                 TrackerError::Transport(NetError::InvalidEndpoint(format!(
-                    "missing UDP port in '{raw_url}'"
+                    "missing UDP port in '{safe_url}'"
                 )))
             })?;
             return Ok((ip_str.to_owned(), port));
         }
         let port_str = tail.strip_prefix(':').ok_or_else(|| {
             TrackerError::Transport(NetError::InvalidEndpoint(format!(
-                "invalid IPv6 port separator in '{raw_url}'"
+                "invalid IPv6 port separator in '{safe_url}'"
             )))
         })?;
         let port = port_str.parse::<u16>().map_err(|_| {
             TrackerError::Transport(NetError::InvalidEndpoint(format!(
-                "invalid port '{port_str}' in '{raw_url}'"
+                "invalid port '{port_str}' in '{safe_url}'"
             )))
         })?;
         return Ok((ip_str.to_owned(), port));
@@ -549,7 +572,7 @@ fn split_tracker_host_port(
     if let Ok(v6) = trimmed.parse::<Ipv6Addr>() {
         let port = default_port.ok_or_else(|| {
             TrackerError::Transport(NetError::InvalidEndpoint(format!(
-                "missing UDP port in '{raw_url}'"
+                "missing UDP port in '{safe_url}'"
             )))
         })?;
         return Ok((v6.to_string(), port));
@@ -558,12 +581,12 @@ fn split_tracker_host_port(
     if let Some((host, port_str)) = trimmed.rsplit_once(':') {
         if host.is_empty() {
             return Err(TrackerError::Transport(NetError::InvalidEndpoint(format!(
-                "missing host in '{raw_url}'"
+                "missing host in '{safe_url}'"
             ))));
         }
         let port = port_str.parse::<u16>().map_err(|_| {
             TrackerError::Transport(NetError::InvalidEndpoint(format!(
-                "invalid port '{port_str}' in '{raw_url}'"
+                "invalid port '{port_str}' in '{safe_url}'"
             )))
         })?;
         return Ok((host.to_owned(), port));
@@ -571,7 +594,7 @@ fn split_tracker_host_port(
 
     let port = default_port.ok_or_else(|| {
         TrackerError::Transport(NetError::InvalidEndpoint(format!(
-            "missing UDP port in '{raw_url}'"
+            "missing UDP port in '{safe_url}'"
         )))
     })?;
     Ok((trimmed.to_owned(), port))

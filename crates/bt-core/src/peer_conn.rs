@@ -1287,8 +1287,8 @@ impl PeerWireDriver {
                         "AllowedFast index {idx} out of bounds"
                     )));
                 }
-                if self.remote_allowed_fast.len() < 1024 {
-                    self.remote_allowed_fast.insert(idx);
+                if self.remote_allowed_fast.len() >= 1024 || !self.remote_allowed_fast.insert(idx) {
+                    return Ok(None);
                 }
                 Ok(Some(PeerWireEvent::AllowedFast(idx)))
             }
@@ -2807,7 +2807,15 @@ async fn drive_inbound_handshake(
 
         let out = driver.take_outbound();
         if !out.is_empty() {
-            stream.write_all(&out).await?;
+            tokio::select! {
+                biased;
+                res = stream.write_all(&out) => {
+                    res?;
+                }
+                _ = clock.sleep_until_ms(deadline_ms) => {
+                    return Err("inbound handshake write timeout".to_owned());
+                }
+            }
         }
         let mut completed_hs = None;
         let mut trailing = Vec::new();

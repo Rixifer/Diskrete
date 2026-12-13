@@ -76,6 +76,63 @@ async fn load_raw_info_bytes(state: &dyn StateStore, id: TorrentId) -> Option<Ve
     extras.raw_info_bytes
 }
 
+/// Maximum concurrent in-flight `ut_metadata` SQLite reads per shard.
+const SHARD_MAX_INFLIGHT_UT_METADATA: usize = 16;
+/// Maximum concurrent in-flight `ut_metadata` SQLite reads per peer.
+const PEER_MAX_INFLIGHT_UT_METADATA: usize = 4;
+/// Maximum cached raw `info` blobs retained in memory per shard for `ut_metadata` serving.
+const UT_METADATA_CACHE_CAP: usize = 16;
+
+type UtMetadataCache =
+    Arc<parking_lot::Mutex<std::collections::VecDeque<(TorrentId, Arc<Vec<u8>>)>>>;
+
+/// RAII concurrency guard capping in-flight BEP 9 `ut_metadata` serving per-peer and per-shard.
+struct UtMetadataRequestGuard {
+    _shard_permit: OwnedSemaphorePermit,
+    peer_inflight: Arc<AtomicUsize>,
+}
+
+impl UtMetadataRequestGuard {
+    fn try_acquire(
+        shard_semaphore: &Arc<Semaphore>,
+        peer_inflight: &Arc<AtomicUsize>,
+    ) -> Option<Self> {
+        loop {
+            let cur = peer_inflight.load(Ordering::Acquire);
+            if cur >= PEER_MAX_INFLIGHT_UT_METADATA {
+                return None;
+            }
+            if peer_inflight
+                .compare_exchange_weak(
+                    cur,
+                    cur.saturating_add(1),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                break;
+            }
+        }
+        match Arc::clone(shard_semaphore).try_acquire_owned() {
+            Ok(permit) => Some(Self {
+                _shard_permit: permit,
+                peer_inflight: Arc::clone(peer_inflight),
+            }),
+            Err(_) => {
+                peer_inflight.fetch_sub(1, Ordering::AcqRel);
+                None
+            }
+        }
+    }
+}
+
+impl Drop for UtMetadataRequestGuard {
+    fn drop(&mut self) {
+        self.peer_inflight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// RAII concurrency guard capping in-flight BEP 52 `HashRequest` serving per-peer and per-shard.
 pub struct HashRequestGuard {
     _shard_permit: OwnedSemaphorePermit,
@@ -586,6 +643,8 @@ pub struct SwarmShard {
     in_flight_info_writes: HashMap<TorrentId, watch::Receiver<bool>>,
     pending_disk_teardowns: HashMap<TorrentId, tokio::task::JoinHandle<()>>,
     hash_request_semaphore: Arc<Semaphore>,
+    ut_metadata_semaphore: Arc<Semaphore>,
+    ut_metadata_cache: UtMetadataCache,
     upload_read_semaphore: Arc<Semaphore>,
     cmd_tx: mpsc::Sender<ShardCmd>,
     cmd_rx: mpsc::Receiver<ShardCmd>,
@@ -649,6 +708,8 @@ impl SwarmShard {
             in_flight_info_writes: HashMap::new(),
             pending_disk_teardowns: HashMap::new(),
             hash_request_semaphore: Arc::new(Semaphore::new(SHARD_MAX_INFLIGHT_HASH_REQUESTS)),
+            ut_metadata_semaphore: Arc::new(Semaphore::new(SHARD_MAX_INFLIGHT_UT_METADATA)),
+            ut_metadata_cache: Arc::new(parking_lot::Mutex::new(std::collections::VecDeque::new())),
             upload_read_semaphore: Arc::new(Semaphore::new(SHARD_MAX_INFLIGHT_UPLOAD_READS)),
             cmd_tx: cmd_tx.clone(),
             cmd_rx,
@@ -2716,6 +2777,9 @@ impl SwarmShard {
             self.next_resume_flush_ms = None;
         }
         self.in_flight_info_writes.remove(&id);
+        self.ut_metadata_cache
+            .lock()
+            .retain(|(cached_id, _)| *cached_id != id);
         if let Some(old_ts) = self.wake_by_torrent.remove(&id) {
             self.wake_heap.remove(&(old_ts, id));
         }
@@ -3296,15 +3360,45 @@ impl SwarmShard {
                         continue;
                     };
                     let peer_tx = peer.tx.clone();
+                    let Some(guard) = UtMetadataRequestGuard::try_acquire(
+                        &self.ut_metadata_semaphore,
+                        &peer.inflight_ut_metadata_requests,
+                    ) else {
+                        let _ = peer_tx
+                            .try_send(PeerTxCmd::SendUtMetadata(UtMetadataMsg::Reject { piece }));
+                        continue;
+                    };
                     let st = Arc::clone(&self.env.state);
+                    let cache = Arc::clone(&self.ut_metadata_cache);
                     let pending_write = self.in_flight_info_writes.get(&tid).cloned();
                     tokio::spawn(async move {
+                        let _guard = guard;
                         if let Some(mut rx) = pending_write
                             && !*rx.borrow()
                         {
                             let _ = rx.wait_for(|&done| done).await;
                         }
-                        let msg = match load_raw_info_bytes(&*st, tid).await {
+                        let cached = {
+                            let guard = cache.lock();
+                            guard
+                                .iter()
+                                .find(|(id, _)| *id == tid)
+                                .map(|(_, bytes)| Arc::clone(bytes))
+                        };
+                        let raw_opt = match cached {
+                            Some(raw) => Some(raw),
+                            None => load_raw_info_bytes(&*st, tid).await.map(|bytes| {
+                                let arc = Arc::new(bytes);
+                                let mut guard = cache.lock();
+                                guard.retain(|(id, _)| *id != tid);
+                                if guard.len() >= UT_METADATA_CACHE_CAP {
+                                    let _ = guard.pop_front();
+                                }
+                                guard.push_back((tid, Arc::clone(&arc)));
+                                arc
+                            }),
+                        };
+                        let msg = match raw_opt {
                             Some(raw) => {
                                 let total_u32 = u32::try_from(raw.len()).unwrap_or(u32::MAX);
                                 let chunk_sz =
@@ -3326,7 +3420,7 @@ impl SwarmShard {
                             }
                             None => UtMetadataMsg::Reject { piece },
                         };
-                        let _ = peer_tx.send(PeerTxCmd::SendUtMetadata(msg)).await;
+                        let _ = peer_tx.try_send(PeerTxCmd::SendUtMetadata(msg));
                     });
                 }
                 SwarmEffect::SendDhtGetPeers {

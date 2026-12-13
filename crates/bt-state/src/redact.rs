@@ -132,7 +132,7 @@ const SENSITIVE_QUERY_KEYS: [&str; 37] = [
     "info_hash2",
 ];
 
-const SENSITIVE_EXACT_KEYS: [&str; 44] = [
+const SENSITIVE_EXACT_KEYS: [&str; 45] = [
     "COOKIE",
     "COOKIE_VALUE",
     "BT_SESSION",
@@ -164,6 +164,7 @@ const SENSITIVE_EXACT_KEYS: [&str; 44] = [
     "PASSKEY",
     "TORRENT_PASS",
     "AUTHKEY",
+    "AUTH_KEY",
     "PASSWORD",
     "PASSWD",
     "PWD",
@@ -377,17 +378,28 @@ fn is_key_boundary(full: &str, idx: usize) -> bool {
 
 fn find_url_token_end(rest: &str) -> usize {
     let mut end = 0_usize;
+    let mut bracket_depth = 0_usize;
     for ch in rest.chars() {
+        if ch == '[' {
+            bracket_depth = bracket_depth.saturating_add(1);
+            end = end.saturating_add(ch.len_utf8());
+            continue;
+        }
+        if ch == ']' && bracket_depth > 0 {
+            bracket_depth = bracket_depth.saturating_sub(1);
+            end = end.saturating_add(ch.len_utf8());
+            continue;
+        }
         if ch.is_ascii_whitespace() || matches!(ch, '"' | '\'' | '`' | '<' | '>' | ')' | ']' | '}')
         {
             break;
         }
         end = end.saturating_add(ch.len_utf8());
     }
-    // Strip trailing sentence/list punctuation like `,` or `;` if present at end of token.
+    // Strip trailing sentence/list punctuation or Rust/JSON escape backslash before a quote.
     while end > 0 {
         if let Some(last) = rest.get(..end).and_then(|s| s.chars().next_back())
-            && matches!(last, ',' | ';')
+            && matches!(last, ',' | ';' | '\\')
         {
             end = end.saturating_sub(last.len_utf8());
         } else {
@@ -407,7 +419,7 @@ fn redact_url_path_into(path_part: &str, out: &mut String) {
         let prev = idx.checked_sub(1).and_then(|p| segs.get(p).copied());
         let next = segs.get(idx.saturating_add(1)).copied();
 
-        let redact_by_prev_announce = prev.is_some_and(|p| p.eq_ignore_ascii_case("announce"))
+        let redact_by_prev_announce = prev.is_some_and(is_announce_endpoint_segment)
             && seg.len() >= 16
             && is_passkey_token(seg);
         let redact_by_prev_key = prev.is_some_and(|p| {
@@ -528,6 +540,7 @@ fn is_sensitive_query_key(key: &str) -> bool {
     SENSITIVE_QUERY_KEYS
         .iter()
         .any(|k| trimmed.eq_ignore_ascii_case(k))
+        || is_sensitive_key_name(trimmed)
 }
 
 fn is_sensitive_key_name(key: &str) -> bool {
@@ -649,10 +662,17 @@ fn try_redact_inline_bearer(rest: &str) -> Option<(usize, String)> {
 }
 
 fn try_redact_key_value(rest: &str) -> Option<(usize, String)> {
-    // Allow optional opening quote around key (for JSON `"proxy_pass": "secret"`).
-    let (open_quote, after_open) = match rest.chars().next() {
-        Some(q @ ('"' | '\'')) => (Some(q), rest.get(1..)?),
-        _ => (None, rest),
+    // Allow optional opening quote (or escaped `\"` / `\'` from Rust `{:?}` / JSON logs).
+    let (open_delim, after_open) = if let Some(s) = rest.strip_prefix("\\\"") {
+        (Some("\\\""), s)
+    } else if let Some(s) = rest.strip_prefix("\\'") {
+        (Some("\\'"), s)
+    } else if let Some(s) = rest.strip_prefix('"') {
+        (Some("\""), s)
+    } else if let Some(s) = rest.strip_prefix('\'') {
+        (Some("'"), s)
+    } else {
+        (None, rest)
     };
 
     let mut key_len = 0_usize;
@@ -675,21 +695,20 @@ fn try_redact_key_value(rest: &str) -> Option<(usize, String)> {
     }
 
     let mut cursor = key_len;
-    let close_quote_str = if let Some(q) = open_quote {
-        let next_ch = after_open.get(cursor..)?.chars().next()?;
-        if next_ch != q {
+    let close_delim = if let Some(delim) = open_delim {
+        let tail = after_open.get(cursor..)?;
+        if !tail.starts_with(delim) {
             return None;
         }
-        cursor = cursor.saturating_add(1);
-        q
+        cursor = cursor.saturating_add(delim.len());
+        delim
     } else {
-        // Require unquoted key ends right at `=` or `:` (with optional spaces before `:`).
-        '\0'
+        ""
     };
 
     let after_key = after_open.get(cursor..)?;
     let mut sep_ws_before = 0_usize;
-    if open_quote.is_some() {
+    if open_delim.is_some() {
         sep_ws_before = after_key
             .len()
             .saturating_sub(after_key.trim_start_matches([' ', '\t']).len());
@@ -699,7 +718,7 @@ fn try_redact_key_value(rest: &str) -> Option<(usize, String)> {
     if sep != '=' && sep != ':' {
         return None;
     }
-    if sep == ':' && open_quote.is_none() {
+    if sep == ':' && open_delim.is_none() {
         // Require at least one horizontal space after `:` in unquoted text (avoids URLs/paths).
         let after_colon = at_sep.get(1..)?;
         if !after_colon.starts_with([' ', '\t']) {
@@ -714,19 +733,16 @@ fn try_redact_key_value(rest: &str) -> Option<(usize, String)> {
     let val_slice = after_sep.get(ws_after_sep..)?;
 
     let (val_consumed, val_replacement) = redact_value_slice(val_slice)?;
-    let prefix_len = if open_quote.is_some() {
-        1_usize
-    } else {
-        0_usize
-    }
-    .saturating_add(cursor)
-    .saturating_add(sep_ws_before)
-    .saturating_add(1)
-    .saturating_add(ws_after_sep);
+    let open_len = open_delim.map_or(0_usize, str::len);
+    let prefix_len = open_len
+        .saturating_add(cursor)
+        .saturating_add(sep_ws_before)
+        .saturating_add(1)
+        .saturating_add(ws_after_sep);
 
-    let key_header = if let Some(q) = open_quote {
+    let key_header = if let Some(delim) = open_delim {
         format!(
-            "{q}{key}{close_quote_str}{}{sep}{}",
+            "{delim}{key}{close_delim}{}{sep}{}",
             after_key.get(..sep_ws_before).unwrap_or(""),
             after_sep.get(..ws_after_sep).unwrap_or("")
         )
@@ -743,6 +759,46 @@ fn try_redact_key_value(rest: &str) -> Option<(usize, String)> {
 fn redact_value_slice(val_slice: &str) -> Option<(usize, String)> {
     if val_slice.is_empty() {
         return None;
+    }
+    // Handle escaped quoted strings such as `\"secret\"` or `\'secret\'` in `{:?}` logs.
+    if let Some((delim, inner)) = val_slice
+        .strip_prefix("\\\"")
+        .map(|s| ("\\\"", s))
+        .or_else(|| val_slice.strip_prefix("\\'").map(|s| ("\\'", s)))
+    {
+        let mut inner_len = 0_usize;
+        let mut found_close = false;
+        while let Some(rem) = inner.get(inner_len..) {
+            if rem.is_empty() || rem.starts_with(['\r', '\n']) {
+                break;
+            }
+            if rem.starts_with(delim) {
+                found_close = true;
+                break;
+            }
+            if rem.starts_with("\\\\") {
+                inner_len = inner_len.saturating_add(2);
+                continue;
+            }
+            let Some(ch) = rem.chars().next() else {
+                break;
+            };
+            inner_len = inner_len.saturating_add(ch.len_utf8());
+        }
+        let consumed = delim
+            .len()
+            .saturating_add(inner_len)
+            .saturating_add(if found_close { delim.len() } else { 0 });
+        let inner_val = inner.get(..inner_len).unwrap_or("");
+        if inner_val == REDACTED_MARKER {
+            return None;
+        }
+        let rep = if found_close {
+            format!("{delim}{REDACTED_MARKER}{delim}")
+        } else {
+            format!("{delim}{REDACTED_MARKER}")
+        };
+        return Some((consumed, rep));
     }
     if let Some(q) = val_slice.chars().next()
         && (q == '"' || q == '\'')
@@ -838,5 +894,35 @@ mod tests {
         let kv = redact_sensitive("BT_SESSION=sess_xyz cookie_value=\"opaque_val\"");
         assert!(!kv.contains("sess_xyz"));
         assert!(!kv.contains("opaque_val"));
+    }
+
+    #[test]
+    fn redacts_ipv6_urls_escaped_debug_json_php_announce_and_suffix_query_keys() {
+        let ipv6_pair =
+            redact_sensitive("pairing at https://[fd00::1]:8443/pair?fp=abc123#OneTimeSecret99 ok");
+        assert!(ipv6_pair.contains("https://[fd00::1]:8443/pair?fp=abc123#[REDACTED]"));
+        assert!(!ipv6_pair.contains("OneTimeSecret99"));
+
+        let ipv6_tracker = redact_sensitive(
+            "http://[2001:db8::1]:8080/0123456789abcdef0123456789abcdef/announce?pid=PidSecret88",
+        );
+        assert!(!ipv6_tracker.contains("0123456789abcdef0123456789abcdef"));
+        assert!(!ipv6_tracker.contains("PidSecret88"));
+
+        let escaped = redact_sensitive(
+            r#"payload="{\"passkey\": \"EscapedPass99\", \"url\": \"https://t.org/announce/0123456789abcdef0123456789abcdef\"}""#,
+        );
+        assert!(!escaped.contains("EscapedPass99"));
+        assert!(!escaped.contains("0123456789abcdef0123456789abcdef"));
+
+        let php = redact_sensitive("https://priv.org/announce.php/SecretPhpPasskey1234567890 ok");
+        assert!(!php.contains("SecretPhpPasskey1234567890"));
+
+        let suffix = redact_sensitive(
+            "https://hooks.example/notify?webhook_secret=WhSec99&auth_key=Ak88&user_token=Ut77",
+        );
+        assert!(!suffix.contains("WhSec99"));
+        assert!(!suffix.contains("Ak88"));
+        assert!(!suffix.contains("Ut77"));
     }
 }

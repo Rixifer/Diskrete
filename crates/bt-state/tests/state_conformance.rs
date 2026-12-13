@@ -1047,3 +1047,88 @@ async fn app_meta_kv_persists_across_reopen_and_deletes_cleanly() {
     assert_eq!(reopened.delete_meta("torrent_extras:1").await, Ok(()));
     assert_eq!(reopened.load_meta("torrent_extras:1").await, Ok(None));
 }
+
+#[tokio::test]
+async fn sqlite_cancel_safety_and_vault_failed_persist_do_not_diverge() {
+    let Ok(dir) = TempTestDir::new("cancel-vault-atomic") else {
+        panic!("temp dir");
+    };
+    let db_path = dir.path().join("state.sqlite");
+    let store = match SqliteStateStore::open(StateStoreConfig::new(&db_path)) {
+        Ok(s) => s,
+        Err(e) => panic!("open failed: {e}"),
+    };
+
+    let rec1 = make_prng_record(
+        81,
+        TorrentId(81),
+        InfoHashSet::V1(prng_v1(81)),
+        dir.str_path(),
+        8,
+        SparseMerkleState::Empty,
+    );
+    let rec2 = make_prng_record(
+        82,
+        TorrentId(82),
+        InfoHashSet::V1(prng_v1(82)),
+        dir.str_path(),
+        8,
+        SparseMerkleState::Empty,
+    );
+    assert_eq!(store.add_torrent(&rec1).await, Ok(()));
+    assert_eq!(store.add_torrent(&rec2).await, Ok(()));
+
+    // Buffer an update for rec2, then start and immediately drop (cancel) `remove_torrent(81)`.
+    // The RAII `PendingOpsGuard` must clear `active_removals` for 81 AND preserve rec2's update.
+    let mut rec2_updated = rec2.clone();
+    rec2_updated.have_bitfield = vec![0xFF];
+    assert_eq!(store.queue_save(&rec2_updated), Ok(()));
+    {
+        let mut fut = store.remove_torrent(TorrentId(81));
+        let _ = tokio::time::timeout(std::time::Duration::from_nanos(1), &mut fut).await;
+    }
+    // Subsequent flush & save on TorrentId(81) must NOT stay blocked by a stuck `active_removals` entry.
+    assert!(store.flush_pending().await.is_ok());
+    assert_eq!(store.save_torrent(&rec1).await, Ok(()));
+    let loaded = store
+        .load_all_torrents()
+        .await
+        .unwrap_or_else(|e| panic!("load_all_torrents: {e}"));
+    assert!(
+        loaded
+            .iter()
+            .any(|r| r.id == TorrentId(82) && r.have_bitfield == vec![0xFF]),
+        "buffered update to sibling torrent must survive cancelled remove_torrent"
+    );
+    assert!(
+        loaded.iter().any(|r| r.id == TorrentId(81)),
+        "re-saved torrent 81 must not be stuck in active_removals"
+    );
+
+    // Vault persist failure must NOT leave failed mutations in memory or orphan `.vault.tmp`.
+    let vault_path = dir.path().join("secrets.vault");
+    let vault = SecretVault::open_with_key(&vault_path, VaultKey::from_bytes([0x42_u8; 32]))
+        .unwrap_or_else(|e| panic!("open_with_key: {e}"));
+    assert_eq!(vault.store_secret("user:keep", b"v1"), Ok(()));
+
+    // Block rename by replacing the target vault path with a directory so `persist_vault_file` fails.
+    std::fs::remove_file(&vault_path).unwrap_or_else(|e| panic!("rm vault: {e}"));
+    std::fs::create_dir(&vault_path).unwrap_or_else(|e| panic!("mkdir blocking vault: {e}"));
+
+    assert!(vault.store_secret("user:phantom", b"v2").is_err());
+    assert_eq!(
+        vault.load_secret("user:phantom"),
+        Ok(None),
+        "failed store_secret must not mutate in-memory vault state"
+    );
+    assert!(vault.remove_secret("user:keep").is_err());
+    assert_eq!(
+        vault.load_secret("user:keep"),
+        Ok(Some(b"v1".to_vec())),
+        "failed remove_secret must not drop entry from in-memory vault state"
+    );
+    assert!(
+        !vault_path.with_extension("vault.tmp").exists(),
+        "failed vault persist must unlink its .vault.tmp file"
+    );
+}

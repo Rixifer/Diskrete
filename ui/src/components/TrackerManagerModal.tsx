@@ -175,10 +175,16 @@ export const TrackerManagerModal: React.FC<TrackerManagerModalProps> = ({
   };
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      // Clear any typed tracker passkey from React state as soon as the modal closes.
+      setNewPasskey("");
+      setShowPasskey(false);
+      return;
+    }
     setPreviewReport(null);
     setBatchError(null);
     setBatchFieldErrors({});
+    setNewPasskey("");
     setShowPasskey(false);
     setPolicyError(null);
     setPolicyDomainError(null);

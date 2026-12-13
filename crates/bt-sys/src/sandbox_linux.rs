@@ -57,10 +57,13 @@ pub struct SockFilter {
 
 const BPF_LD_W_ABS: u16 = 0x20;
 const BPF_JMP_JEQ_K: u16 = 0x15;
+const BPF_JMP_JGE_K: u16 = 0x35;
 const BPF_RET_K: u16 = 0x06;
 
 const SECCOMP_DATA_NR_OFFSET: u32 = 0;
 const SECCOMP_DATA_ARCH_OFFSET: u32 = 4;
+/// Linux x32 ABI syscall bit (`__X32_SYSCALL_BIT`); shares `AUDIT_ARCH_X86_64`.
+const X32_SYSCALL_BIT: u32 = 0x4000_0000;
 
 /// Seccomp action: allow the syscall.
 pub const SECCOMP_RET_ALLOW: u32 = 0x7FFF_0000;
@@ -212,13 +215,19 @@ fn build_syscall_match_bpf(
         ));
     }
     let count = syscalls.len();
-    let mut program = Vec::with_capacity(count.saturating_add(6));
+    let mut program = Vec::with_capacity(count.saturating_add(8));
 
     // Verify `seccomp_data.arch` matches the expected `AUDIT_ARCH_*` first.
     program.push(bpf_stmt(BPF_LD_W_ABS, SECCOMP_DATA_ARCH_OFFSET));
     program.push(bpf_jump(BPF_JMP_JEQ_K, arch.audit_arch(), 1, 0));
     program.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_KILL_PROCESS));
     program.push(bpf_stmt(BPF_LD_W_ABS, SECCOMP_DATA_NR_OFFSET));
+    if matches!(arch, SeccompArch::X86_64) {
+        // Reject x32 ABI syscalls (`nr >= __X32_SYSCALL_BIT`), which share `AUDIT_ARCH_X86_64`
+        // and would otherwise bypass an x86_64 denylist (e.g. x32 execve `0x4000_0208`).
+        program.push(bpf_jump(BPF_JMP_JGE_K, X32_SYSCALL_BIT, 0, 1));
+        program.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_KILL_PROCESS));
+    }
 
     // Each `JEQ` jumps over the remaining `JEQ` instructions and `on_default` to `on_match`.
     for (idx, &nr) in syscalls.iter().enumerate() {
@@ -273,6 +282,10 @@ pub(crate) fn eval_seccomp_bpf(program: &[SockFilter], arch: u32, nr: u32) -> Op
             }
             BPF_JMP_JEQ_K => {
                 let offset = if reg_a == insn.k { insn.jt } else { insn.jf };
+                pc = pc.saturating_add(1).saturating_add(usize::from(offset));
+            }
+            BPF_JMP_JGE_K => {
+                let offset = if reg_a >= insn.k { insn.jt } else { insn.jf };
                 pc = pc.saturating_add(1).saturating_add(usize::from(offset));
             }
             BPF_RET_K => return Some(insn.k),
@@ -739,6 +752,22 @@ mod tests {
                 eval_seccomp_bpf(&bpf, arch.audit_arch(), read_nr),
                 Some(SECCOMP_RET_ALLOW)
             );
+            // x32 ABI syscalls (`nr >= __X32_SYSCALL_BIT`) must be killed on x86_64 so they
+            // cannot bypass the Engine denylist (e.g. x32 execve/execveat/io_uring_setup).
+            if matches!(arch, SeccompArch::X86_64) {
+                for x32_nr in [
+                    X32_SYSCALL_BIT,
+                    X32_SYSCALL_BIT | 520, // x32 execve
+                    X32_SYSCALL_BIT | 545, // x32 execveat
+                    X32_SYSCALL_BIT | 425, // x32 io_uring_setup
+                ] {
+                    assert_eq!(
+                        eval_seccomp_bpf(&bpf, arch.audit_arch(), x32_nr),
+                        Some(SECCOMP_RET_KILL_PROCESS),
+                        "x32 syscall 0x{x32_nr:08x} must be killed on x86_64"
+                    );
+                }
+            }
         }
     }
 

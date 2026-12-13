@@ -40,6 +40,12 @@ pub const DEFAULT_GLOBAL_FAILED_AUTH_BURST: u64 = 64;
 pub const DEFAULT_GLOBAL_FAILED_AUTH_REFILL_MS: u64 = 2_000;
 /// Maximum concurrent `spawn_blocking` Argon2id password verifications before returning `429`.
 pub const MAX_CONCURRENT_ARGON2_VERIFICATIONS: usize = 4;
+/// Hard ceiling on active non-expired tokens stored in [`AuthStore`] to bound memory usage.
+pub const MAX_ACTIVE_TOKENS: usize = 2_048;
+/// Burst capacity for invalid bearer/cookie probing attempts per IP before returning `429`.
+const FAILED_SECRET_RATE_LIMIT_BURST: u64 = 32;
+/// Refill interval for failed bearer/cookie probing tokens per IP.
+const FAILED_SECRET_RATE_LIMIT_REFILL_MS: u64 = 5_000;
 
 /// Concrete action gated by the RBAC matrix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -338,6 +344,25 @@ impl IpRateLimiter {
         Ok(())
     }
 
+    /// Returns `true` if `client_ip` is currently exhausted without consuming a token.
+    #[must_use]
+    pub fn is_ip_exhausted(&self, client_ip: IpAddr) -> bool {
+        let bucket_ip = rate_limit_bucket_ip(client_ip);
+        let now_ms = self.clock.now_ms();
+        let guard = self.inner.lock();
+        if guard.global_failed.effective_tokens(
+            now_ms,
+            DEFAULT_GLOBAL_FAILED_AUTH_BURST,
+            DEFAULT_GLOBAL_FAILED_AUTH_REFILL_MS,
+        ) == 0
+        {
+            return true;
+        }
+        guard.buckets.get(&bucket_ip).is_some_and(|b| {
+            b.effective_tokens(now_ms, self.cfg.max_tokens, self.cfg.refill_ms_per_token) == 0
+        })
+    }
+
     /// Consumes 1 token from the global failed-auth bucket.
     pub fn record_failed_auth(&self) {
         let now_ms = self.clock.now_ms();
@@ -500,13 +525,24 @@ pub struct TokenMetadata {
     pub is_cookie_session: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TokenChannel {
+    /// Non-cookie API bearer token (valid as `Authorization: Bearer`, never as a session cookie).
+    BearerOnly,
+    /// Interactive `/api/v1` session credential (valid as `Cookie: bt_session=` or `/api/v1` Bearer, never as `/api/v2` `SID=`).
+    V1Session,
+    /// Dedicated `/api/v2` qBittorrent compatibility cookie (valid ONLY as `Cookie: SID=` on `/api/v2/*`).
+    QbtSidCookie,
+}
+
 #[derive(Clone)]
 struct StoredToken {
     token_id: String,
     secret_sha256: [u8; 32],
     scope: RbacScope,
+    created_at_ms: u64,
     expires_at_ms: Option<u64>,
-    is_cookie_session: bool,
+    channel: TokenChannel,
 }
 
 #[derive(Clone)]
@@ -543,6 +579,7 @@ pub struct AuthStore {
     pending_pairs: Mutex<Vec<PendingPair>>,
     tokens: Mutex<TokenMaps>,
     rate_limiter: IpRateLimiter,
+    failed_secret_limiter: IpRateLimiter,
     argon2_semaphore: Arc<Semaphore>,
     revocation_tx: watch::Sender<u64>,
 }
@@ -559,8 +596,14 @@ impl AuthStore {
     #[must_use]
     pub fn new(clock: Arc<dyn Clock>, rate_limit_cfg: RateLimitConfig) -> Self {
         let (revocation_tx, _) = watch::channel(0_u64);
+        let failed_secret_cfg = RateLimitConfig {
+            max_tracked_ips: rate_limit_cfg.max_tracked_ips,
+            max_tokens: FAILED_SECRET_RATE_LIMIT_BURST,
+            refill_ms_per_token: FAILED_SECRET_RATE_LIMIT_REFILL_MS,
+        };
         Self {
             rate_limiter: IpRateLimiter::new(rate_limit_cfg, Arc::clone(&clock)),
+            failed_secret_limiter: IpRateLimiter::new(failed_secret_cfg, Arc::clone(&clock)),
             clock,
             qr_ttl_ms: DEFAULT_QR_PAIR_TTL_MS,
             password_record: Mutex::new(None),
@@ -664,22 +707,50 @@ impl AuthStore {
         ttl_ms: Option<u64>,
         secure_cookie: bool,
     ) -> Result<IssuedCredential, ControlError> {
-        let mut cred = self.mint_credential(RbacScope::ArrAutomation, true, ttl_ms)?;
+        let raw_token = generate_random_token()?;
+        let now_ms = self.clock.now_ms();
         let effective_ttl_ms = ttl_ms
             .unwrap_or(DEFAULT_SESSION_TTL_MS)
             .clamp(1, MAX_INTERACTIVE_SESSION_TTL_MS);
+        let expires_at_ms = Some(now_ms.saturating_add(effective_ttl_ms));
+        let token_id = self.insert_stored_token(
+            RbacScope::ArrAutomation,
+            &raw_token,
+            expires_at_ms,
+            TokenChannel::QbtSidCookie,
+        )?;
         let max_age_secs = effective_ttl_ms.checked_div(1_000).unwrap_or(0).max(1);
         let secure_attr = if secure_cookie { "Secure; " } else { "" };
-        cred.cookie_value = format!(
-            "SID={}; HttpOnly; SameSite=Strict; {secure_attr}Path=/; Max-Age={max_age_secs}",
-            cred.raw_token
+        let cookie_value = format!(
+            "SID={raw_token}; HttpOnly; SameSite=Strict; {secure_attr}Path=/; Max-Age={max_age_secs}"
         );
-        Ok(cred)
+        Ok(IssuedCredential {
+            token_id,
+            raw_token,
+            cookie_value,
+            scope: RbacScope::ArrAutomation,
+            expires_at_ms,
+        })
     }
 
     /// Checks & consumes 1 auth attempt from the per-IP LRU rate limiter (`429 RateLimited`).
     pub fn enforce_auth_rate_limit(&self, client_ip: IpAddr) -> Result<(), ControlError> {
         self.rate_limiter.check_and_consume(client_ip)
+    }
+
+    /// Rejects requests from an IP currently throttled for repeated invalid bearer/cookie probing.
+    pub fn check_failed_secret_rate_limit(&self, client_ip: IpAddr) -> Result<(), ControlError> {
+        if self.failed_secret_limiter.is_ip_exhausted(client_ip) {
+            return Err(ControlError::Api(ApiError::RateLimited));
+        }
+        Ok(())
+    }
+
+    /// Records a failed bearer/cookie authentication attempt for `client_ip`, returning
+    /// `429 RateLimited` once the per-IP probing burst is exhausted.
+    pub fn record_failed_secret_auth(&self, client_ip: IpAddr) -> Result<(), ControlError> {
+        self.failed_secret_limiter.record_failed_auth();
+        self.failed_secret_limiter.check_and_consume(client_ip)
     }
 
     /// Accesses the internal rate limiter telemetry.
@@ -838,8 +909,12 @@ impl AuthStore {
             base_ttl
         };
         let expires_at_ms = Some(now_ms.saturating_add(effective_ttl_ms));
-        let token_id =
-            self.insert_stored_token(scope, &raw_token, expires_at_ms, is_cookie_session)?;
+        let channel = if is_cookie_session {
+            TokenChannel::V1Session
+        } else {
+            TokenChannel::BearerOnly
+        };
+        let token_id = self.insert_stored_token(scope, &raw_token, expires_at_ms, channel)?;
 
         let max_age_secs = effective_ttl_ms.checked_div(1_000).unwrap_or(0).max(1);
         let cookie_value = if is_cookie_session {
@@ -874,7 +949,7 @@ impl AuthStore {
                 "bootstrap token length must be between 1 and 256 bytes".to_owned(),
             ));
         }
-        self.insert_stored_token(scope, raw_token, None, false)
+        self.insert_stored_token(scope, raw_token, None, TokenChannel::BearerOnly)
     }
 
     fn insert_stored_token(
@@ -882,19 +957,19 @@ impl AuthStore {
         scope: RbacScope,
         raw_token: &str,
         expires_at_ms: Option<u64>,
-        is_cookie_session: bool,
+        channel: TokenChannel,
     ) -> Result<String, ControlError> {
         let mut raw_id = [0_u8; 12];
         fill_random_bytes(&mut raw_id)?;
         let token_id = hex_encode(&raw_id);
         let secret_sha256: [u8; 32] = Sha256::digest(raw_token.as_bytes()).into();
+        let now = self.clock.now_ms();
 
         let mut guard = self.tokens.lock();
         if let Some(prev_tid) = guard.by_hash.remove(&secret_sha256) {
             guard.by_id.remove(&prev_tid);
         }
         if guard.by_id.len() >= 1024 {
-            let now = self.clock.now_ms();
             guard
                 .by_id
                 .retain(|_, t| t.expires_at_ms.is_none_or(|exp| exp > now));
@@ -909,6 +984,29 @@ impl AuthStore {
                 guard.by_hash.remove(&h);
             }
         }
+        if guard.by_id.len() >= MAX_ACTIVE_TOKENS {
+            // Evict the oldest finite-TTL cookie session first to bound memory without dropping
+            // long-lived bootstrap tokens; fail closed with 429 if no cookie sessions remain.
+            let oldest_cookie_id = guard
+                .by_id
+                .values()
+                .filter(|t| {
+                    t.expires_at_ms.is_some()
+                        && matches!(
+                            t.channel,
+                            TokenChannel::V1Session | TokenChannel::QbtSidCookie
+                        )
+                })
+                .min_by_key(|t| (t.created_at_ms, t.token_id.as_str()))
+                .map(|t| t.token_id.clone());
+            if let Some(evict_id) = oldest_cookie_id {
+                if let Some(removed) = guard.by_id.remove(&evict_id) {
+                    guard.by_hash.remove(&removed.secret_sha256);
+                }
+            } else {
+                return Err(ControlError::Api(ApiError::RateLimited));
+            }
+        }
         guard.by_hash.insert(secret_sha256, token_id.clone());
         guard.by_id.insert(
             token_id.clone(),
@@ -916,8 +1014,9 @@ impl AuthStore {
                 token_id: token_id.clone(),
                 secret_sha256,
                 scope,
+                created_at_ms: now,
                 expires_at_ms,
-                is_cookie_session,
+                channel,
             },
         );
         Ok(token_id)
@@ -936,7 +1035,10 @@ impl AuthStore {
                 token_id: t.token_id.clone(),
                 scope: t.scope,
                 expires_at_ms: t.expires_at_ms,
-                is_cookie_session: t.is_cookie_session,
+                is_cookie_session: matches!(
+                    t.channel,
+                    TokenChannel::V1Session | TokenChannel::QbtSidCookie
+                ),
             })
             .collect()
     }
@@ -997,13 +1099,37 @@ impl AuthStore {
     }
 
     /// $O(1)$ SHA-256 indexed + constant-time verified credential lookup for
-    /// `Authorization: Bearer ...` and/or `Cookie: bt_session=...`.
+    /// `Authorization: Bearer ...` and/or `Cookie: bt_session=...` on `/api/v1/*`.
+    ///
+    /// Strictly rejects `/api/v2` `SID=` cookies and rejects non-cookie bearer tokens presented
+    /// inside `Cookie: bt_session=`.
     pub fn authenticate_secret(
         &self,
         bearer: Option<&str>,
         session_cookie: Option<&str>,
     ) -> Result<AuthContext, ControlError> {
-        let (candidate, via_cookie) = match (bearer, session_cookie) {
+        self.authenticate_secret_inner(bearer, session_cookie, false)
+    }
+
+    /// $O(1)$ SHA-256 indexed + constant-time verified credential lookup for `/api/v2/*`
+    /// (`Authorization: Bearer ...` and/or `Cookie: SID=...`).
+    ///
+    /// Strictly isolates `SID=` cookies from `/api/v1` `bt_session=` cookies and bearer tokens.
+    pub fn authenticate_qbt_secret(
+        &self,
+        bearer: Option<&str>,
+        qbt_sid: Option<&str>,
+    ) -> Result<AuthContext, ControlError> {
+        self.authenticate_secret_inner(bearer, qbt_sid, true)
+    }
+
+    fn authenticate_secret_inner(
+        &self,
+        bearer: Option<&str>,
+        cookie: Option<&str>,
+        is_qbt_endpoint: bool,
+    ) -> Result<AuthContext, ControlError> {
+        let (candidate, via_cookie) = match (bearer, cookie) {
             (Some(b), _) => (b, false),
             (None, Some(c)) => (c, true),
             (None, None) => return Err(ControlError::Api(ApiError::Unauthorized)),
@@ -1017,11 +1143,19 @@ impl AuthStore {
         let Some(tid) = guard.by_hash.get(&cand_sha).cloned() else {
             return Err(ControlError::Api(ApiError::Unauthorized));
         };
-        let Some((token_id, scope, expired, matches_ct)) = guard.by_id.get(&tid).map(|entry| {
-            let matches_ct = bool::from(entry.secret_sha256.ct_eq(&cand_sha));
-            let expired = entry.expires_at_ms.is_some_and(|exp| now_ms >= exp);
-            (entry.token_id.clone(), entry.scope, expired, matches_ct)
-        }) else {
+        let Some((token_id, scope, expired, matches_ct, channel)) =
+            guard.by_id.get(&tid).map(|entry| {
+                let matches_ct = bool::from(entry.secret_sha256.ct_eq(&cand_sha));
+                let expired = entry.expires_at_ms.is_some_and(|exp| now_ms >= exp);
+                (
+                    entry.token_id.clone(),
+                    entry.scope,
+                    expired,
+                    matches_ct,
+                    entry.channel,
+                )
+            })
+        else {
             guard.by_hash.remove(&cand_sha);
             return Err(ControlError::Api(ApiError::Unauthorized));
         };
@@ -1032,6 +1166,20 @@ impl AuthStore {
             if let Some(removed) = guard.by_id.remove(&token_id) {
                 guard.by_hash.remove(&removed.secret_sha256);
             }
+            return Err(ControlError::Api(ApiError::Unauthorized));
+        }
+        let channel_ok = match (is_qbt_endpoint, via_cookie, channel) {
+            // /api/v1 Bearer: accepts BearerOnly and V1Session, never QbtSidCookie.
+            (false, false, TokenChannel::BearerOnly | TokenChannel::V1Session) => true,
+            // /api/v1 Cookie (`bt_session=`): accepts ONLY V1Session.
+            (false, true, TokenChannel::V1Session) => true,
+            // /api/v2 Bearer: accepts BearerOnly and V1Session, never QbtSidCookie.
+            (true, false, TokenChannel::BearerOnly | TokenChannel::V1Session) => true,
+            // /api/v2 Cookie (`SID=`): accepts ONLY QbtSidCookie.
+            (true, true, TokenChannel::QbtSidCookie) => true,
+            _ => false,
+        };
+        if !channel_ok {
             return Err(ControlError::Api(ApiError::Unauthorized));
         }
         Ok(AuthContext {

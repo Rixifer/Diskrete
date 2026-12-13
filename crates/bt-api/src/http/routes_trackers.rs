@@ -295,7 +295,7 @@ pub(super) async fn handle_get_torrent_trackers<S: StreamIo>(
             status: tracker_status_label(s.status).to_owned(),
             error_class: s.error_class.as_str().to_owned(),
             fails: s.fails,
-            message: redact_tracker_url_passkey(&s.message),
+            message: bt_state::redact_sensitive(&s.message).replace("[REDACTED]", "<redacted>"),
             is_session_public_tracker: s.is_session_public_tracker,
         })
         .collect();

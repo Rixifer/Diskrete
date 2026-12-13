@@ -388,7 +388,11 @@ export class DesktopBridgeControlTransport implements ControlTransport {
     if (this.bridge.resolveStreamUrl) {
       const canonical = `/api/v1/torrents/${torrentId}/stream/${fileIndex}`;
       const bridged = this.bridge.resolveStreamUrl(torrentId, fileIndex, canonical);
-      return sanitizeStreamUrl(bridged, true);
+      const expectedOrigin =
+        typeof window !== "undefined" && window.location?.protocol === "https:"
+          ? window.location.origin
+          : undefined;
+      return sanitizeStreamUrl(bridged, true, expectedOrigin);
     }
     return `/api/v1/torrents/${torrentId}/stream/${fileIndex}`;
   }

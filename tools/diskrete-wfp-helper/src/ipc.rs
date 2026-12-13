@@ -122,30 +122,57 @@ mod platform {
     use std::ffi::OsStr;
     use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
     use std::os::windows::ffi::OsStrExt as _;
-    use std::os::windows::io::{FromRawHandle as _, OwnedHandle};
+    use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+    use std::time::{Duration, Instant};
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE,
-        INVALID_HANDLE_VALUE,
+        CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_IO_PENDING, ERROR_PIPE_BUSY,
+        ERROR_PIPE_CONNECTED, ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+        WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
+    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
     use windows_sys::Win32::Security::{
-        ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, AddAccessAllowedAce, CreateWellKnownSid,
+        ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, AddAccessAllowedAce, CreateWellKnownSid, EqualSid,
         GetLengthSid, GetTokenInformation, InitializeAcl, InitializeSecurityDescriptor, IsValidSid,
-        PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR,
-        SetSecurityDescriptorDacl, SetSecurityDescriptorOwner, TOKEN_QUERY, TOKEN_USER, TokenUser,
-        WinBuiltinAdministratorsSid, WinLocalSystemSid,
+        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+        SECURITY_DESCRIPTOR, SetSecurityDescriptorDacl, SetSecurityDescriptorOwner,
+        TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
+        WinAuthenticatedUserSid, WinBuiltinAdministratorsSid, WinLocalSystemSid,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE,
-        FILE_GENERIC_READ, FILE_GENERIC_WRITE, FlushFileBuffers, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+        FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile,
+        WriteFile,
     };
+    use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
     use windows_sys::Win32::System::Pipes::{
-        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
-        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
+        PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows_sys::Win32::System::Threading::{
+        CreateEventW, GetCurrentProcess, INFINITE, OpenProcess, OpenProcessToken,
+        PROCESS_QUERY_LIMITED_INFORMATION, ResetEvent, WaitForSingleObject,
+    };
 
     use super::{HelperRequest, HelperResponse, MAX_IPC_MESSAGE_BYTES, validate_pipe_name};
+
+    /// Per-client wall-clock deadline (`2 s`) on Named Pipe I/O so stalled clients cannot
+    /// starve `ClearPermit` or other control commands.
+    const PIPE_IO_TIMEOUT_MS: u32 = 2_000;
+    const WIN_FILE_WRITE_DATA: u32 = 0x0000_0002;
+    const WIN_SECURITY_ANONYMOUS: u32 = 0x0000_0000;
+    const WIN_SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum PipeSecurityPolicy {
+        /// Production elevated helper mode: pipe owner MUST be `LocalSystem` or `Administrators`
+        /// (never interactive `TokenUser`), unprivileged authenticated users get read/write access
+        /// without `FILE_CREATE_PIPE_INSTANCE` for read-only `Status`, and every mutating command
+        /// requires an elevated Administrator or `LocalSystem` client token.
+        PrivilegedHelper,
+        /// Test-only fallback for unelevated `cargo test` runs on developer machines.
+        SameUserTestOnly,
+    }
 
     struct OwnedWinHandle(HANDLE);
 
@@ -155,6 +182,20 @@ mod platform {
                 // SAFETY: `self.0` is an owned Win32 kernel handle.
                 unsafe {
                     let _ = CloseHandle(self.0);
+                }
+                self.0 = core::ptr::null_mut();
+            }
+        }
+    }
+
+    struct LocalAllocGuard(PSECURITY_DESCRIPTOR);
+
+    impl Drop for LocalAllocGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was allocated by `GetSecurityInfo` and freed with `LocalFree`.
+                unsafe {
+                    let _ = LocalFree(self.0);
                 }
                 self.0 = core::ptr::null_mut();
             }
@@ -173,14 +214,7 @@ mod platform {
         Ok(w)
     }
 
-    fn current_user_sid_buf() -> io::Result<Vec<u64>> {
-        let mut token: HANDLE = core::ptr::null_mut();
-        // SAFETY: `GetCurrentProcess()` returns a pseudo-handle; `token` is stack storage.
-        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let _tok_guard = OwnedWinHandle(token);
-
+    fn token_user_sid_buf(token: HANDLE) -> io::Result<Vec<u64>> {
         let mut needed: u32 = 0;
         // SAFETY: Query buffer size with null output pointer.
         let _ = unsafe {
@@ -213,6 +247,16 @@ mod platform {
         Ok(buf)
     }
 
+    fn current_user_sid_buf() -> io::Result<Vec<u64>> {
+        let mut token: HANDLE = core::ptr::null_mut();
+        // SAFETY: `GetCurrentProcess()` returns a pseudo-handle; `token` is stack storage.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let _tok_guard = OwnedWinHandle(token);
+        token_user_sid_buf(token)
+    }
+
     fn create_well_known_sid_buf(kind: i32) -> io::Result<Vec<u64>> {
         let mut size: u32 = 128;
         let mut buf = vec![0_u64; 16];
@@ -231,16 +275,128 @@ mod platform {
         Ok(buf)
     }
 
-    fn create_restricted_pipe_instance(pipe_name: &str) -> io::Result<OwnedWinHandle> {
+    fn is_token_elevated_or_system(token: HANDLE) -> io::Result<bool> {
+        let mut elev = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut ret_len: u32 = 0;
+        let elev_size = u32::try_from(core::mem::size_of::<TOKEN_ELEVATION>()).unwrap_or(4);
+        // SAFETY: `token` is a live `TOKEN_QUERY` handle and `elev` is writable stack storage.
+        if unsafe {
+            GetTokenInformation(
+                token,
+                TokenElevation,
+                (&raw mut elev).cast::<c_void>(),
+                elev_size,
+                &raw mut ret_len,
+            )
+        } != 0
+            && elev.TokenIsElevated != 0
+        {
+            return Ok(true);
+        }
+        let user_buf = token_user_sid_buf(token)?;
+        // SAFETY: `user_buf` holds an initialized `TOKEN_USER`.
+        let user_sid: PSID = unsafe { (*user_buf.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+        let system_buf = create_well_known_sid_buf(WinLocalSystemSid)?;
+        let system_sid: PSID = system_buf.as_ptr().cast_mut().cast::<c_void>();
+        // SAFETY: Both SIDs are valid and point into live stack/heap buffers.
+        Ok(unsafe { EqualSid(user_sid, system_sid) != 0 })
+    }
+
+    pub(super) fn is_current_process_elevated_impl() -> bool {
+        let mut token: HANDLE = core::ptr::null_mut();
+        // SAFETY: `GetCurrentProcess()` returns a pseudo-handle; `token` is stack storage.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) } == 0 {
+            return false;
+        }
+        let _tok_guard = OwnedWinHandle(token);
+        is_token_elevated_or_system(token).unwrap_or(false)
+    }
+
+    fn is_pipe_client_elevated_or_system(pipe: HANDLE) -> io::Result<bool> {
+        let mut client_pid: u32 = 0;
+        // SAFETY: `pipe` is a connected Named Pipe server handle and `client_pid` is stack storage.
+        if unsafe { GetNamedPipeClientProcessId(pipe, &raw mut client_pid) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: Opens the client process strictly with `PROCESS_QUERY_LIMITED_INFORMATION`.
+        let proc_h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, client_pid) };
+        if proc_h.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let proc_guard = OwnedWinHandle(proc_h);
+        let mut token: HANDLE = core::ptr::null_mut();
+        // SAFETY: `proc_guard.0` is an owned process handle; opens token strictly for `TOKEN_QUERY`.
+        if unsafe { OpenProcessToken(proc_guard.0, TOKEN_QUERY, &raw mut token) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let tok_guard = OwnedWinHandle(token);
+        is_token_elevated_or_system(tok_guard.0)
+    }
+
+    fn verify_pipe_owner_privileged(handle: HANDLE) -> io::Result<()> {
+        let mut owner_sid: PSID = core::ptr::null_mut();
+        let mut sd_out: PSECURITY_DESCRIPTOR = core::ptr::null_mut();
+        // SAFETY: `handle` is an open Named Pipe handle; `sd_out` is freed by `LocalAllocGuard`.
+        let rc = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_KERNEL_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &raw mut owner_sid,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                &raw mut sd_out,
+            )
+        };
+        let _sd_guard = LocalAllocGuard(sd_out);
+        if rc != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(i32::try_from(rc).unwrap_or(5)));
+        }
+        if owner_sid.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "WFP helper Named Pipe missing owner SID",
+            ));
+        }
+        // SAFETY: `owner_sid` points inside `sd_out`.
+        if unsafe { IsValidSid(owner_sid) } == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "WFP helper Named Pipe owner SID invalid",
+            ));
+        }
+        let system_buf = create_well_known_sid_buf(WinLocalSystemSid)?;
+        let admins_buf = create_well_known_sid_buf(WinBuiltinAdministratorsSid)?;
+        let system_sid: PSID = system_buf.as_ptr().cast_mut().cast::<c_void>();
+        let admins_sid: PSID = admins_buf.as_ptr().cast_mut().cast::<c_void>();
+        // SAFETY: All three SIDs are valid and live.
+        let privileged =
+            unsafe { EqualSid(owner_sid, system_sid) != 0 || EqualSid(owner_sid, admins_sid) != 0 };
+        if !privileged {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "WFP helper Named Pipe is not owned by LocalSystem or Administrators",
+            ));
+        }
+        Ok(())
+    }
+
+    fn create_restricted_pipe_instance(
+        pipe_name: &str,
+        policy: PipeSecurityPolicy,
+    ) -> io::Result<OwnedWinHandle> {
         let user_buf = current_user_sid_buf()?;
         // SAFETY: `user_buf` holds an initialized `TOKEN_USER` populated by `GetTokenInformation`.
-        let owner_sid: PSID = unsafe { (*user_buf.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+        let user_sid: PSID = unsafe { (*user_buf.as_ptr().cast::<TOKEN_USER>()).User.Sid };
         let admins_buf = create_well_known_sid_buf(WinBuiltinAdministratorsSid)?;
         let admins_sid: PSID = admins_buf.as_ptr().cast_mut().cast::<c_void>();
         let system_buf = create_well_known_sid_buf(WinLocalSystemSid)?;
         let system_sid: PSID = system_buf.as_ptr().cast_mut().cast::<c_void>();
+        let auth_buf = create_well_known_sid_buf(WinAuthenticatedUserSid)?;
+        let auth_sid: PSID = auth_buf.as_ptr().cast_mut().cast::<c_void>();
 
-        for sid in [owner_sid, admins_sid, system_sid] {
+        for sid in [user_sid, admins_sid, system_sid, auth_sid] {
             // SAFETY: Each `sid` points into its live buffer above.
             if unsafe { IsValidSid(sid) } == 0 {
                 return Err(io::Error::new(
@@ -250,14 +406,43 @@ mod platform {
             }
         }
 
-        // SAFETY: All three SIDs were validated by `IsValidSid`.
-        let total_sid_len = unsafe {
-            usize::try_from(GetLengthSid(owner_sid))
-                .unwrap_or(68)
-                .saturating_add(usize::try_from(GetLengthSid(admins_sid)).unwrap_or(68))
-                .saturating_add(usize::try_from(GetLengthSid(system_sid)).unwrap_or(68))
+        // SAFETY: `user_sid` and `system_sid` passed `IsValidSid`.
+        let running_as_system = unsafe { EqualSid(user_sid, system_sid) != 0 };
+        let owner_sid = match policy {
+            PipeSecurityPolicy::PrivilegedHelper => {
+                if running_as_system {
+                    system_sid
+                } else {
+                    admins_sid
+                }
+            }
+            PipeSecurityPolicy::SameUserTestOnly => user_sid,
         };
-        let ace_overhead = core::mem::size_of::<ACCESS_ALLOWED_ACE>().saturating_mul(3);
+
+        // Non-privileged authenticated users may only open for read-only Status polling (no
+        // FILE_CREATE_PIPE_INSTANCE, no WRITE_DAC, no WRITE_OWNER); server enforces elevation on
+        // every mutating command.
+        let status_reader_mask: u32 = FILE_GENERIC_READ | WIN_FILE_WRITE_DATA;
+        let aces: [(PSID, u32); 3] = match policy {
+            PipeSecurityPolicy::PrivilegedHelper => [
+                (system_sid, FILE_ALL_ACCESS),
+                (admins_sid, FILE_ALL_ACCESS),
+                (auth_sid, status_reader_mask),
+            ],
+            PipeSecurityPolicy::SameUserTestOnly => [
+                (user_sid, FILE_ALL_ACCESS),
+                (admins_sid, FILE_ALL_ACCESS),
+                (system_sid, FILE_ALL_ACCESS),
+            ],
+        };
+
+        let mut total_sid_len = 0_usize;
+        for (sid, _) in aces {
+            // SAFETY: Each `sid` passed `IsValidSid`.
+            total_sid_len = total_sid_len
+                .saturating_add(usize::try_from(unsafe { GetLengthSid(sid) }).unwrap_or(68));
+        }
+        let ace_overhead = core::mem::size_of::<ACCESS_ALLOWED_ACE>().saturating_mul(aces.len());
         let acl_bytes = core::mem::size_of::<ACL>()
             .saturating_add(ace_overhead)
             .saturating_add(total_sid_len)
@@ -271,9 +456,9 @@ mod platform {
         if unsafe { InitializeAcl(acl_ptr, acl_bytes_u32, ACL_REVISION) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        for sid in [owner_sid, admins_sid, system_sid] {
+        for (sid, mask) in aces {
             // SAFETY: `acl_ptr` is initialized and `sid` is a valid SID.
-            if unsafe { AddAccessAllowedAce(acl_ptr, ACL_REVISION, FILE_ALL_ACCESS, sid) } == 0 {
+            if unsafe { AddAccessAllowedAce(acl_ptr, ACL_REVISION, mask, sid) } == 0 {
                 return Err(io::Error::last_os_error());
             }
         }
@@ -304,12 +489,12 @@ mod platform {
         let handle = unsafe {
             CreateNamedPipeW(
                 pipe_w.as_ptr(),
-                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 1,
                 u32::try_from(MAX_IPC_MESSAGE_BYTES).unwrap_or(16_384),
                 u32::try_from(MAX_IPC_MESSAGE_BYTES).unwrap_or(16_384),
-                0,
+                PIPE_IO_TIMEOUT_MS,
                 &raw const sa,
             )
         };
@@ -319,68 +504,219 @@ mod platform {
         Ok(OwnedWinHandle(handle))
     }
 
-    pub(super) fn serve_named_pipe_impl<F>(pipe_name: &str, mut handler: F) -> io::Result<()>
+    fn wait_overlapped(pipe: HANDLE, ov: &mut OVERLAPPED, timeout_ms: u32) -> io::Result<u32> {
+        let mut transferred: u32 = 0;
+        // SAFETY: `ov.hEvent` is a valid manual-reset event created by `CreateEventW`.
+        let wait_rc = unsafe { WaitForSingleObject(ov.hEvent, timeout_ms) };
+        if wait_rc == WAIT_OBJECT_0 {
+            // SAFETY: `pipe` and `ov` remain valid until `GetOverlappedResult` completes.
+            if unsafe { GetOverlappedResult(pipe, ov, &raw mut transferred, 0) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            return Ok(transferred);
+        }
+        if wait_rc == WAIT_TIMEOUT {
+            // SAFETY: Cancel the pending overlapped op and wait for completion BEFORE returning
+            // so the kernel never writes to caller stack buffers after this function returns.
+            unsafe {
+                let _ = CancelIoEx(pipe, ov);
+                let _ = WaitForSingleObject(ov.hEvent, INFINITE);
+                let _ = GetOverlappedResult(pipe, ov, &raw mut transferred, 0);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "WFP helper Named Pipe I/O timed out",
+            ));
+        }
+        // SAFETY: Unexpected wait failure; ensure pending I/O is cancelled before unwinding.
+        unsafe {
+            let _ = CancelIoEx(pipe, ov);
+            let _ = WaitForSingleObject(ov.hEvent, INFINITE);
+        }
+        Err(io::Error::last_os_error())
+    }
+
+    fn connect_pipe_overlapped(pipe: HANDLE, event: HANDLE) -> io::Result<()> {
+        // SAFETY: `event` is a valid manual-reset Win32 event.
+        if unsafe { ResetEvent(event) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `OVERLAPPED` is a plain C struct zero-initialized before setting `hEvent`.
+        let mut ov: OVERLAPPED = unsafe { core::mem::zeroed() };
+        ov.hEvent = event;
+        // SAFETY: `pipe` is an overlapped server Named Pipe and `ov` stays live until completion.
+        let ok = unsafe { ConnectNamedPipe(pipe, &raw mut ov) };
+        if ok != 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        let raw = err.raw_os_error();
+        if raw == Some(i32::try_from(ERROR_PIPE_CONNECTED).unwrap_or(535)) {
+            return Ok(());
+        }
+        if raw == Some(i32::try_from(ERROR_IO_PENDING).unwrap_or(997)) {
+            let _ = wait_overlapped(pipe, &mut ov, INFINITE)?;
+            return Ok(());
+        }
+        Err(err)
+    }
+
+    fn read_pipe_overlapped_timeout(
+        pipe: HANDLE,
+        event: HANDLE,
+        buf: &mut [u8],
+        timeout_ms: u32,
+    ) -> io::Result<usize> {
+        if timeout_ms == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "WFP helper Named Pipe read deadline exceeded",
+            ));
+        }
+        // SAFETY: `event` is a valid manual-reset Win32 event.
+        if unsafe { ResetEvent(event) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `OVERLAPPED` is a plain C struct zero-initialized before setting `hEvent`.
+        let mut ov: OVERLAPPED = unsafe { core::mem::zeroed() };
+        ov.hEvent = event;
+        let mut read_n: u32 = 0;
+        let cap = u32::try_from(buf.len()).unwrap_or(1);
+        // SAFETY: `pipe` is an overlapped handle and `buf` / `ov` stay live across `wait_overlapped`.
+        let ok = unsafe { ReadFile(pipe, buf.as_mut_ptr(), cap, &raw mut read_n, &raw mut ov) };
+        if ok != 0 {
+            return Ok(usize::try_from(read_n).unwrap_or(0));
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(i32::try_from(ERROR_IO_PENDING).unwrap_or(997)) {
+            let n = wait_overlapped(pipe, &mut ov, timeout_ms)?;
+            return Ok(usize::try_from(n).unwrap_or(0));
+        }
+        Err(err)
+    }
+
+    fn write_pipe_overlapped_timeout(
+        pipe: HANDLE,
+        event: HANDLE,
+        data: &[u8],
+        timeout_ms: u32,
+    ) -> io::Result<()> {
+        let mut offset = 0_usize;
+        while offset < data.len() {
+            let Some(chunk) = data.get(offset..) else {
+                break;
+            };
+            if timeout_ms == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "WFP helper Named Pipe write deadline exceeded",
+                ));
+            }
+            // SAFETY: `event` is a valid manual-reset Win32 event.
+            if unsafe { ResetEvent(event) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: `OVERLAPPED` is a plain C struct zero-initialized before setting `hEvent`.
+            let mut ov: OVERLAPPED = unsafe { core::mem::zeroed() };
+            ov.hEvent = event;
+            let mut written: u32 = 0;
+            let len_u32 = u32::try_from(chunk.len()).unwrap_or(0);
+            // SAFETY: `pipe` is overlapped and `chunk` / `ov` remain live across `wait_overlapped`.
+            let ok =
+                unsafe { WriteFile(pipe, chunk.as_ptr(), len_u32, &raw mut written, &raw mut ov) };
+            let n = if ok != 0 {
+                usize::try_from(written).unwrap_or(0)
+            } else {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(i32::try_from(ERROR_IO_PENDING).unwrap_or(997)) {
+                    usize::try_from(wait_overlapped(pipe, &mut ov, timeout_ms)?).unwrap_or(0)
+                } else {
+                    return Err(err);
+                }
+            };
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "WFP helper Named Pipe wrote zero bytes",
+                ));
+            }
+            offset = offset.saturating_add(n);
+        }
+        Ok(())
+    }
+
+    fn remaining_timeout_ms(started: Instant) -> u32 {
+        let budget = Duration::from_millis(u64::from(PIPE_IO_TIMEOUT_MS));
+        let rem = budget.saturating_sub(started.elapsed());
+        u32::try_from(rem.as_millis()).unwrap_or(u32::MAX)
+    }
+
+    pub(super) fn serve_named_pipe_impl<F>(
+        pipe_name: &str,
+        policy: PipeSecurityPolicy,
+        mut handler: F,
+    ) -> io::Result<()>
     where
         F: FnMut(HelperRequest) -> (HelperResponse, bool),
     {
         let clean = validate_pipe_name(pipe_name)?;
-        let pipe = create_restricted_pipe_instance(clean)?;
-        loop {
-            // SAFETY: `pipe.0` is an owned server Named Pipe handle.
-            let connected = unsafe { ConnectNamedPipe(pipe.0, core::ptr::null_mut()) };
-            if connected == 0 {
-                let err = io::Error::last_os_error();
-                if err.raw_os_error() != Some(i32::try_from(ERROR_PIPE_CONNECTED).unwrap_or(535)) {
-                    return Err(err);
-                }
-            }
+        let pipe = create_restricted_pipe_instance(clean, policy)?;
+        // SAFETY: Creates a private manual-reset Win32 event closed by `OwnedWinHandle`.
+        let ev_raw = unsafe { CreateEventW(core::ptr::null(), 1, 0, core::ptr::null()) };
+        if ev_raw.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let event = OwnedWinHandle(ev_raw);
 
+        loop {
+            connect_pipe_overlapped(pipe.0, event.0)?;
+
+            let client_elevated = match policy {
+                PipeSecurityPolicy::PrivilegedHelper => {
+                    is_pipe_client_elevated_or_system(pipe.0).unwrap_or(false)
+                }
+                PipeSecurityPolicy::SameUserTestOnly => true,
+            };
+
+            let started = Instant::now();
             let mut should_exit = false;
-            let mut flush_before_disconnect = false;
+            let mut wait_client_close = false;
             let mut line_buf = Vec::with_capacity(512);
             let mut byte = [0_u8; 1];
+
             loop {
-                let mut read_n: u32 = 0;
-                // SAFETY: `pipe.0` is a connected pipe handle and `byte` is 1 writable stack byte.
-                let ok = unsafe {
-                    windows_sys::Win32::Storage::FileSystem::ReadFile(
-                        pipe.0,
-                        byte.as_mut_ptr(),
-                        1,
-                        &raw mut read_n,
-                        core::ptr::null_mut(),
-                    )
+                let rem_ms = remaining_timeout_ms(started);
+                let read_n = match read_pipe_overlapped_timeout(pipe.0, event.0, &mut byte, rem_ms)
+                {
+                    Ok(n) if n > 0 => n,
+                    _ => break,
                 };
-                if ok == 0 || read_n == 0 {
-                    break;
-                }
+                let _ = read_n;
                 if byte[0] == b'\n' {
                     let resp = match HelperRequest::parse_bounded_line(&line_buf) {
                         Ok(req) => {
-                            let (r, exit_now) = handler(req);
-                            should_exit = exit_now;
-                            r
+                            if !client_elevated && !matches!(req, HelperRequest::Status) {
+                                HelperResponse::err(
+                                    "permission denied: elevated Administrator or LocalSystem client required",
+                                )
+                            } else {
+                                let (r, exit_now) = handler(req);
+                                should_exit = exit_now;
+                                r
+                            }
                         }
                         Err(e) => HelperResponse::err(e.to_string()),
                     };
                     line_buf.clear();
                     if let Ok(mut wire) = serde_json::to_vec(&resp) {
                         wire.push(b'\n');
-                        let mut written: u32 = 0;
-                        let len_u32 = u32::try_from(wire.len()).unwrap_or(0);
-                        // SAFETY: `wire` contains `len_u32` readable bytes and `pipe.0` is connected.
-                        let _ = unsafe {
-                            windows_sys::Win32::Storage::FileSystem::WriteFile(
-                                pipe.0,
-                                wire.as_ptr(),
-                                len_u32,
-                                &raw mut written,
-                                core::ptr::null_mut(),
-                            )
-                        };
+                        let w_ms = remaining_timeout_ms(started);
+                        if write_pipe_overlapped_timeout(pipe.0, event.0, &wire, w_ms).is_err() {
+                            break;
+                        }
                     }
-                    if should_exit {
-                        flush_before_disconnect = true;
+                    if should_exit || !client_elevated {
+                        wait_client_close = true;
                         break;
                     }
                 } else if line_buf.len() < MAX_IPC_MESSAGE_BYTES {
@@ -390,30 +726,20 @@ mod platform {
                     line_buf.clear();
                     if let Ok(mut wire) = serde_json::to_vec(&resp) {
                         wire.push(b'\n');
-                        let mut written: u32 = 0;
-                        let len_u32 = u32::try_from(wire.len()).unwrap_or(0);
-                        // SAFETY: `wire` contains `len_u32` readable bytes and `pipe.0` is connected.
-                        let _ = unsafe {
-                            windows_sys::Win32::Storage::FileSystem::WriteFile(
-                                pipe.0,
-                                wire.as_ptr(),
-                                len_u32,
-                                &raw mut written,
-                                core::ptr::null_mut(),
-                            )
-                        };
+                        let w_ms = remaining_timeout_ms(started);
+                        let _ = write_pipe_overlapped_timeout(pipe.0, event.0, &wire, w_ms);
                     }
-                    flush_before_disconnect = true;
+                    wait_client_close = true;
                     break;
                 }
             }
 
-            if flush_before_disconnect {
-                // SAFETY: `pipe.0` is an open server Named Pipe handle; drain unread reply bytes
-                // before disconnecting so the client does not see ERROR_PIPE_NOT_CONNECTED (233).
-                unsafe {
-                    let _ = FlushFileBuffers(pipe.0);
-                }
+            if wait_client_close {
+                // Give a well-behaved client up to 500 ms (bounded by the 2 s client deadline) to
+                // drain the reply and close its handle without calling blocking `FlushFileBuffers`.
+                let mut drain = [0_u8; 64];
+                let drain_ms = remaining_timeout_ms(started).min(500);
+                let _ = read_pipe_overlapped_timeout(pipe.0, event.0, &mut drain, drain_ms);
             }
 
             // SAFETY: Disconnect client cleanly before awaiting the next connection or exiting.
@@ -429,21 +755,24 @@ mod platform {
 
     pub(super) fn send_pipe_request_impl(
         pipe_name: &str,
+        policy: PipeSecurityPolicy,
         req: &HelperRequest,
     ) -> io::Result<HelperResponse> {
         let clean = validate_pipe_name(pipe_name)?;
         let pipe_w = to_wide_nul(clean)?;
         let mut handle = INVALID_HANDLE_VALUE;
-        for attempt in 0..40_u32 {
-            // SAFETY: `pipe_w` is NUL-terminated UTF-16; opens client handle to existing Named Pipe.
+        for attempt in 0..120_u32 {
+            // SAFETY: `pipe_w` is NUL-terminated UTF-16; requests `FILE_GENERIC_READ | FILE_WRITE_DATA`
+            // (omitting `FILE_CREATE_PIPE_INSTANCE`) and `SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS`
+            // to block named-pipe impersonation.
             handle = unsafe {
                 CreateFileW(
                     pipe_w.as_ptr(),
-                    FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+                    FILE_GENERIC_READ | WIN_FILE_WRITE_DATA,
                     0,
                     core::ptr::null(),
                     OPEN_EXISTING,
-                    FILE_ATTRIBUTE_NORMAL,
+                    FILE_ATTRIBUTE_NORMAL | WIN_SECURITY_SQOS_PRESENT | WIN_SECURITY_ANONYMOUS,
                     core::ptr::null_mut(),
                 )
             };
@@ -452,9 +781,9 @@ mod platform {
             }
             let err = io::Error::last_os_error();
             if err.raw_os_error() == Some(i32::try_from(ERROR_PIPE_BUSY).unwrap_or(231))
-                && attempt < 39
+                && attempt < 119
             {
-                std::thread::sleep(std::time::Duration::from_millis(5));
+                std::thread::sleep(std::time::Duration::from_millis(25));
                 continue;
             }
             return Err(err);
@@ -464,6 +793,9 @@ mod platform {
         }
         // SAFETY: `handle` is an owned Win32 file/pipe handle returned by `CreateFileW`.
         let owned = unsafe { OwnedHandle::from_raw_handle(handle) };
+        if matches!(policy, PipeSecurityPolicy::PrivilegedHelper) {
+            verify_pipe_owner_privileged(owned.as_raw_handle())?;
+        }
         let mut file = std::fs::File::from(owned);
 
         let mut payload = serde_json::to_vec(req)
@@ -487,14 +819,31 @@ mod platform {
     }
 }
 
-/// Runs the DACL-protected Windows Named Pipe IPC loop until `UninstallPersistentBlock` or error.
+/// Returns `true` when the calling process holds an elevated Administrator or `LocalSystem` token.
+#[must_use]
+pub fn is_current_process_elevated() -> bool {
+    #[cfg(windows)]
+    {
+        platform::is_current_process_elevated_impl()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Runs the privileged, DACL-protected Windows Named Pipe IPC loop until `UninstallPersistentBlock` or error.
 pub fn serve_named_pipe<F>(pipe_name: &str, handler: F) -> io::Result<()>
 where
     F: FnMut(HelperRequest) -> (HelperResponse, bool),
 {
     #[cfg(windows)]
     {
-        platform::serve_named_pipe_impl(pipe_name, handler)
+        platform::serve_named_pipe_impl(
+            pipe_name,
+            platform::PipeSecurityPolicy::PrivilegedHelper,
+            handler,
+        )
     }
     #[cfg(not(windows))]
     {
@@ -506,11 +855,61 @@ where
     }
 }
 
-/// Sends a single bounded JSON request to a running `diskrete-wfp-helper` Named Pipe server.
+/// Sends a single bounded JSON request to a privileged `diskrete-wfp-helper` Named Pipe server.
 pub fn send_pipe_request(pipe_name: &str, req: &HelperRequest) -> io::Result<HelperResponse> {
     #[cfg(windows)]
     {
-        platform::send_pipe_request_impl(pipe_name, req)
+        platform::send_pipe_request_impl(
+            pipe_name,
+            platform::PipeSecurityPolicy::PrivilegedHelper,
+            req,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (pipe_name, req);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Windows Named Pipe IPC client is only available on Windows",
+        ))
+    }
+}
+
+#[doc(hidden)]
+pub fn serve_named_pipe_same_user_for_tests<F>(pipe_name: &str, handler: F) -> io::Result<()>
+where
+    F: FnMut(HelperRequest) -> (HelperResponse, bool),
+{
+    #[cfg(windows)]
+    {
+        platform::serve_named_pipe_impl(
+            pipe_name,
+            platform::PipeSecurityPolicy::SameUserTestOnly,
+            handler,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (pipe_name, handler);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Windows Named Pipe IPC server is only available on Windows",
+        ))
+    }
+}
+
+#[doc(hidden)]
+pub fn send_pipe_request_same_user_for_tests(
+    pipe_name: &str,
+    req: &HelperRequest,
+) -> io::Result<HelperResponse> {
+    #[cfg(windows)]
+    {
+        platform::send_pipe_request_impl(
+            pipe_name,
+            platform::PipeSecurityPolicy::SameUserTestOnly,
+            req,
+        )
     }
     #[cfg(not(windows))]
     {

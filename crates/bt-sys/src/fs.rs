@@ -817,12 +817,15 @@ pub fn open_confined_file_unix(
             } else {
                 libc::O_RDONLY
             };
-            let create_flags = create_access
+            let mut create_flags = create_access
                 | libc::O_NOFOLLOW
                 | libc::O_CLOEXEC
                 | libc::O_NONBLOCK
                 | libc::O_CREAT
                 | libc::O_EXCL;
+            if opts.append {
+                create_flags |= libc::O_APPEND;
+            }
             // SAFETY: `dir_fd` is a valid directory fd and `c_file` is NUL-terminated.
             let fd =
                 unsafe { libc::openat(dir_fd.as_raw_fd(), c_file.as_ptr(), create_flags, 0o666) };
@@ -1353,10 +1356,9 @@ pub fn open_confined_file_windows(
 
     if let Err(err) = verify_opened_handle_confined_inner(&file, canon_root, opts.mutates(), false)
     {
-        if created {
-            // Re-open with DELETE permission only if needed, or attempt best-effort cleanup.
-            let _ = std::fs::remove_file(&target_path);
-        }
+        // Never call path-based `remove_file(&target_path)` after a confinement failure: if a
+        // symlink/junction race redirected the path, unlinking by path could delete an external target.
+        let _ = created;
         return Err(err);
     }
 
@@ -1900,27 +1902,60 @@ pub fn ensure_owner_only_dir(dir: &Path) -> std::io::Result<()> {
 
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
-        match std::fs::symlink_metadata(dir) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_dir() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        format!("state directory is invalid or a symlink: {}", dir.display()),
-                    ));
-                }
-                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-                Ok(())
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+        use std::os::unix::fs::DirBuilderExt as _;
+        use std::os::unix::io::{AsRawFd as _, FromRawFd as _, OwnedFd};
+        if let Err(err) = std::fs::symlink_metadata(dir) {
+            if err.kind() == std::io::ErrorKind::NotFound {
                 let mut builder = std::fs::DirBuilder::new();
                 builder.recursive(true).mode(0o700);
                 builder.create(dir)?;
-                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-                Ok(())
+            } else {
+                return Err(err);
             }
-            Err(err) => Err(err),
         }
+        let c_dir = os_str_to_cstring(dir.as_os_str())?;
+        // SAFETY: `c_dir` is a valid NUL-terminated path; `O_DIRECTORY | O_NOFOLLOW` opens only a
+        // real directory handle so `fstat`/`fchmod` below cannot be redirected by a symlink race.
+        let raw_fd = unsafe {
+            libc::open(
+                c_dir.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw_fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `raw_fd` is a newly opened directory descriptor owned exclusively here.
+        let dir_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        // SAFETY: `libc::stat` is a plain C struct zero-initialized before `fstat`.
+        let mut st: libc::stat = unsafe { core::mem::zeroed() };
+        // SAFETY: `dir_fd` is a live fd and `st` is writable stack storage.
+        if unsafe { libc::fstat(dir_fd.as_raw_fd(), &raw mut st) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("state directory is not a directory: {}", dir.display()),
+            ));
+        }
+        // SAFETY: `geteuid()` takes no pointers and returns the calling process's effective UID.
+        let our_uid = unsafe { libc::geteuid() };
+        if st.st_uid != our_uid {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "state directory uid {} != current euid {our_uid}: {}",
+                    st.st_uid,
+                    dir.display()
+                ),
+            ));
+        }
+        // SAFETY: `dir_fd` is a verified owner-owned directory descriptor.
+        if unsafe { libc::fchmod(dir_fd.as_raw_fd(), 0o700) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     #[cfg(windows)]
@@ -1979,8 +2014,17 @@ pub fn restrict_owner_only_file_0600(path: &Path) -> std::io::Result<()> {
         }
         let file = std::fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
             .open(path)?;
+        let fmeta = file.metadata()?;
+        // SAFETY: `geteuid()` takes no pointers and returns the calling process's effective UID.
+        let our_uid = unsafe { libc::geteuid() };
+        if !fmeta.is_file() || fmeta.nlink() > 1 || fmeta.uid() != our_uid {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing non-regular, hardlinked, or foreign-owned secret/state file",
+            ));
+        }
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         Ok(())
     }
@@ -2075,26 +2119,28 @@ pub fn open_owner_only_file_0600(
 
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
         // Deliberately no `.truncate(..)`: `O_TRUNC` would destroy the content before the
         // regular-file / hard-link checks below can refuse the open.
         let mut opts = std::fs::OpenOptions::new();
         opts.read(true)
             .write(write)
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
         if write {
             opts.create(true);
         }
         let file = opts.open(path)?;
         let meta = file.metadata()?;
-        if !meta.is_file() || meta.nlink() > 1 {
+        // SAFETY: `geteuid()` takes no pointers and returns the calling process's effective UID.
+        let our_uid = unsafe { libc::geteuid() };
+        if !meta.is_file() || meta.nlink() > 1 || meta.uid() != our_uid {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
-                "opened file is non-regular or hardlinked",
+                "opened file is non-regular, hardlinked, or not owned by current user",
             ));
         }
-        restrict_owner_only_file_0600(path)?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         if truncate {
             file.set_len(0)?;
         }
@@ -2136,10 +2182,10 @@ pub fn open_owner_only_file_0600(
                 "opened handle is a reparse point or directory",
             ));
         }
-        if write && info.nNumberOfLinks > 1 {
+        if info.nNumberOfLinks > 1 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
-                "refusing hardlinked secret/state file for write (nNumberOfLinks > 1)",
+                "refusing hardlinked secret/state file (nNumberOfLinks > 1)",
             ));
         }
         restrict_owner_only_file_0600(path)?;
@@ -2172,7 +2218,15 @@ pub fn verify_owner_only_path_acl(path: &Path) -> std::io::Result<()> {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        // SAFETY: `geteuid()` takes no pointers and returns the calling process's effective UID.
+        let our_uid = unsafe { libc::geteuid() };
+        if meta.uid() != our_uid {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("path uid {} != current euid {our_uid}", meta.uid()),
+            ));
+        }
         let mode = meta.permissions().mode();
         if (mode & 0o077) != 0 {
             return Err(std::io::Error::new(
@@ -2471,6 +2525,12 @@ mod win_owner_acl {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "path file/directory type mismatch",
+            ));
+        }
+        if !is_dir && info.nNumberOfLinks > 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing to modify ACL on hardlinked file (nNumberOfLinks > 1)",
             ));
         }
 
@@ -3082,19 +3142,53 @@ pub fn reveal_in_file_manager(canonical_path: &Path) -> std::io::Result<()> {
 
     #[cfg(windows)]
     {
+        use std::os::windows::ffi::OsStringExt as _;
         use std::os::windows::process::CommandExt as _;
+        use windows_sys::Win32::System::Com::CoTaskMemFree;
+        use windows_sys::Win32::UI::Shell::{FOLDERID_Windows, SHGetKnownFolderPath};
+
         let clean = sanitize_windows_reveal_path(canonical_path, is_file)?;
+        let mut pwstr: *mut u16 = core::ptr::null_mut();
+        // SAFETY: `FOLDERID_Windows` is a static valid `KNOWNFOLDERID`; `pwstr` receives an
+        // allocated NUL-terminated UTF-16 buffer freed unconditionally via `CoTaskMemFree`.
+        let hr = unsafe {
+            SHGetKnownFolderPath(&FOLDERID_Windows, 0, core::ptr::null_mut(), &raw mut pwstr)
+        };
+        if hr != 0 || pwstr.is_null() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "failed to resolve Windows system directory for explorer.exe",
+            ));
+        }
+        let win_dir = {
+            let mut len = 0_usize;
+            // SAFETY: `pwstr` is a valid NUL-terminated UTF-16 string allocated by `SHGetKnownFolderPath`.
+            unsafe {
+                while *pwstr.add(len) != 0 {
+                    len = len.saturating_add(1);
+                }
+                let slice = core::slice::from_raw_parts(pwstr, len);
+                let out = PathBuf::from(std::ffi::OsString::from_wide(slice));
+                CoTaskMemFree(pwstr.cast());
+                out
+            }
+        };
+        let explorer = win_dir.join("explorer.exe");
+        if !explorer.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "resolved Windows explorer.exe does not exist",
+            ));
+        }
         if is_file {
             // `explorer.exe` expects `/select,"<path>"` as an intact argument without extra
             // C-runtime backslash escaping breaking the quoted path.
             let raw_arg = format!("/select,\"{clean}\"");
-            let _child = std::process::Command::new("explorer.exe")
+            let _child = std::process::Command::new(&explorer)
                 .raw_arg(raw_arg)
                 .spawn()?;
         } else {
-            let _child = std::process::Command::new("explorer.exe")
-                .arg(&clean)
-                .spawn()?;
+            let _child = std::process::Command::new(&explorer).arg(&clean).spawn()?;
         }
         Ok(())
     }
@@ -3189,6 +3283,8 @@ fn sanitize_windows_inno_dir(dir: &Path) -> std::io::Result<String> {
 
 #[cfg(target_os = "linux")]
 fn validate_linux_appimage_target(raw_path: &Path) -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
     let raw = raw_path.to_str().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -3209,11 +3305,40 @@ fn validate_linux_appimage_target(raw_path: &Path) -> std::io::Result<PathBuf> {
             "APPIMAGE path must be an absolute path without traversal or control characters",
         ));
     }
+
+    // Walk every ancestor component from `/` downward and reject any symlink in the path chain.
+    let mut prefix = PathBuf::new();
+    for comp in raw_path.components() {
+        prefix.push(comp);
+        if prefix == Path::new("/") {
+            continue;
+        }
+        let anc_meta = std::fs::symlink_metadata(&prefix)?;
+        if anc_meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "APPIMAGE path contains symlink component: {}",
+                    prefix.display()
+                ),
+            ));
+        }
+    }
+
+    // SAFETY: `geteuid()` takes no pointers and returns the calling process's effective UID.
+    let our_uid = unsafe { libc::geteuid() };
+
     let meta = std::fs::symlink_metadata(raw_path)?;
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "APPIMAGE target must be a regular non-symlink file",
+        ));
+    }
+    if meta.uid() != our_uid || (meta.permissions().mode() & 0o022) != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "APPIMAGE target must be owned by the current user and not group/world-writable",
         ));
     }
     let Some(parent) = raw_path.parent() else {
@@ -3227,6 +3352,12 @@ fn validate_linux_appimage_target(raw_path: &Path) -> std::io::Result<PathBuf> {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "APPIMAGE parent must be a real directory",
+        ));
+    }
+    if parent_meta.uid() != our_uid || (parent_meta.permissions().mode() & 0o022) != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "APPIMAGE parent directory must be owned by the current user and not group/world-writable",
         ));
     }
     Ok(raw_path.to_path_buf())
@@ -3305,11 +3436,158 @@ impl Drop for TempFileCleanupGuard {
     }
 }
 
-/// Applies an already-verified update artifact in place and spawns the updated app without a shell.
-pub fn apply_verified_in_place_update(
+/// Streaming cryptographic digest verifier supplied by callers to bind an in-place update's
+/// exact file bytes to its signed manifest SHA-256 across the open OS handle.
+pub trait UpdateDigestVerifier {
+    /// Feeds the next verified byte chunk read from the pinned update file handle.
+    fn update(&mut self, chunk: &[u8]);
+    /// Finalizes the digest and returns `Ok(())` only if it matches the signed manifest digest.
+    fn verify(self) -> std::io::Result<()>;
+}
+
+/// Pre-shutdown staged update handle created by [`stage_verified_in_place_update`].
+///
+/// On Linux, holds the verified CSPRNG `0700` temp file in the validated AppImage directory (with
+/// automatic cleanup on drop unless committed). On Windows, holds the validated installer path so
+/// [`commit_staged_in_place_update`] opens it with `FILE_SHARE_READ`-only sharing and verifies its
+/// SHA-256 over the pinned handle across `CreateProcessW`.
+pub struct StagedInPlaceUpdate {
+    #[cfg(target_os = "linux")]
+    temp_path: PathBuf,
+    #[cfg(target_os = "linux")]
+    target_path: PathBuf,
+    #[cfg(target_os = "linux")]
+    cleanup_guard: TempFileCleanupGuard,
+    #[cfg(not(target_os = "linux"))]
+    artifact_path: PathBuf,
+}
+
+#[cfg(windows)]
+fn open_windows_pinned_readonly_installer(
+    artifact: &Path,
+    expected_size_bytes: u64,
+    mut verifier: impl UpdateDigestVerifier,
+) -> std::io::Result<(File, String)> {
+    use std::io::Read as _;
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::os::windows::fs::MetadataExt as _;
+    use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+        FILE_SHARE_READ, GetFileInformationByHandle, OPEN_EXISTING,
+    };
+
+    let art_meta = std::fs::symlink_metadata(artifact)?;
+    if art_meta.file_type().is_symlink()
+        || !art_meta.is_file()
+        || (art_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "verified update artifact must be a regular non-reparse file",
+        ));
+    }
+    let clean_exe = sanitize_windows_reveal_path(artifact, true)?;
+    if clean_exe.bytes().any(|b| b == b'%') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "installer path contains '%' expansion characters",
+        ));
+    }
+    if !clean_exe.to_ascii_lowercase().ends_with(".exe") {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Windows in-place update artifact must be an .exe installer",
+        ));
+    }
+
+    let mut wide: Vec<u16> = OsStr::new(&clean_exe).encode_wide().collect();
+    if wide.contains(&0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "installer path contains interior NUL",
+        ));
+    }
+    wide.push(0);
+
+    // Open strictly with `FILE_SHARE_READ` (denying `FILE_SHARE_WRITE | FILE_SHARE_DELETE`) so no
+    // other process can modify, replace, or unlink the installer between SHA-256 verification and
+    // `Command::spawn()` mapping the executable image.
+    // SAFETY: `wide` is NUL-terminated UTF-16 naming a validated regular file path.
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_GENERIC_READ,
+            FILE_SHARE_READ,
+            core::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            core::ptr::null_mut(),
+        )
+    };
+    if raw == INVALID_HANDLE_VALUE || raw.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `raw` is a newly opened owned Win32 handle.
+    let owned = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let mut file = File::from(owned);
+
+    // SAFETY: `BY_HANDLE_FILE_INFORMATION` is a plain Win32 struct zeroed before kernel fill.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { core::mem::zeroed() };
+    // SAFETY: `file.as_raw_handle()` is live and `info` is writable stack storage.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "opened Windows installer handle is a reparse point or directory",
+        ));
+    }
+    if info.nNumberOfLinks > 1 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing hardlinked Windows update installer (nNumberOfLinks > 1)",
+        ));
+    }
+
+    let mut buf = [0_u8; 64 * 1024];
+    let mut total = 0_u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        if let Some(slice) = buf.get(..n) {
+            verifier.update(slice);
+            total = total.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        }
+    }
+    if total != expected_size_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "pinned update installer size mismatch: expected {expected_size_bytes}, got {total}"
+            ),
+        ));
+    }
+    verifier.verify()?;
+    Ok((file, clean_exe))
+}
+
+/// Stages and stream-verifies an in-place update **before** daemon shutdown.
+///
+/// On Linux, copies `verified_artifact` into a CSPRNG `0700` temp file in the validated AppImage
+/// parent directory while computing and checking the exact byte size and cryptographic digest, so
+/// any verification or I/O failure aborts cleanly while the daemon and UI are still running.
+pub fn stage_verified_in_place_update(
     verified_artifact: &Path,
     target: &InPlaceUpdateTarget,
-) -> std::io::Result<()> {
+    expected_size_bytes: u64,
+    verifier: impl UpdateDigestVerifier,
+) -> std::io::Result<StagedInPlaceUpdate> {
     let art_meta = std::fs::symlink_metadata(verified_artifact)?;
     if art_meta.file_type().is_symlink() || !art_meta.is_file() {
         return Err(std::io::Error::new(
@@ -3318,47 +3596,11 @@ pub fn apply_verified_in_place_update(
         ));
     }
 
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        use std::process::Stdio;
-
-        let InPlaceUpdateTarget::WindowsInnoInstallDir(install_dir) = target;
-        let clean_exe = sanitize_windows_reveal_path(verified_artifact, true)?;
-        if clean_exe.bytes().any(|b| b == b'%') {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "installer path contains '%' expansion characters",
-            ));
-        }
-        if !clean_exe.to_ascii_lowercase().ends_with(".exe") {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "Windows in-place update artifact must be an .exe installer",
-            ));
-        }
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        let mut cmd = std::process::Command::new(&clean_exe);
-        cmd.arg("/VERYSILENT")
-            .arg("/SUPPRESSMSGBOXES")
-            .arg("/NORESTART")
-            .arg("/SP-")
-            .arg("/CLOSEAPPLICATIONS")
-            .raw_arg(format!("/DIR=\"{install_dir}\""))
-            .arg("/LAUNCHAFTER=1")
-            .creation_flags(CREATE_NEW_PROCESS_GROUP)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let _child = cmd.spawn()?;
-        Ok(())
-    }
-
     #[cfg(target_os = "linux")]
     {
         use std::io::{Read as _, Write as _};
-        use std::os::unix::fs::OpenOptionsExt as _;
-        use std::process::Stdio;
+        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+        let mut verifier = verifier;
 
         let InPlaceUpdateTarget::LinuxAppImagePath(appimage_path) = target;
         let valid_ext = verified_artifact
@@ -3383,40 +3625,146 @@ pub fn apply_verified_in_place_update(
             .custom_flags(OPEN_NOFOLLOW_NONBLOCK)
             .open(verified_artifact)?;
         let opened_meta = src.metadata()?;
-        if !opened_meta.is_file() {
+        // SAFETY: `geteuid()` takes no pointers and returns the calling process's effective UID.
+        let our_uid = unsafe { libc::geteuid() };
+        if !opened_meta.is_file() || opened_meta.nlink() > 1 || opened_meta.uid() != our_uid {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
-                "verified update artifact must be a regular file",
+                "verified update artifact must be an owner-owned, non-hardlinked regular file",
             ));
         }
 
-        let tmp_name = format!(".diskrete-update-{}.tmp", std::process::id());
+        let mut rand_bytes = [0_u8; 16];
+        getrandom::fill(&mut rand_bytes).map_err(|e| {
+            std::io::Error::other(format!(
+                "CSPRNG failed generating update temp filename: {e}"
+            ))
+        })?;
+        let mut hex = String::with_capacity(32);
+        for b in rand_bytes {
+            use core::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        let tmp_name = format!(".diskrete-update-{hex}.tmp");
         let tmp_path = parent.join(tmp_name);
-        let _ = std::fs::remove_file(&tmp_path);
-        let mut guard = TempFileCleanupGuard(Some(tmp_path.clone()));
+        let guard = TempFileCleanupGuard(Some(tmp_path.clone()));
         let mut dst = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(0o755)
+            .mode(0o700)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&tmp_path)?;
 
         let mut buf = [0_u8; 64 * 1024];
+        let mut total = 0_u64;
         loop {
             let n = src.read(&mut buf)?;
             if n == 0 {
                 break;
             }
             if let Some(slice) = buf.get(..n) {
+                verifier.update(slice);
                 dst.write_all(slice)?;
+                total = total.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
             }
         }
+        if total != expected_size_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "staged AppImage size mismatch: expected {expected_size_bytes}, got {total}"
+                ),
+            ));
+        }
+        verifier.verify()?;
         dst.flush()?;
         dst.sync_all()?;
         drop(dst);
         drop(src);
 
-        std::fs::rename(&tmp_path, &validated_target)?;
-        guard.defuse();
+        Ok(StagedInPlaceUpdate {
+            temp_path: tmp_path,
+            target_path: validated_target,
+            cleanup_guard: guard,
+        })
+    }
+
+    #[cfg(windows)]
+    {
+        let InPlaceUpdateTarget::WindowsInnoInstallDir(_install_dir) = target;
+        // Pre-verify size, hash, and reparse-point safety before daemon shutdown; commit will
+        // re-open with `FILE_SHARE_READ`-only sharing and verify again pinned across spawn.
+        let (_pinned_file, _clean_exe) = open_windows_pinned_readonly_installer(
+            verified_artifact,
+            expected_size_bytes,
+            verifier,
+        )?;
+        Ok(StagedInPlaceUpdate {
+            artifact_path: verified_artifact.to_path_buf(),
+        })
+    }
+
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (target, expected_size_bytes, &mut verifier);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "in-place update apply is unsupported on this platform",
+        ))
+    }
+}
+
+/// Commits a pre-staged verified update after daemon shutdown and spawns the updated app without a shell.
+///
+/// On Windows, opens the installer strictly with `FILE_SHARE_READ` (blocking writes/deletes),
+/// verifies `(expected_size_bytes, verifier)` over that handle, and holds the handle open across
+/// `Command::spawn()` so no local writer can swap the executable between verify and execute.
+pub fn commit_staged_in_place_update(
+    mut staged: StagedInPlaceUpdate,
+    target: &InPlaceUpdateTarget,
+    expected_size_bytes: u64,
+    verifier: impl UpdateDigestVerifier,
+) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        use std::process::Stdio;
+
+        let InPlaceUpdateTarget::WindowsInnoInstallDir(install_dir) = target;
+        let (_pinned_handle, clean_exe) = open_windows_pinned_readonly_installer(
+            &staged.artifact_path,
+            expected_size_bytes,
+            verifier,
+        )?;
+        let _ = &mut staged;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        let mut cmd = std::process::Command::new(&clean_exe);
+        cmd.arg("/VERYSILENT")
+            .arg("/SUPPRESSMSGBOXES")
+            .arg("/NORESTART")
+            .arg("/SP-")
+            .arg("/CLOSEAPPLICATIONS")
+            .raw_arg(format!("/DIR=\"{install_dir}\""))
+            .arg("/LAUNCHAFTER=1")
+            .creation_flags(CREATE_NEW_PROCESS_GROUP)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // `_pinned_handle` remains open with `FILE_SHARE_READ` only across `cmd.spawn()`,
+        // preventing concurrent write/delete swaps before Windows maps the executable image.
+        let _child = cmd.spawn()?;
+        drop(_pinned_handle);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::process::Stdio;
+
+        let _ = (target, expected_size_bytes, verifier);
+        let validated_target = validate_linux_appimage_target(&staged.target_path)?;
+        std::fs::rename(&staged.temp_path, &validated_target)?;
+        staged.cleanup_guard.defuse();
 
         let _child = std::process::Command::new(&validated_target)
             .env_remove("APPIMAGE")
@@ -3432,7 +3780,49 @@ pub fn apply_verified_in_place_update(
 
     #[cfg(not(any(windows, target_os = "linux")))]
     {
-        let _ = target;
+        let _ = (&mut staged, target, expected_size_bytes, verifier);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "in-place update apply is unsupported on this platform",
+        ))
+    }
+}
+
+/// Applies an already-verified update artifact in place with handle-pinned size and digest
+/// verification, then spawns the updated app without a shell.
+pub fn apply_verified_in_place_update(
+    verified_artifact: &Path,
+    target: &InPlaceUpdateTarget,
+    expected_size_bytes: u64,
+    verifier: impl UpdateDigestVerifier,
+) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        struct AlreadyVerified;
+        impl UpdateDigestVerifier for AlreadyVerified {
+            fn update(&mut self, _chunk: &[u8]) {}
+            fn verify(self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let staged = stage_verified_in_place_update(
+            verified_artifact,
+            target,
+            expected_size_bytes,
+            verifier,
+        )?;
+        commit_staged_in_place_update(staged, target, expected_size_bytes, AlreadyVerified)
+    }
+    #[cfg(windows)]
+    {
+        let staged = StagedInPlaceUpdate {
+            artifact_path: verified_artifact.to_path_buf(),
+        };
+        commit_staged_in_place_update(staged, target, expected_size_bytes, verifier)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (verified_artifact, target, expected_size_bytes, verifier);
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "in-place update apply is unsupported on this platform",
@@ -4374,16 +4764,74 @@ mod tests {
     #[cfg(all(not(miri), target_os = "linux"))]
     #[test]
     fn linux_appimage_target_validation_accepts_regular_file_and_rejects_symlinks() {
-        use std::os::unix::fs::symlink;
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
 
         let base = confined_scratch_dir("appimage-target");
         std::fs::create_dir_all(&base).unwrap_or_else(|e| panic!("mkdir: {e}"));
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700))
+            .unwrap_or_else(|e| panic!("chmod base: {e}"));
         let appimage = base.join("Diskrete_0.4.0_amd64.AppImage");
         std::fs::write(&appimage, b"appimage-bytes").unwrap_or_else(|e| panic!("write: {e}"));
+        std::fs::set_permissions(&appimage, std::fs::Permissions::from_mode(0o700))
+            .unwrap_or_else(|e| panic!("chmod appimage: {e}"));
         assert_eq!(
             validate_linux_appimage_target(&appimage).ok().as_deref(),
             Some(appimage.as_path())
         );
+
+        // Symlink ancestor directory must be rejected.
+        let sym_dir = base.join("symdir");
+        symlink(&base, &sym_dir).unwrap_or_else(|e| panic!("symlink dir: {e}"));
+        assert!(
+            validate_linux_appimage_target(&sym_dir.join("Diskrete_0.4.0_amd64.AppImage")).is_err()
+        );
+
+        // Group/world-writable target or parent must be rejected.
+        std::fs::set_permissions(&appimage, std::fs::Permissions::from_mode(0o775))
+            .unwrap_or_else(|e| panic!("chmod writable appimage: {e}"));
+        assert!(validate_linux_appimage_target(&appimage).is_err());
+        std::fs::set_permissions(&appimage, std::fs::Permissions::from_mode(0o700))
+            .unwrap_or_else(|e| panic!("restore appimage: {e}"));
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o775))
+            .unwrap_or_else(|e| panic!("chmod writable base: {e}"));
+        assert!(validate_linux_appimage_target(&appimage).is_err());
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700))
+            .unwrap_or_else(|e| panic!("restore base: {e}"));
+
+        // Stage + verify rejects mismatched digest/size and unlinks temp file cleanly.
+        struct ExpectExactLen(usize);
+        impl UpdateDigestVerifier for ExpectExactLen {
+            fn update(&mut self, chunk: &[u8]) {
+                self.0 = self.0.saturating_add(chunk.len());
+            }
+            fn verify(self) -> std::io::Result<()> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "simulated hash mismatch",
+                ))
+            }
+        }
+        let staged_art = base.join("Diskrete_0.5.0_amd64.AppImage");
+        std::fs::write(&staged_art, b"new-appimage").unwrap_or_else(|e| panic!("write art: {e}"));
+        assert!(
+            stage_verified_in_place_update(
+                &staged_art,
+                &InPlaceUpdateTarget::LinuxAppImagePath(appimage.clone()),
+                12,
+                ExpectExactLen(0),
+            )
+            .is_err()
+        );
+        // Ensure no leaked `.diskrete-update-*.tmp` remains after failed verification.
+        let leftover = std::fs::read_dir(&base)
+            .unwrap_or_else(|e| panic!("read_dir: {e}"))
+            .filter_map(Result::ok)
+            .any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".diskrete-update-")
+            });
+        assert!(!leftover, "failed staging must unlink its temp file");
 
         let link = base.join("link.AppImage");
         symlink(&appimage, &link).unwrap_or_else(|e| panic!("symlink: {e}"));
@@ -4391,6 +4839,71 @@ mod tests {
         assert!(validate_linux_appimage_target(Path::new("relative.AppImage")).is_err());
         assert!(validate_linux_appimage_target(Path::new("/tmp/../etc/bad.AppImage")).is_err());
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(all(not(miri), windows))]
+    #[test]
+    fn windows_pinned_update_handle_blocks_concurrent_writes_and_allows_spawn() {
+        struct AcceptAll;
+        impl UpdateDigestVerifier for AcceptAll {
+            fn update(&mut self, _chunk: &[u8]) {}
+            fn verify(self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        struct RejectDigest;
+        impl UpdateDigestVerifier for RejectDigest {
+            fn update(&mut self, _chunk: &[u8]) {}
+            fn verify(self) -> std::io::Result<()> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "digest mismatch",
+                ))
+            }
+        }
+
+        let exe = std::env::current_exe().unwrap_or_else(|e| panic!("current_exe: {e}"));
+        let exe_size = std::fs::metadata(&exe)
+            .unwrap_or_else(|e| panic!("metadata: {e}"))
+            .len();
+
+        // Digest mismatch must fail closed.
+        assert!(
+            open_windows_pinned_readonly_installer(&exe, exe_size, RejectDigest).is_err(),
+            "digest mismatch must fail"
+        );
+        // Size mismatch must fail closed.
+        assert!(
+            open_windows_pinned_readonly_installer(&exe, exe_size.saturating_add(1), AcceptAll)
+                .is_err(),
+            "size mismatch must fail"
+        );
+
+        // Copy current test exe to a temp `.exe` so we can verify concurrent write lock + spawn.
+        let base = confined_scratch_dir("win-pin-upd");
+        std::fs::create_dir_all(&base).unwrap_or_else(|e| panic!("mkdir: {e}"));
+        let copy_exe = base.join("probe-update.exe");
+        std::fs::copy(&exe, &copy_exe).unwrap_or_else(|e| panic!("copy exe: {e}"));
+
+        let (pinned, clean_path) =
+            open_windows_pinned_readonly_installer(&copy_exe, exe_size, AcceptAll)
+                .unwrap_or_else(|e| panic!("open pinned installer: {e}"));
+        // Concurrent write open MUST fail while pinned handle holds `FILE_SHARE_READ` only.
+        let write_attempt = std::fs::OpenOptions::new().write(true).open(&copy_exe);
+        assert!(
+            write_attempt.is_err(),
+            "FILE_SHARE_READ-only handle must block concurrent writes to staged installer"
+        );
+        // Spawning the executable while the `FILE_SHARE_READ`-only handle is held MUST succeed.
+        let status = std::process::Command::new(&clean_path)
+            .arg("--list")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap_or_else(|e| panic!("spawn while pinned handle held failed: {e}"));
+        assert!(status.success());
+        drop(pinned);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

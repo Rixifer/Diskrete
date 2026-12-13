@@ -724,76 +724,111 @@ pub struct PlatformWatcher {
 // SAFETY: Notification handles and `context_ptr` are synchronized via `CancelMibChangeNotify2` on drop.
 unsafe impl Send for PlatformWatcher {}
 
+struct NotifyRegistrationGuard {
+    unicast_handle: HANDLE,
+    iface_handle: HANDLE,
+    route_handle: HANDLE,
+    context_ptr: *mut NotifyContext,
+}
+
+impl NotifyRegistrationGuard {
+    fn defuse(mut self) -> (HANDLE, HANDLE, HANDLE, *mut NotifyContext) {
+        let out = (
+            self.unicast_handle,
+            self.iface_handle,
+            self.route_handle,
+            self.context_ptr,
+        );
+        self.unicast_handle = core::ptr::null_mut();
+        self.iface_handle = core::ptr::null_mut();
+        self.route_handle = core::ptr::null_mut();
+        self.context_ptr = core::ptr::null_mut();
+        out
+    }
+}
+
+impl Drop for NotifyRegistrationGuard {
+    fn drop(&mut self) {
+        for handle in [
+            &mut self.route_handle,
+            &mut self.iface_handle,
+            &mut self.unicast_handle,
+        ] {
+            if !handle.is_null() {
+                // SAFETY: Each registered handle is cancelled before reclaiming `context_ptr`.
+                unsafe {
+                    let _ = CancelMibChangeNotify2(*handle);
+                }
+                *handle = core::ptr::null_mut();
+            }
+        }
+        if !self.context_ptr.is_null() {
+            // SAFETY: All IP-Helper callbacks were cancelled above; `context_ptr` is uniquely owned.
+            unsafe {
+                drop(Box::from_raw(self.context_ptr));
+            }
+            self.context_ptr = core::ptr::null_mut();
+        }
+    }
+}
+
 impl PlatformWatcher {
     pub fn spawn(out_tx: mpsc::Sender<OsInterfaceEvent>) -> io::Result<Self> {
         let (sig_tx, sig_rx) = mpsc::channel();
         let initial = list_network_interfaces()?;
 
         let ctx = Box::new(NotifyContext { tx: sig_tx.clone() });
-        let context_ptr = Box::into_raw(ctx);
-        let mut unicast_handle: HANDLE = core::ptr::null_mut();
-        let mut iface_handle: HANDLE = core::ptr::null_mut();
-        let mut route_handle: HANDLE = core::ptr::null_mut();
+        let mut guard = NotifyRegistrationGuard {
+            unicast_handle: core::ptr::null_mut(),
+            iface_handle: core::ptr::null_mut(),
+            route_handle: core::ptr::null_mut(),
+            context_ptr: Box::into_raw(ctx),
+        };
 
-        // SAFETY: `context_ptr` points to live heap `NotifyContext`; handles are cancelled via
-        // `CancelMibChangeNotify2` before freeing `context_ptr`.
+        // SAFETY: `guard.context_ptr` points to live heap `NotifyContext`; `NotifyRegistrationGuard`
+        // cancels any registered handles via `CancelMibChangeNotify2` before freeing `context_ptr`.
         let rc_unicast = unsafe {
             NotifyUnicastIpAddressChange(
                 AF_UNSPEC,
                 Some(unicast_change_callback),
-                context_ptr.cast::<c_void>(),
+                guard.context_ptr.cast::<c_void>(),
                 false,
-                &raw mut unicast_handle,
+                &raw mut guard.unicast_handle,
             )
         };
         if rc_unicast != NO_ERROR {
-            // SAFETY: Registration failed; `context_ptr` is uniquely owned here.
-            unsafe {
-                drop(Box::from_raw(context_ptr));
-            }
             return Err(io::Error::from_raw_os_error(
                 i32::try_from(rc_unicast).unwrap_or(1),
             ));
         }
 
-        // SAFETY: `context_ptr` remains live until all registered handles are cancelled.
+        // SAFETY: `guard.context_ptr` remains live until all registered handles are cancelled.
         let rc_iface = unsafe {
             NotifyIpInterfaceChange(
                 AF_UNSPEC,
                 Some(ip_interface_change_callback),
-                context_ptr.cast::<c_void>(),
+                guard.context_ptr.cast::<c_void>(),
                 false,
-                &raw mut iface_handle,
+                &raw mut guard.iface_handle,
             )
         };
         if rc_iface != NO_ERROR {
-            // SAFETY: Cancel `unicast_handle` before reclaiming `context_ptr`.
-            unsafe {
-                let _ = CancelMibChangeNotify2(unicast_handle);
-                drop(Box::from_raw(context_ptr));
-            }
             return Err(io::Error::from_raw_os_error(
                 i32::try_from(rc_iface).unwrap_or(1),
             ));
         }
 
-        // SAFETY: `context_ptr` remains live until all registered handles are cancelled.
+        // SAFETY: `guard.context_ptr` remains live until all registered handles are cancelled.
         let rc_route = unsafe {
             NotifyRouteChange2(
                 AF_UNSPEC,
                 Some(route_change_callback),
-                context_ptr.cast::<c_void>(),
+                guard.context_ptr.cast::<c_void>(),
                 false,
-                &raw mut route_handle,
+                &raw mut guard.route_handle,
             )
         };
         if rc_route != NO_ERROR {
-            // SAFETY: Cancel already-registered handles before reclaiming `context_ptr`.
-            unsafe {
-                let _ = CancelMibChangeNotify2(iface_handle);
-                let _ = CancelMibChangeNotify2(unicast_handle);
-                drop(Box::from_raw(context_ptr));
-            }
             return Err(io::Error::from_raw_os_error(
                 i32::try_from(rc_route).unwrap_or(1),
             ));
@@ -805,6 +840,7 @@ impl PlatformWatcher {
                 watch_loop(sig_rx, out_tx, initial);
             })?;
 
+        let (unicast_handle, iface_handle, route_handle, context_ptr) = guard.defuse();
         Ok(Self {
             unicast_handle,
             iface_handle,

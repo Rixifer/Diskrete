@@ -235,12 +235,33 @@ impl DeclarativeConfig {
         }
         if let Some(ref base) = self.lan_https.base_url {
             reject_url_userinfo(base, "lan_https.base_url")?;
+            if base.contains(['?', '#']) {
+                return Err(
+                    "lan_https.base_url must not contain query parameters or fragments".to_owned(),
+                );
+            }
         }
         for spec in &self.lan_https.remote_authorities {
             OverlayAuthority::parse(spec).map_err(|e| format!("remote_authorities: {e}"))?;
         }
         for ep in &self.network.dns_endpoints {
             reject_url_userinfo(ep, "network.dns_endpoints")?;
+            reject_url_query_secrets(ep, "network.dns_endpoints")?;
+        }
+        if let Some(ref raw_policy) = self.network.dns_policy {
+            let parsed_dns = parse_dns_policy_arg(raw_policy, &self.network.dns_endpoints)?;
+            if let DnsPolicy::BoundDoH { ref endpoints } | DnsPolicy::BoundDoT { ref endpoints } =
+                parsed_dns
+            {
+                for ep in endpoints {
+                    reject_url_userinfo(ep, "network.dns_policy")?;
+                    reject_url_query_secrets(ep, "network.dns_policy")?;
+                }
+            }
+        }
+        if let Some(ref manifest_url) = self.updates.manifest_url {
+            reject_url_userinfo(manifest_url, "updates.manifest_url")?;
+            reject_url_query_secrets(manifest_url, "updates.manifest_url")?;
         }
         let _ = self.resolve_compartment_policy()?;
         if self.webhooks.len() > bt_core::MAX_WEBHOOKS {
@@ -722,6 +743,47 @@ fn reject_url_userinfo(url: &str, field: &str) -> Result<(), String> {
         if rest.get(..auth_end).unwrap_or("").contains('@') {
             return Err(format!(
                 "{field} URL must not contain embedded userinfo credentials ('@')"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn reject_url_query_secrets(url: &str, field: &str) -> Result<(), String> {
+    const FORBIDDEN_QUERY_SECRETS: &[&str] = &[
+        "token",
+        "api_key",
+        "apikey",
+        "key",
+        "secret",
+        "passkey",
+        "password",
+        "passwd",
+        "auth",
+        "access_token",
+        "auth_token",
+        "client_secret",
+        "webhook_secret",
+        "session",
+        "sid",
+    ];
+    let without_frag = url.split('#').next().unwrap_or(url);
+    let Some((_, query)) = without_frag.split_once('?') else {
+        return Ok(());
+    };
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let raw_key = pair.split_once('=').map_or(pair, |(k, _)| k).trim();
+        let lower = raw_key.to_ascii_lowercase();
+        let normalized = lower.replace('-', "_");
+        if FORBIDDEN_QUERY_SECRETS
+            .iter()
+            .any(|&f| normalized == f || normalized.ends_with(&format!("_{f}")))
+        {
+            return Err(format!(
+                "{field} URL must not contain inline secret query parameter '{raw_key}'"
             ));
         }
     }

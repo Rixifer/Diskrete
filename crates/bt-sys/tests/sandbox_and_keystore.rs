@@ -53,7 +53,12 @@ mod windows_tests {
             .unwrap_or_else(|e| panic!("apply_current_process_sandbox failed: {e}"));
         assert_eq!(report.role, SandboxRole::ParserWorker);
         assert!(report.mitigations_applied);
-        assert_eq!(report.tier, SandboxTier::Enforced);
+        assert!(!report.restricted_token_or_lpac);
+        assert_eq!(
+            report.tier,
+            SandboxTier::BestEffort,
+            "unrestricted token ParserWorker must cap tier at BestEffort"
+        );
 
         // `ProcessChildProcessPolicy` must block creating any child process.
         let spawn_res = Command::new("cmd.exe").args(["/C", "exit 0"]).spawn();
@@ -90,6 +95,11 @@ mod windows_tests {
                 .unwrap_or_else(|e| panic!("spawn_windows_restricted_worker failed: {e}"));
         assert!(child.report.job_object_applied);
         assert!(child.report.restricted_token_or_lpac);
+        assert!(
+            child.stdin.is_some(),
+            "restricted worker must expose stdin pipe"
+        );
+        drop(child.stdin.take());
         assert!(matches!(
             child.report.tier,
             SandboxTier::Enforced | SandboxTier::BestEffort

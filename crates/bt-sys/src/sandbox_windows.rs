@@ -20,8 +20,10 @@ use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
 };
 use windows_sys::Win32::Security::{
-    CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, FreeSid, PSID, SECURITY_ATTRIBUTES,
-    SECURITY_CAPABILITIES, TOKEN_ALL_ACCESS,
+    CreateRestrictedToken, CreateWellKnownSid, DISABLE_MAX_PRIVILEGE, FreeSid, GetTokenInformation,
+    IsTokenRestricted, PSID, SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
+    SetTokenInformation, TOKEN_ALL_ACCESS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel,
+    TokenIsAppContainer, WinLowLabelSid,
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
@@ -40,14 +42,14 @@ use windows_sys::Win32::System::SystemServices::{
     PROCESS_MITIGATION_EXTENSION_POINT_DISABLE_POLICY,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CREATE_SUSPENDED, CreateProcessAsUserW, CreateProcessW,
-    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
+    CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
     GetExitCodeProcess, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
     OpenProcessToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
     PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION, ProcessASLRPolicy,
     ProcessChildProcessPolicy, ProcessDEPPolicy, ProcessDynamicCodePolicy,
     ProcessExtensionPointDisablePolicy, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW,
-    SetProcessMitigationPolicy, UpdateProcThreadAttribute, WaitForSingleObject,
+    SetProcessMitigationPolicy, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
 use crate::sandbox::{SandboxPolicy, SandboxReport, SandboxRole, SandboxTier};
@@ -432,7 +434,29 @@ pub(crate) fn apply_windows_sandbox(policy: &SandboxPolicy) -> io::Result<Sandbo
         details.push("no_child_proc=disabled_for_role".to_owned());
     }
 
-    let tier = if core_ok && (!want_child_block || child_block_applied) {
+    let (is_app_container, is_restricted_token) = query_current_process_token_isolation();
+    let restricted_token_or_lpac = is_app_container || is_restricted_token;
+    if policy.role == SandboxRole::ParserWorker {
+        if is_app_container {
+            details.push("token=appcontainer".to_owned());
+        } else if is_restricted_token {
+            details.push("token=restricted".to_owned());
+        } else {
+            details.push("token=unrestricted".to_owned());
+        }
+    }
+
+    let tier = if policy.role == SandboxRole::ParserWorker {
+        // ParserWorker requires true OS token isolation (AppContainer) to claim `Enforced`;
+        // process mitigations alone or a restricted-token fallback cap the tier at `BestEffort`.
+        if core_ok && (!want_child_block || child_block_applied) && is_app_container {
+            SandboxTier::Enforced
+        } else if core_ok || child_block_applied || restricted_token_or_lpac {
+            SandboxTier::BestEffort
+        } else {
+            SandboxTier::Degraded
+        }
+    } else if core_ok && (!want_child_block || child_block_applied) {
         SandboxTier::Enforced
     } else if core_ok || child_block_applied {
         SandboxTier::BestEffort
@@ -466,10 +490,37 @@ pub(crate) fn apply_windows_sandbox(policy: &SandboxPolicy) -> io::Result<Sandbo
         seccomp_mode: None,
         job_object_applied: false,
         mitigations_applied: core_ok,
-        restricted_token_or_lpac: false,
+        restricted_token_or_lpac,
         seatbelt_applied: false,
         detail: details.join("; "),
     })
+}
+
+fn query_current_process_token_isolation() -> (bool, bool) {
+    let mut token: HANDLE = core::ptr::null_mut();
+    // SAFETY: `GetCurrentProcess()` returns a pseudo-handle; `token` receives an owned token handle.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) } == 0 {
+        return (false, false);
+    }
+    let token_guard = OwnedWinHandle(token);
+
+    let mut is_ac: u32 = 0;
+    let mut ret_len: u32 = 0;
+    // SAFETY: `token_guard.0` is a valid queried token handle and `is_ac` is 4-byte stack storage.
+    let ac_ok = unsafe {
+        GetTokenInformation(
+            token_guard.0,
+            TokenIsAppContainer,
+            (&raw mut is_ac).cast::<c_void>(),
+            u32::try_from(core::mem::size_of::<u32>()).unwrap_or(4),
+            &raw mut ret_len,
+        )
+    };
+    let is_app_container = ac_ok != 0 && is_ac != 0;
+
+    // SAFETY: `token_guard.0` is a valid token handle.
+    let is_restricted = unsafe { IsTokenRestricted(token_guard.0) } != 0;
+    (is_app_container, is_restricted)
 }
 
 /// Spawns `cmd` suspended inside a [`ConfinedJobObject`] and resumes its main thread.
@@ -523,6 +574,7 @@ pub struct WindowsRestrictedChild {
     process: OwnedWinHandle,
     job: ConfinedJobObject,
     pub pid: u32,
+    pub stdin: Option<File>,
     pub stdout: Option<File>,
     pub stderr: Option<File>,
     pub report: SandboxReport,
@@ -674,7 +726,65 @@ fn create_inheritable_pipe() -> io::Result<(File, OwnedWinHandle)> {
     Ok((File::from(owned_read), write_guard))
 }
 
-fn create_restricted_primary_token() -> io::Result<OwnedWinHandle> {
+fn create_inheritable_stdin_pipe() -> io::Result<(OwnedWinHandle, File)> {
+    let mut read_h: HANDLE = core::ptr::null_mut();
+    let mut write_h: HANDLE = core::ptr::null_mut();
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: u32::try_from(core::mem::size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(24),
+        lpSecurityDescriptor: core::ptr::null_mut(),
+        bInheritHandle: 1,
+    };
+    // SAFETY: Stack pointers `read_h`, `write_h`, and `sa` are valid for `CreatePipe`.
+    if unsafe { CreatePipe(&raw mut read_h, &raw mut write_h, &raw const sa, 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let read_guard = OwnedWinHandle(read_h);
+    let write_guard = OwnedWinHandle(write_h);
+    // Keep the parent's write end non-inheritable so only the child's read end is inherited.
+    // SAFETY: `write_guard.0` is a valid pipe handle.
+    if unsafe { SetHandleInformation(write_guard.0, HANDLE_FLAG_INHERIT, 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `write_guard.0` is an owned pipe write handle transferred to `OwnedHandle` -> `File`.
+    let owned_write = unsafe { OwnedHandle::from_raw_handle(write_guard.0) };
+    core::mem::forget(write_guard);
+    Ok((read_guard, File::from(owned_write)))
+}
+
+fn build_minimal_windows_env_block() -> Option<Vec<u16>> {
+    let mut entries: Vec<(String, OsString)> = Vec::new();
+    for key in ["SYSTEMROOT", "SystemRoot", "WINDIR", "windir", "PATH"] {
+        if let Some(val) = std::env::var_os(key)
+            && !entries
+                .iter()
+                .any(|(existing, _)| existing.eq_ignore_ascii_case(key))
+        {
+            entries.push((key.to_owned(), val));
+        }
+    }
+    if entries.is_empty() {
+        return None;
+    }
+    let mut block: Vec<u16> = Vec::new();
+    for (k, v) in entries {
+        let mut pair = OsString::from(k);
+        pair.push("=");
+        pair.push(v);
+        let wide: Vec<u16> = pair.encode_wide().collect();
+        if wide.contains(&0) {
+            continue;
+        }
+        block.extend_from_slice(&wide);
+        block.push(0);
+    }
+    if block.is_empty() {
+        return None;
+    }
+    block.push(0);
+    Some(block)
+}
+
+fn create_restricted_primary_token() -> io::Result<(OwnedWinHandle, bool)> {
     let mut cur_token: HANDLE = core::ptr::null_mut();
     // SAFETY: `GetCurrentProcess()` returns a pseudo-handle; `cur_token` is stack storage.
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &raw mut cur_token) } == 0 {
@@ -699,12 +809,54 @@ fn create_restricted_primary_token() -> io::Result<OwnedWinHandle> {
     {
         return Err(io::Error::last_os_error());
     }
-    Ok(OwnedWinHandle(restricted))
+    let restricted_guard = OwnedWinHandle(restricted);
+
+    // Lower token mandatory integrity level to Low Integrity (`S-1-16-4096`) so the fallback
+    // restricted worker cannot write to Medium-integrity user files, registry, or windows.
+    let mut sid_buf = [0_u64; 16];
+    let mut sid_len: u32 = 128;
+    let mut low_integrity = false;
+    // SAFETY: `sid_buf` provides 128 bytes of 8-byte aligned storage for `WinLowLabelSid`.
+    if unsafe {
+        CreateWellKnownSid(
+            WinLowLabelSid,
+            core::ptr::null_mut(),
+            sid_buf.as_mut_ptr().cast::<c_void>(),
+            &raw mut sid_len,
+        )
+    } != 0
+    {
+        const SE_GROUP_INTEGRITY_FLAG: u32 = 0x0000_0020;
+        let tml = TOKEN_MANDATORY_LABEL {
+            Label: SID_AND_ATTRIBUTES {
+                Sid: sid_buf.as_mut_ptr().cast::<c_void>(),
+                Attributes: SE_GROUP_INTEGRITY_FLAG,
+            },
+        };
+        let tml_len = u32::try_from(core::mem::size_of::<TOKEN_MANDATORY_LABEL>())
+            .unwrap_or(16)
+            .saturating_add(sid_len);
+        // SAFETY: `restricted_guard.0` is an owned primary token and `tml` / `sid_buf` stay live
+        // across `SetTokenInformation(TokenIntegrityLevel)`.
+        if unsafe {
+            SetTokenInformation(
+                restricted_guard.0,
+                TokenIntegrityLevel,
+                (&raw const tml).cast::<c_void>(),
+                tml_len,
+            )
+        } != 0
+        {
+            low_integrity = true;
+        }
+    }
+
+    Ok((restricted_guard, low_integrity))
 }
 
 /// Spawns `program` as a Windows worker confined by a [`ConfinedJobObject`] plus either a
 /// capability-less AppContainer (`SECURITY_CAPABILITIES` with zero network capability) or,
-/// when unpackaged binary ACLs reject AppContainer launch, `CreateRestrictedToken`.
+/// when unpackaged binary ACLs reject AppContainer launch, a Low-Integrity `CreateRestrictedToken`.
 pub fn spawn_windows_restricted_worker(
     program: &Path,
     args: &[&OsStr],
@@ -718,13 +870,23 @@ pub fn spawn_windows_restricted_worker(
         .map(|d| to_wide_nul(d.as_os_str()))
         .transpose()?;
     let dir_ptr = dir_w.as_ref().map_or(core::ptr::null(), |v| v.as_ptr());
+    let mut env_block = build_minimal_windows_env_block();
+    let (env_ptr, env_flag) = match env_block.as_mut() {
+        Some(buf) => (
+            buf.as_mut_ptr().cast::<c_void>(),
+            CREATE_UNICODE_ENVIRONMENT,
+        ),
+        None => (core::ptr::null_mut(), 0),
+    };
 
+    let (stdin_read, stdin_write) = create_inheritable_stdin_pipe()?;
     let (stdout_read, stdout_write) = create_inheritable_pipe()?;
     let (stderr_read, stderr_write) = create_inheritable_pipe()?;
-    let inherit_handles = [stdout_write.0, stderr_write.0];
+    let inherit_handles = [stdin_read.0, stdout_write.0, stderr_write.0];
 
     let mut pi = PROCESS_INFORMATION::default();
     let mut used_lpac = false;
+    let mut low_integrity_fallback = false;
     let mut lpac_fallback_reason: Option<io::Error> = None;
 
     if !policy.allow_network
@@ -751,13 +913,13 @@ pub fn spawn_windows_restricted_worker(
         let mut si = STARTUPINFOEXW::default();
         si.StartupInfo.cb = u32::try_from(core::mem::size_of::<STARTUPINFOEXW>()).unwrap_or(112);
         si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-        si.StartupInfo.hStdInput = core::ptr::null_mut();
+        si.StartupInfo.hStdInput = stdin_read.0;
         si.StartupInfo.hStdOutput = stdout_write.0;
         si.StartupInfo.hStdError = stderr_write.0;
         si.lpAttributeList = attr_list.as_ptr();
 
-        // SAFETY: `app_w`, `cmd_w`, `dir_ptr`, `si`, `attr_list`, and `pi` are all valid and live
-        // across `CreateProcessW` with `CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT`.
+        // SAFETY: `app_w`, `cmd_w`, `dir_ptr`, `env_ptr`, `si`, `attr_list`, and `pi` are all
+        // valid and live across `CreateProcessW` with `CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT`.
         let ok = unsafe {
             CreateProcessW(
                 app_w.as_ptr(),
@@ -765,8 +927,8 @@ pub fn spawn_windows_restricted_worker(
                 core::ptr::null(),
                 core::ptr::null(),
                 1,
-                CREATE_NO_WINDOW | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT,
-                core::ptr::null(),
+                CREATE_NO_WINDOW | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | env_flag,
+                env_ptr,
                 dir_ptr,
                 &raw const si.StartupInfo,
                 &raw mut pi,
@@ -776,13 +938,14 @@ pub fn spawn_windows_restricted_worker(
             used_lpac = true;
         } else {
             // Unpackaged executables in dev/CI often lack `ALL APPLICATION PACKAGES` RX ACLs;
-            // fall back to `CreateRestrictedToken` when AppContainer launch fails.
+            // fall back to Low-Integrity `CreateRestrictedToken` when AppContainer launch fails.
             lpac_fallback_reason = Some(io::Error::last_os_error());
         }
     }
 
     if !used_lpac {
-        let restricted_token = create_restricted_primary_token()?;
+        let (restricted_token, low_il) = create_restricted_primary_token()?;
+        low_integrity_fallback = low_il;
         let mut attr_list = ProcThreadAttrList::new(1)?;
         attr_list.update(
             PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
@@ -792,13 +955,13 @@ pub fn spawn_windows_restricted_worker(
         let mut si = STARTUPINFOEXW::default();
         si.StartupInfo.cb = u32::try_from(core::mem::size_of::<STARTUPINFOEXW>()).unwrap_or(112);
         si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-        si.StartupInfo.hStdInput = core::ptr::null_mut();
+        si.StartupInfo.hStdInput = stdin_read.0;
         si.StartupInfo.hStdOutput = stdout_write.0;
         si.StartupInfo.hStdError = stderr_write.0;
         si.lpAttributeList = attr_list.as_ptr();
 
         // SAFETY: `restricted_token.0` is a valid primary restricted token and `si` / `cmd_w` /
-        // `pi` remain live across synchronous `CreateProcessAsUserW`.
+        // `env_ptr` / `pi` remain live across synchronous `CreateProcessAsUserW`.
         let ok = unsafe {
             CreateProcessAsUserW(
                 restricted_token.0,
@@ -807,8 +970,8 @@ pub fn spawn_windows_restricted_worker(
                 core::ptr::null(),
                 core::ptr::null(),
                 1,
-                CREATE_NO_WINDOW | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT,
-                core::ptr::null(),
+                CREATE_NO_WINDOW | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | env_flag,
+                env_ptr,
                 dir_ptr,
                 &raw const si.StartupInfo,
                 &raw mut pi,
@@ -820,7 +983,8 @@ pub fn spawn_windows_restricted_worker(
         }
     }
 
-    // Close parent's copies of child pipe write ends immediately so EOF is observed on exit.
+    // Close parent's copies of child pipe ends immediately so EOF is observed on exit.
+    drop(stdin_read);
     drop(stdout_write);
     drop(stderr_write);
 
@@ -829,6 +993,11 @@ pub fn spawn_windows_restricted_worker(
 
     // SAFETY: `proc_handle.0` is the live Win32 process handle returned by `CreateProcess*`.
     if let Err(err) = unsafe { job.assign_process_handle(proc_handle.0) } {
+        // Terminate the suspended child directly since it was never assigned to `job`.
+        // SAFETY: `proc_handle.0` is an owned live process handle.
+        unsafe {
+            let _ = TerminateProcess(proc_handle.0, 1);
+        }
         let _ = job.terminate(1);
         return Err(err);
     }
@@ -836,10 +1005,19 @@ pub fn spawn_windows_restricted_worker(
     let prev_suspend = unsafe { ResumeThread(thread_handle.0) };
     if prev_suspend == u32::MAX {
         let err = io::Error::last_os_error();
+        // SAFETY: `proc_handle.0` is an owned live process handle.
+        unsafe {
+            let _ = TerminateProcess(proc_handle.0, 1);
+        }
         let _ = job.terminate(1);
         return Err(err);
     }
 
+    let il_tag = if low_integrity_fallback {
+        "restricted_token_low_il"
+    } else {
+        "restricted_token"
+    };
     let (tier, detail) = if used_lpac {
         (
             SandboxTier::Enforced,
@@ -848,12 +1026,12 @@ pub fn spawn_windows_restricted_worker(
     } else if let Some(err) = lpac_fallback_reason {
         (
             SandboxTier::BestEffort,
-            format!("job_object=applied; token=restricted_token (appcontainer_fallback={err})"),
+            format!("job_object=applied; token={il_tag} (appcontainer_fallback={err})"),
         )
     } else {
         (
             SandboxTier::BestEffort,
-            "job_object=applied; token=restricted_token".to_owned(),
+            format!("job_object=applied; token={il_tag}"),
         )
     };
 
@@ -861,6 +1039,7 @@ pub fn spawn_windows_restricted_worker(
         process: proc_handle,
         job,
         pid: pi.dwProcessId,
+        stdin: Some(stdin_write),
         stdout: Some(stdout_read),
         stderr: Some(stderr_read),
         report: SandboxReport {

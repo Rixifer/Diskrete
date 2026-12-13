@@ -521,6 +521,7 @@ pub struct Socks5UdpRelay {
     proxy_hostnames: bool,
     control_alive: Arc<AtomicBool>,
     control_closed: Arc<Notify>,
+    terminal_error: Arc<std::sync::Mutex<Option<NetError>>>,
     rx_scratch: tokio::sync::Mutex<Vec<u8>>,
     tx_scratch: tokio::sync::Mutex<Vec<u8>>,
     _monitor_task: Option<tokio::task::JoinHandle<()>>,
@@ -537,14 +538,37 @@ impl Socks5UdpRelay {
     ) -> Self {
         let control_alive = Arc::new(AtomicBool::new(true));
         let control_closed = Arc::new(Notify::new());
+        let terminal_error: Arc<std::sync::Mutex<Option<NetError>>> =
+            Arc::new(std::sync::Mutex::new(None));
         let alive_flag = Arc::clone(&control_alive);
         let closed_notify = Arc::clone(&control_closed);
+        let term_err = Arc::clone(&terminal_error);
 
         let monitor_task = tokio::spawn(async move {
             let mut probe = [0_u8; 16];
             loop {
                 match control_stream.read(&mut probe).await {
-                    Ok(0) | Err(_) => {
+                    Ok(0) => {
+                        if let Ok(mut g) = term_err.lock() {
+                            *g = Some(NetError::CompartmentClosed {
+                                reason: "SOCKS5 UDP control channel closed".to_owned(),
+                            });
+                        }
+                        alive_flag.store(false, Ordering::Release);
+                        closed_notify.notify_waiters();
+                        break;
+                    }
+                    Err(err) => {
+                        let mapped = match err {
+                            NetError::KillSwitchEngaged { .. }
+                            | NetError::CompartmentClosed { .. } => err,
+                            other => NetError::CompartmentClosed {
+                                reason: format!("SOCKS5 UDP control channel lost: {other}"),
+                            },
+                        };
+                        if let Ok(mut g) = term_err.lock() {
+                            *g = Some(mapped);
+                        }
                         alive_flag.store(false, Ordering::Release);
                         closed_notify.notify_waiters();
                         break;
@@ -560,6 +584,7 @@ impl Socks5UdpRelay {
             proxy_hostnames,
             control_alive,
             control_closed,
+            terminal_error,
             rx_scratch: tokio::sync::Mutex::new(vec![0_u8; 2048]),
             tx_scratch: tokio::sync::Mutex::new(Vec::with_capacity(2048)),
             _monitor_task: Some(monitor_task),
@@ -581,10 +606,21 @@ impl Socks5UdpRelay {
             proxy_hostnames,
             control_alive,
             control_closed,
+            terminal_error: Arc::new(std::sync::Mutex::new(None)),
             rx_scratch: tokio::sync::Mutex::new(vec![0_u8; 2048]),
             tx_scratch: tokio::sync::Mutex::new(Vec::with_capacity(2048)),
             _monitor_task: None,
         }
+    }
+
+    fn terminal_err(&self) -> NetError {
+        self.terminal_error
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_else(|| NetError::CompartmentClosed {
+                reason: "SOCKS5 UDP control channel closed".to_owned(),
+            })
     }
 
     /// Returns `true` while the SOCKS5 TCP control channel remains open.
@@ -615,12 +651,12 @@ impl Socks5UdpRelay {
             tokio::pin!(closed);
             closed.as_mut().enable();
             if !self.is_active() {
-                return Err(NetError::ConnectionReset);
+                return Err(self.terminal_err());
             }
             let recv_res = tokio::select! {
                 biased;
                 _ = &mut closed => {
-                    return Err(NetError::ConnectionReset);
+                    return Err(self.terminal_err());
                 }
                 res = self.udp.recv_from(&mut raw_buf) => res?,
             };
@@ -661,7 +697,7 @@ impl TransportDatagram for Socks5UdpRelay {
     ) -> BoxFuture<'a, Result<usize, NetError>> {
         Box::pin(async move {
             if !self.is_active() {
-                return Err(NetError::ConnectionReset);
+                return Err(self.terminal_err());
             }
             let mut datagram = self.tx_scratch.lock().await;
             encode_socks5_udp_datagram_into(target, buf, self.proxy_hostnames, &mut datagram)?;
@@ -934,6 +970,59 @@ mod socks5_tests {
             relay.recv_from_target(&mut buf),
         )
         .await;
-        assert!(matches!(res, Ok(Err(NetError::ConnectionReset))));
+        assert!(matches!(res, Ok(Err(NetError::CompartmentClosed { .. }))));
+    }
+
+    struct FailingControlStream(NetError);
+    impl TransportStream for FailingControlStream {
+        fn read<'a>(&'a mut self, _buf: &'a mut [u8]) -> BoxFuture<'a, Result<usize, NetError>> {
+            let err = self.0.clone();
+            Box::pin(async move { Err(err) })
+        }
+        fn write<'a>(&'a mut self, _buf: &'a [u8]) -> BoxFuture<'a, Result<usize, NetError>> {
+            let err = self.0.clone();
+            Box::pin(async move { Err(err) })
+        }
+        fn flush(&mut self) -> BoxFuture<'_, Result<(), NetError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn shutdown<'a>(&'a mut self) -> BoxFuture<'a, Result<(), NetError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn peer_addr(&self) -> Result<SocketAddr, NetError> {
+            Ok(SocketAddr::from(([127, 0, 0, 1], 1080)))
+        }
+        fn local_addr(&self) -> Result<SocketAddr, NetError> {
+            Ok(SocketAddr::from(([127, 0, 0, 1], 0)))
+        }
+    }
+
+    #[tokio::test]
+    async fn socks5_udp_relay_propagates_kill_switch_terminal_error() {
+        let relay = Socks5UdpRelay::new(
+            Box::new(DummyUdp),
+            Box::new(FailingControlStream(NetError::KillSwitchEngaged {
+                interface: "wg0".to_owned(),
+            })),
+            SocketAddr::from(([127, 0, 0, 1], 1080)),
+            false,
+        );
+        let mut buf = [0_u8; 64];
+        let recv_res = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            relay.recv_from_target(&mut buf),
+        )
+        .await;
+        assert!(matches!(
+            recv_res,
+            Ok(Err(NetError::KillSwitchEngaged { .. }))
+        ));
+        let send_res = relay
+            .send_to(
+                b"ping",
+                &TargetEndpoint::SocketAddr(SocketAddr::from(([1, 1, 1, 1], 6881))),
+            )
+            .await;
+        assert!(matches!(send_res, Err(NetError::KillSwitchEngaged { .. })));
     }
 }

@@ -356,6 +356,7 @@ pub struct ActivePeerHandle {
     pub ewma_dev_ms: Option<u64>,
     pub pending_request_times: HashMap<(u32, u32), u64>,
     pub inflight_hash_requests: Arc<AtomicUsize>,
+    pub inflight_ut_metadata_requests: Arc<AtomicUsize>,
     pub dl_rate: SlidingRateWindow<6>,
     pub ul_rate: SlidingRateWindow<6>,
     /// Accepted inbound block requests `(piece, begin, length, via_allowed_fast)` whose disk read
@@ -661,6 +662,8 @@ pub struct TorrentSwarm {
     unverified_upload_bits: Option<Vec<u8>>,
     lazy_verifying_pieces: HashSet<u32>,
     lazy_upload_waiters: HashMap<u32, Vec<(PeerKey, u32, u32, bool)>>,
+    /// Pieces locked by a transient disk `write_block` error, mapped to `(retry_at_ms, attempts)`.
+    write_failed_pieces: HashMap<u32, (u64, u8)>,
     rate_trackers: Option<Box<TorrentRateTrackers>>,
 }
 
@@ -949,6 +952,7 @@ impl TorrentSwarm {
             unverified_upload_bits,
             lazy_verifying_pieces: HashSet::new(),
             lazy_upload_waiters: HashMap::new(),
+            write_failed_pieces: HashMap::new(),
             rate_trackers: None,
         };
 
@@ -1113,6 +1117,7 @@ impl TorrentSwarm {
             unverified_upload_bits: None,
             lazy_verifying_pieces: HashSet::new(),
             lazy_upload_waiters: HashMap::new(),
+            write_failed_pieces: HashMap::new(),
             rate_trackers: None,
         };
 
@@ -1361,6 +1366,7 @@ impl TorrentSwarm {
                 ewma_dev_ms: None,
                 pending_request_times: HashMap::new(),
                 inflight_hash_requests: Arc::new(AtomicUsize::new(0)),
+                inflight_ut_metadata_requests: Arc::new(AtomicUsize::new(0)),
                 dl_rate: SlidingRateWindow::new(now_ms),
                 ul_rate: SlidingRateWindow::new(now_ms),
                 pending_upload_requests: VecDeque::new(),
@@ -1658,10 +1664,18 @@ impl TorrentSwarm {
                 self.on_peer_donthave_piece(peer_key, piece, now_ms, effects);
             }
             PeerWireEvent::AllowedFast(piece) => {
-                if let Some(p) = self.active_peers.get_mut(&peer_key) {
-                    p.remote_allowed_fast.insert(piece);
+                let in_range = self
+                    .picker
+                    .as_ref()
+                    .is_none_or(|picker| piece < picker.num_pieces());
+                let inserted = if in_range && let Some(p) = self.active_peers.get_mut(&peer_key) {
+                    p.remote_allowed_fast.len() < 1024 && p.remote_allowed_fast.insert(piece)
+                } else {
+                    false
+                };
+                if inserted {
+                    self.fill_peer_pipeline(peer_key, now_ms, effects);
                 }
-                self.fill_peer_pipeline(peer_key, now_ms, effects);
             }
             PeerWireEvent::SuggestPiece(piece) => {
                 if let Some(p) = self.active_peers.get_mut(&peer_key)
@@ -2216,7 +2230,15 @@ impl TorrentSwarm {
         match msg {
             UtMetadataMsg::Request { piece } => {
                 let Some(ref meta) = self.metainfo else {
-                    if self.metadata_known && self.raw_info_len.is_some() {
+                    let chunk_sz = usize::try_from(bt_wire::METADATA_PIECE_SIZE).unwrap_or(16_384);
+                    let start = usize::try_from(piece)
+                        .unwrap_or(usize::MAX)
+                        .saturating_mul(chunk_sz);
+                    if self.metadata_known
+                        && self
+                            .raw_info_len
+                            .is_some_and(|len| usize::try_from(len).is_ok_and(|l| start < l))
+                    {
                         effects.push(SwarmEffect::ServeUtMetadata {
                             id: self.id,
                             generation: self.generation,
@@ -2398,6 +2420,9 @@ impl TorrentSwarm {
         {
             let total_size = built.storage.total_size;
             let num_pieces = built.storage.num_pieces();
+            for peer in self.active_peers.values_mut() {
+                peer.remote_allowed_fast.retain(|&idx| idx < num_pieces);
+            }
             let mut picker_cfg = self.config.picker_config.clone();
             apply_default_partial_headroom(&mut picker_cfg, metainfo.piece_length);
             if self.is_private {
@@ -2814,8 +2839,23 @@ impl TorrentSwarm {
         };
         if !ok {
             let _ = picker.write_failed(piece, block);
+            let prev_attempts = self
+                .write_failed_pieces
+                .get(&piece)
+                .map_or(0_u8, |&(_, a)| a);
+            let attempts = prev_attempts.saturating_add(1);
+            if attempts <= 5 {
+                let shift = u32::from(prev_attempts.min(4));
+                let delay_ms = 2_000_u64.saturating_mul(1_u64.checked_shl(shift).unwrap_or(16));
+                self.write_failed_pieces
+                    .insert(piece, (now_ms.saturating_add(delay_ms), attempts));
+            } else {
+                // Keep entry with sentinel u64::MAX so manual `resume()` still unlocks it.
+                self.write_failed_pieces.insert(piece, (u64::MAX, attempts));
+            }
             return effects;
         }
+        self.write_failed_pieces.remove(&piece);
         let _ = picker.mark_as_finished(piece, block, Some(peer_key.0));
 
         // Verify only once every block of `piece` has completed disk write (`BlockState::Finished`).
@@ -4043,6 +4083,29 @@ impl TorrentSwarm {
             self.retry_metadata_from_honest_peers(now_ms, &mut effects);
         }
 
+        // 1b. Unlock pieces whose transient disk write-failure backoff has elapsed.
+        if !self.write_failed_pieces.is_empty() {
+            let due_write_retries: Vec<u32> = self
+                .write_failed_pieces
+                .iter()
+                .filter_map(|(&p, &(retry_at, _))| (now_ms >= retry_at).then_some(p))
+                .collect();
+            if !due_write_retries.is_empty()
+                && let Some(ref mut picker) = self.picker
+            {
+                for p in &due_write_retries {
+                    let _ = picker.restore_piece(*p, false);
+                    if let Some(entry) = self.write_failed_pieces.get_mut(p) {
+                        entry.0 = u64::MAX;
+                    }
+                }
+                let peer_keys: Vec<PeerKey> = self.active_peers.keys().copied().collect();
+                for pk in peer_keys {
+                    self.fill_peer_pipeline(pk, now_ms, &mut effects);
+                }
+            }
+        }
+
         // 2. Roll per-peer smoothed rates, expire stalled requests, scale adaptive pipelines,
         // and run choker sweep.
         let blk_sz = self.config.picker_config.block_size.max(1);
@@ -4447,6 +4510,13 @@ impl TorrentSwarm {
         self.paused_for_exit_change = false;
         self.exit_rotation_resume_at_ms = None;
         self.awaiting_file_selection = false;
+        if !self.write_failed_pieces.is_empty()
+            && let Some(ref mut picker) = self.picker
+        {
+            for piece in self.write_failed_pieces.drain().map(|(p, _)| p) {
+                let _ = picker.restore_piece(piece, false);
+            }
+        }
         self.peer_table
             .set_max_entries(self.config.max_peers_per_torrent);
         if let Some(ts) = self.tracker_state.as_mut() {

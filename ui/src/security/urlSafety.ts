@@ -59,8 +59,16 @@ export function isSafeHttpOrRelativeUrl(rawUrl: string | null | undefined): bool
 
 /**
  * Validates that a stream URL resolves strictly to the daemon's `/api/v1/torrents/{id}/...` endpoint.
+ *
+ * When `allowResolvedAbsolute` is `true`, permits only desktop stream protocol origins
+ * (`diskrete-stream://localhost`, `http(s)://diskrete-stream.localhost`) or an `https:` URL
+ * pinned to `expectedOrigin` without embedded userinfo, query parameters, or fragments.
  */
-export function sanitizeStreamUrl(rawUrl: string | null | undefined, allowResolvedAbsolute = false): string | null {
+export function sanitizeStreamUrl(
+  rawUrl: string | null | undefined,
+  allowResolvedAbsolute = false,
+  expectedOrigin?: string,
+): string | null {
   if (!rawUrl) return null;
   const cleaned = stripControlAndLeadingWhitespace(rawUrl);
   if (!cleaned) return null;
@@ -83,20 +91,11 @@ export function sanitizeStreamUrl(rawUrl: string | null | undefined, allowResolv
   if (!allowResolvedAbsolute) return null;
   try {
     const parsed = new URL(cleaned);
-    if (parsed.search || parsed.hash) {
+    if (parsed.search || parsed.hash || parsed.username !== "" || parsed.password !== "") {
       return null;
     }
-    if (parsed.protocol === "https:") {
-      return resolvedStreamPath.test(parsed.pathname) ? parsed.toString() : null;
-    }
     if (parsed.protocol === "diskrete-stream:") {
-      if (
-        parsed.hostname !== "localhost" ||
-        parsed.port !== "" ||
-        parsed.username !== "" ||
-        parsed.password !== "" ||
-        !streamPath.test(parsed.pathname)
-      ) {
+      if (parsed.hostname !== "localhost" || parsed.port !== "" || !streamPath.test(parsed.pathname)) {
         return null;
       }
       return parsed.toString();
@@ -105,11 +104,19 @@ export function sanitizeStreamUrl(rawUrl: string | null | undefined, allowResolv
       (parsed.protocol === "http:" || parsed.protocol === "https:") &&
       parsed.hostname === "diskrete-stream.localhost" &&
       parsed.port === "" &&
-      parsed.username === "" &&
-      parsed.password === "" &&
       streamPath.test(parsed.pathname)
     ) {
       return parsed.toString();
+    }
+    if (parsed.protocol === "https:") {
+      if (!expectedOrigin) {
+        return null;
+      }
+      const normalizedExpected = new URL(expectedOrigin).origin.toLowerCase();
+      if (parsed.origin.toLowerCase() !== normalizedExpected) {
+        return null;
+      }
+      return resolvedStreamPath.test(parsed.pathname) ? parsed.toString() : null;
     }
     return null;
   } catch {

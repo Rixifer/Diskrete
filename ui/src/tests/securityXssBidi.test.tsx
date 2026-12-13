@@ -2,7 +2,10 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import App from "../App";
+import { PhonePairingModal } from "../components/PhonePairingModal";
+import { TrackerManagerModal } from "../components/TrackerManagerModal";
 import { inspectFilenameSafety } from "../security/filenameSafety";
+import { getRbacCapabilities } from "../security/rbac";
 import { sanitizeStreamUrl } from "../security/urlSafety";
 import type { BtDesktopBridge } from "../transport/ControlTransport";
 import { makeSyntheticTorrent, MockControlTransport } from "./mockTransport";
@@ -101,6 +104,29 @@ describe("Group 2: XSS Safety & Executable / Double-Extension / BiDi Spoof Banne
     expect(sanitizeStreamUrl("http://diskrete-stream.localhost:8080/api/v1/torrents/10/stream/1", true)).toBeNull();
     expect(sanitizeStreamUrl("diskrete-stream://localhost/api/v1/torrents/10/stream/1?token=1", true)).toBeNull();
     expect(sanitizeStreamUrl("http://diskrete-stream.localhost/api/v1/torrents/10/stream/1#x", true)).toBeNull();
+    // Reject embedded credentials and unpinned third-party https:// stream URLs.
+    expect(sanitizeStreamUrl("https://evil.example/api/v1/torrents/10/stream/1", true)).toBeNull();
+    expect(
+      sanitizeStreamUrl(
+        "https://user:pass@daemon.local:8443/api/v1/torrents/10/stream/1",
+        true,
+        "https://daemon.local:8443",
+      ),
+    ).toBeNull();
+    expect(
+      sanitizeStreamUrl(
+        "https://evil.example:8443/api/v1/torrents/10/stream/1",
+        true,
+        "https://daemon.local:8443",
+      ),
+    ).toBeNull();
+    expect(
+      sanitizeStreamUrl(
+        "https://daemon.local:8443/api/v1/torrents/10/stream/1",
+        true,
+        "https://daemon.local:8443",
+      ),
+    ).toBe("https://daemon.local:8443/api/v1/torrents/10/stream/1");
   });
 
   it("displays warning banner, per-file badges, and revealed BiDi markers for exe/double-ext/BiDi files", async () => {
@@ -255,5 +281,86 @@ describe("Group 2: XSS Safety & Executable / Double-Extension / BiDi Spoof Banne
     } finally {
       delete window.__BT_DESKTOP_BRIDGE__;
     }
+  });
+
+  it("clears ephemeral pairing secrets and tracker passkeys when modals close", async () => {
+    const user = userEvent.setup();
+    const transport = new MockControlTransport({ scope: "Admin", authenticated: true });
+    const caps = getRbacCapabilities("Admin");
+
+    const { rerender, unmount } = render(
+      <PhonePairingModal
+        open={true}
+        transport={transport}
+        capabilities={caps}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const mintBtn = screen.getByRole("button", { name: /Create Token/i });
+    await user.click(mintBtn);
+    await waitFor(() => {
+      expect(screen.getByTestId("minted-token-secret")).toBeInTheDocument();
+    });
+    await user.click(screen.getByTestId("generate-qr-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("qr-ticket-box")).toBeInTheDocument();
+    });
+
+    rerender(
+      <PhonePairingModal
+        open={false}
+        transport={transport}
+        capabilities={caps}
+        onClose={vi.fn()}
+      />,
+    );
+    rerender(
+      <PhonePairingModal
+        open={true}
+        transport={transport}
+        capabilities={caps}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(screen.queryByTestId("minted-token-secret")).toBeNull();
+    expect(screen.queryByTestId("qr-ticket-box")).toBeNull();
+    unmount();
+
+    const trackerModal = render(
+      <TrackerManagerModal
+        open={true}
+        transport={transport}
+        capabilities={caps}
+        onClose={vi.fn()}
+      />,
+    );
+    await user.click(screen.getByTestId("tracker-tab-batch"));
+    await user.click(screen.getByTestId("batch-op-rotate_passkey"));
+    const passkeyInput = screen.getByTestId("batch-new-passkey-input") as HTMLInputElement;
+    await user.type(passkeyInput, "super-secret-passkey-999");
+    expect(passkeyInput.value).toBe("super-secret-passkey-999");
+
+    trackerModal.rerender(
+      <TrackerManagerModal
+        open={false}
+        transport={transport}
+        capabilities={caps}
+        onClose={vi.fn()}
+      />,
+    );
+    trackerModal.rerender(
+      <TrackerManagerModal
+        open={true}
+        transport={transport}
+        capabilities={caps}
+        onClose={vi.fn()}
+      />,
+    );
+    await user.click(screen.getByTestId("tracker-tab-batch"));
+    await user.click(screen.getByTestId("batch-op-rotate_passkey"));
+    const reopenedInput = screen.getByTestId("batch-new-passkey-input") as HTMLInputElement;
+    expect(reopenedInput.value).toBe("");
+    trackerModal.unmount();
   });
 });

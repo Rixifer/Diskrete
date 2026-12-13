@@ -368,11 +368,20 @@ mod platform_unix {
     }
 
     pub(super) fn verify_unix_socket_mode_0600(path: &Path) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt as _;
         let meta = std::fs::symlink_metadata(path)?;
         if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "IPC path is not a regular Unix domain socket",
+            ));
+        }
+        // SAFETY: `geteuid()` takes no pointers and returns the effective UID of the calling process.
+        let our_uid = unsafe { libc::geteuid() };
+        if meta.uid() != our_uid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("IPC socket uid {} != current euid {our_uid}", meta.uid()),
             ));
         }
         let mode = meta.permissions().mode() & 0o777;
@@ -462,8 +471,8 @@ mod platform_win {
         WinBuiltinAdministratorsSid, WinLocalSystemSid,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-        OPEN_EXISTING, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+        CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, OPEN_EXISTING,
+        SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -855,15 +864,20 @@ mod platform_win {
         }
         wide.push(0);
 
+        const WIN_FILE_WRITE_DATA: u32 = 0x0000_0002;
+        const WIN_SECURITY_ANONYMOUS: u32 = 0x0000_0000;
+        const WIN_SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
         // SAFETY: `wide` is NUL-terminated UTF-16 naming a validated local Windows Named Pipe.
+        // Request only `FILE_GENERIC_READ | FILE_WRITE_DATA` (omitting `FILE_CREATE_PIPE_INSTANCE`)
+        // and pass `SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS` to block server impersonation.
         let handle = unsafe {
             CreateFileW(
                 wide.as_ptr(),
-                FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+                FILE_GENERIC_READ | WIN_FILE_WRITE_DATA,
                 0,
                 core::ptr::null(),
                 OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
+                FILE_ATTRIBUTE_NORMAL | WIN_SECURITY_SQOS_PRESENT | WIN_SECURITY_ANONYMOUS,
                 core::ptr::null_mut(),
             )
         };

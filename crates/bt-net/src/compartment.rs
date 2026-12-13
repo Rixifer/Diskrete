@@ -445,6 +445,7 @@ struct KillSwitchRegistry {
     last_known_index: Mutex<Option<InterfaceIndex>>,
     last_route_epoch: AtomicU64,
     next_reg_id: AtomicU64,
+    reconcile_lock: Mutex<()>,
     sockets: Mutex<BTreeMap<u64, LiveSocketEntry>>,
     watcher_started: AtomicBool,
     degraded_teardown_sent: AtomicBool,
@@ -476,6 +477,7 @@ impl KillSwitchRegistry {
             last_known_index: Mutex::new(initial_idx),
             last_route_epoch: AtomicU64::new(initial_re),
             next_reg_id: AtomicU64::new(1),
+            reconcile_lock: Mutex::new(()),
             sockets: Mutex::new(BTreeMap::new()),
             watcher_started: AtomicBool::new(false),
             degraded_teardown_sent: AtomicBool::new(false),
@@ -534,88 +536,99 @@ impl KillSwitchRegistry {
     }
 
     fn reconcile_and_teardown_with_refresh(&self, force_snapshot: bool) {
-        let closed = self.closed.load(Ordering::Acquire);
-        let healthy = self.interfaces.is_healthy();
-        let snap = if force_snapshot {
-            let mut rx = self
-                .watch_rx
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let _ = rx.borrow_and_update();
-            self.interfaces.snapshot()
-        } else {
-            self.latest_snapshot()
-        };
-        let iface_opt = find_iface_in_slice(&snap, &self.if_name);
-        let iface_up = iface_opt.is_some_and(|i| i.is_up);
-        let query_index = {
-            let mut last_idx = self
-                .last_known_index
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(iface) = iface_opt {
-                *last_idx = Some(iface.index);
-                Some(iface.index)
-            } else {
-                *last_idx
-            }
-        };
-        let cur_re = self.interfaces.route_epoch_for(query_index);
-        let prev_re = self.last_route_epoch.load(Ordering::Acquire);
-        let route_changed = cur_re != prev_re;
-        if route_changed {
-            self.last_route_epoch.store(cur_re, Ordering::Release);
-        }
-
         let mut shutdown_handles: Vec<std::net::TcpStream> = Vec::new();
-        let mut invalidated_any = false;
-        let should_teardown = {
-            let mut sockets = self
-                .sockets
+        let (closed, should_teardown) = {
+            // Serialize snapshot/route consumption with epoch bump and socket invalidation so
+            // concurrent `check_alive` and `register_socket_with_probe` calls can never observe
+            // cleared dirty state before `self.epoch` advances.
+            let _reconcile = self
+                .reconcile_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let cur_epoch = self.epoch.load(Ordering::Acquire);
-            let mut drop_ids = Vec::new();
-            for (&reg_id, entry) in &*sockets {
-                let valid = !closed
-                    && healthy
-                    && !route_changed
-                    && entry.bound_epoch == cur_epoch
-                    && iface_opt.is_some_and(|iface| {
-                        iface.is_up
-                            && iface.index == entry.bound_index
-                            && iface.contains_ip(entry.bound_ip)
-                            && entry
-                                .binding_probe
-                                .as_ref()
-                                .is_none_or(|probe| probe(iface))
-                    });
-                if !valid {
-                    drop_ids.push(reg_id);
-                }
-            }
-            for reg_id in drop_ids {
-                invalidated_any = true;
-                if let Some(mut entry) = sockets.remove(&reg_id)
-                    && let Some(s) = entry.tcp_shutdown.take()
-                {
-                    shutdown_handles.push(s);
-                }
-            }
-            let degraded_now = !healthy || !iface_up;
-            let newly_degraded = if degraded_now {
-                !self.degraded_teardown_sent.swap(true, Ordering::AcqRel)
+            let closed = self.closed.load(Ordering::Acquire);
+            let healthy = self.interfaces.is_healthy();
+            let snap = if force_snapshot {
+                let mut rx = self
+                    .watch_rx
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let _ = rx.borrow_and_update();
+                self.interfaces.snapshot()
             } else {
-                self.degraded_teardown_sent.store(false, Ordering::Release);
-                false
+                self.latest_snapshot()
             };
-            let newly_closed = closed && !self.closed_teardown_sent.swap(true, Ordering::AcqRel);
-            let should_teardown =
-                newly_closed || newly_degraded || route_changed || invalidated_any;
-            if should_teardown {
-                self.epoch.fetch_add(1, Ordering::AcqRel);
-            }
-            should_teardown
+            let iface_opt = find_iface_in_slice(&snap, &self.if_name);
+            let iface_up = iface_opt.is_some_and(|i| i.is_up);
+            let query_index = {
+                let mut last_idx = self
+                    .last_known_index
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(iface) = iface_opt {
+                    *last_idx = Some(iface.index);
+                    Some(iface.index)
+                } else {
+                    *last_idx
+                }
+            };
+            let cur_re = self.interfaces.route_epoch_for(query_index);
+            let prev_re = self.last_route_epoch.load(Ordering::Acquire);
+            let route_changed = cur_re != prev_re;
+
+            let mut invalidated_any = false;
+            let teardown = {
+                let mut sockets = self
+                    .sockets
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let cur_epoch = self.epoch.load(Ordering::Acquire);
+                let mut drop_ids = Vec::new();
+                for (&reg_id, entry) in &*sockets {
+                    let valid = !closed
+                        && healthy
+                        && !route_changed
+                        && entry.bound_epoch == cur_epoch
+                        && iface_opt.is_some_and(|iface| {
+                            iface.is_up
+                                && iface.index == entry.bound_index
+                                && iface.contains_ip(entry.bound_ip)
+                                && entry
+                                    .binding_probe
+                                    .as_ref()
+                                    .is_none_or(|probe| probe(iface))
+                        });
+                    if !valid {
+                        drop_ids.push(reg_id);
+                    }
+                }
+                for reg_id in drop_ids {
+                    invalidated_any = true;
+                    if let Some(mut entry) = sockets.remove(&reg_id)
+                        && let Some(s) = entry.tcp_shutdown.take()
+                    {
+                        shutdown_handles.push(s);
+                    }
+                }
+                let degraded_now = !healthy || !iface_up;
+                let newly_degraded = if degraded_now {
+                    !self.degraded_teardown_sent.swap(true, Ordering::AcqRel)
+                } else {
+                    self.degraded_teardown_sent.store(false, Ordering::Release);
+                    false
+                };
+                let newly_closed =
+                    closed && !self.closed_teardown_sent.swap(true, Ordering::AcqRel);
+                let should_teardown =
+                    newly_closed || newly_degraded || route_changed || invalidated_any;
+                if should_teardown {
+                    self.epoch.fetch_add(1, Ordering::AcqRel);
+                }
+                if route_changed {
+                    self.last_route_epoch.store(cur_re, Ordering::Release);
+                }
+                should_teardown
+            };
+            (closed, teardown)
         };
 
         for s in shutdown_handles {
@@ -649,12 +662,23 @@ impl KillSwitchRegistry {
         self.ensure_watcher_started();
         self.reconcile_and_teardown();
 
+        let _reconcile = self
+            .reconcile_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
         if self.closed.load(Ordering::Acquire) {
             return Err(NetError::CompartmentClosed {
                 reason: "compartment shut down".to_owned(),
             });
         }
         if !self.interfaces.is_healthy() {
+            return Err(NetError::KillSwitchEngaged {
+                interface: self.if_name.to_string(),
+            });
+        }
+        let route_epoch_now = self.interfaces.route_epoch_for(Some(iface.index));
+        if route_epoch_now != self.last_route_epoch.load(Ordering::Acquire) {
             return Err(NetError::KillSwitchEngaged {
                 interface: self.if_name.to_string(),
             });
@@ -693,6 +717,7 @@ impl KillSwitchRegistry {
             );
             cur_epoch
         };
+        drop(_reconcile);
 
         if self.closed.load(Ordering::Acquire) || self.epoch.load(Ordering::Acquire) != bound_epoch
         {
@@ -3068,7 +3093,13 @@ pub struct PassiveExternalIpVoter {
 impl PassiveExternalIpVoter {
     /// Records an external IP observation reported by a peer or DHT node.
     pub fn record_peer_vote(&mut self, reporter_ip: IpAddr, claimed_ip: IpAddr, now_ms: u64) {
-        self.record_vote_for_key(ReporterKey::from_peer_ip(reporter_ip), claimed_ip, now_ms);
+        let reporter = normalize_ip_cmp(reporter_ip);
+        let claimed = normalize_ip_cmp(claimed_ip);
+        // An IPv4 peer/DHT socket cannot observe our IPv6 source address (or vice versa).
+        if reporter.is_ipv4() != claimed.is_ipv4() {
+            return;
+        }
+        self.record_vote_for_key(ReporterKey::from_peer_ip(reporter), claimed, now_ms);
     }
 
     /// Records an external IP observation returned by a tracker announce (stripping paths/passkeys).

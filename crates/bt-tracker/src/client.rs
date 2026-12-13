@@ -613,10 +613,23 @@ impl CompartmentTrackerClient {
         }
 
         let reply = decode_http_announce_payload(&body)?;
-        Ok(
-            resolve_reply_non_compact_peers(reply, self.transport.policy(), self.transport.dns())
-                .await,
-        )
+        let resolve_deadline_ms = self
+            .clock
+            .now_ms()
+            .saturating_add(self.config.http_timeout_ms.min(5_000));
+        let resolved = self
+            .race_cancel_and_deadline(token, resolve_deadline_ms, async {
+                Ok::<_, TrackerError>(
+                    resolve_reply_non_compact_peers(
+                        reply,
+                        self.transport.policy(),
+                        self.transport.dns(),
+                    )
+                    .await,
+                )
+            })
+            .await?;
+        Ok(resolved)
     }
 
     async fn execute_http_get_with_redirects(

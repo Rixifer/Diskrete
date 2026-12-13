@@ -410,23 +410,16 @@ impl SqliteStateStore {
         taken.insert(clean.id, PendingOp::Upsert(Box::new(clean)));
         let now_ms = self.clock.now_ms();
         let taken_cl = taken.clone();
-        let res = self
-            .execute_retryable_tx(SyncDurability::Normal, move |tx| {
-                apply_pending_ops_in_tx(tx, &taken_cl, now_ms)
-            })
-            .await;
-        match res {
-            Ok(()) => {
-                self.last_flush_ms
-                    .store(self.clock.now_ms(), Ordering::Release);
-                let _ = restrict_db_files(&self.config.db_path);
-                Ok(())
-            }
-            Err(err) => {
-                self.restore_pending_ops(taken);
-                Err(err)
-            }
-        }
+        let ops_guard = PendingOpsGuard::new(self, taken, None);
+        self.execute_retryable_tx(SyncDurability::Normal, move |tx| {
+            apply_pending_ops_in_tx(tx, &taken_cl, now_ms)
+        })
+        .await?;
+        ops_guard.commit();
+        self.last_flush_ms
+            .store(self.clock.now_ms(), Ordering::Release);
+        let _ = restrict_db_files(&self.config.db_path);
+        Ok(())
     }
 
     /// Updates a torrent's `paused` state and immediately performs a durable `FULL` commit
@@ -452,6 +445,7 @@ impl SqliteStateStore {
 
         let now_ms = self.clock.now_ms();
         let taken_cl = taken.clone();
+        let ops_guard = PendingOpsGuard::new(self, taken, None);
         let res = self
             .execute_retryable_tx(SyncDurability::Full, move |tx| {
                 apply_pending_ops_in_tx(tx, &taken_cl, now_ms)?;
@@ -472,19 +466,20 @@ impl SqliteStateStore {
 
         match res {
             Ok(()) => {
+                ops_guard.commit();
                 self.last_flush_ms
                     .store(self.clock.now_ms(), Ordering::Release);
                 let _ = restrict_db_files(&self.config.db_path);
                 Ok(())
             }
             Err(StateError::DbError(msg)) if msg.contains("QueryReturnedNoRows") => {
-                self.restore_pending_ops(taken);
+                drop(ops_guard);
                 Err(StateError::CorruptResume(format!(
                     "torrent {id:?} not found for pause/resume"
                 )))
             }
             Err(err) => {
-                self.restore_pending_ops(taken);
+                drop(ops_guard);
                 Err(err)
             }
         }
@@ -573,24 +568,16 @@ impl SqliteStateStore {
         let count = taken.len();
         let now_ms = self.clock.now_ms();
         let taken_cl = taken.clone();
-        let res = self
-            .execute_retryable_tx(sync_mode, move |tx| {
-                apply_pending_ops_in_tx(tx, &taken_cl, now_ms)
-            })
-            .await;
-
-        match res {
-            Ok(()) => {
-                self.last_flush_ms
-                    .store(self.clock.now_ms(), Ordering::Release);
-                let _ = restrict_db_files(&self.config.db_path);
-                Ok(count)
-            }
-            Err(err) => {
-                self.restore_pending_ops(taken);
-                Err(err)
-            }
-        }
+        let ops_guard = PendingOpsGuard::new(self, taken, None);
+        self.execute_retryable_tx(sync_mode, move |tx| {
+            apply_pending_ops_in_tx(tx, &taken_cl, now_ms)
+        })
+        .await?;
+        ops_guard.commit();
+        self.last_flush_ms
+            .store(self.clock.now_ms(), Ordering::Release);
+        let _ = restrict_db_files(&self.config.db_path);
+        Ok(count)
     }
 
     fn take_pending_ops(&self) -> BTreeMap<TorrentId, PendingOp> {
@@ -607,7 +594,52 @@ impl SqliteStateStore {
             }
         }
     }
+}
 
+/// RAII cancellation guard ensuring drained `pending.ops` and `active_removals` are restored
+/// if an async SQLite flush/remove future fails or is dropped mid-`.await`.
+struct PendingOpsGuard<'a> {
+    store: &'a SqliteStateStore,
+    ops: Option<BTreeMap<TorrentId, PendingOp>>,
+    active_removal: Option<TorrentId>,
+}
+
+impl<'a> PendingOpsGuard<'a> {
+    fn new(
+        store: &'a SqliteStateStore,
+        ops: BTreeMap<TorrentId, PendingOp>,
+        active_removal: Option<TorrentId>,
+    ) -> Self {
+        Self {
+            store,
+            ops: Some(ops),
+            active_removal,
+        }
+    }
+
+    fn commit(mut self) {
+        self.ops = None;
+        if let Some(id) = self.active_removal.take() {
+            let mut pending = self.store.pending.lock();
+            pending.ops.remove(&id);
+            pending.active_removals.remove(&id);
+        }
+    }
+}
+
+impl Drop for PendingOpsGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.active_removal.take() {
+            let mut pending = self.store.pending.lock();
+            pending.active_removals.remove(&id);
+        }
+        if let Some(ops) = self.ops.take() {
+            self.store.restore_pending_ops(ops);
+        }
+    }
+}
+
+impl SqliteStateStore {
     async fn execute_retryable_tx<F>(
         &self,
         sync_mode: SyncDurability,
@@ -836,42 +868,29 @@ impl StateStore for SqliteStateStore {
     fn remove_torrent(&self, id: TorrentId) -> BoxFuture<'_, Result<(), StateError>> {
         Box::pin(async move {
             let _flush_guard = self.flush_lock.lock().await;
-            let mut taken = {
+            let mut taken_for_tx = {
                 let mut pending = self.pending.lock();
                 pending.active_removals.insert(id);
                 let mut map = std::mem::take(&mut pending.ops);
                 map.insert(id, PendingOp::Remove);
                 map
             };
-            let _ = &mut taken;
+            let mut rollback_ops = taken_for_tx.clone();
+            rollback_ops.remove(&id);
+            let ops_guard = PendingOpsGuard::new(self, rollback_ops, Some(id));
+            let _ = &mut taken_for_tx;
 
             let now_ms = self.clock.now_ms();
-            let taken_cl = taken.clone();
-            let res = self
-                .execute_retryable_tx(SyncDurability::Normal, move |tx| {
-                    apply_pending_ops_in_tx(tx, &taken_cl, now_ms)
-                })
-                .await;
+            self.execute_retryable_tx(SyncDurability::Normal, move |tx| {
+                apply_pending_ops_in_tx(tx, &taken_for_tx, now_ms)
+            })
+            .await?;
 
-            {
-                let mut pending = self.pending.lock();
-                pending.ops.remove(&id);
-                pending.active_removals.remove(&id);
-            }
-
-            match res {
-                Ok(()) => {
-                    self.last_flush_ms
-                        .store(self.clock.now_ms(), Ordering::Release);
-                    let _ = restrict_db_files(&self.config.db_path);
-                    Ok(())
-                }
-                Err(err) => {
-                    taken.remove(&id);
-                    self.restore_pending_ops(taken);
-                    Err(err)
-                }
-            }
+            ops_guard.commit();
+            self.last_flush_ms
+                .store(self.clock.now_ms(), Ordering::Release);
+            let _ = restrict_db_files(&self.config.db_path);
+            Ok(())
         })
     }
 
@@ -881,15 +900,12 @@ impl StateStore for SqliteStateStore {
             let taken = self.take_pending_ops();
             let now_ms = self.clock.now_ms();
             let taken_cl = taken.clone();
-            let tx_res = self
-                .execute_retryable_tx(SyncDurability::Full, move |tx| {
-                    apply_pending_ops_in_tx(tx, &taken_cl, now_ms)
-                })
-                .await;
-            if let Err(err) = tx_res {
-                self.restore_pending_ops(taken);
-                return Err(err);
-            }
+            let ops_guard = PendingOpsGuard::new(self, taken, None);
+            self.execute_retryable_tx(SyncDurability::Full, move |tx| {
+                apply_pending_ops_in_tx(tx, &taken_cl, now_ms)
+            })
+            .await?;
+            ops_guard.commit();
             self.run_wal_checkpoint_truncate().await?;
             self.last_flush_ms
                 .store(self.clock.now_ms(), Ordering::Release);

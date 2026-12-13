@@ -645,13 +645,21 @@ async fn handle_http_request<S: StreamIo>(
         wire::extract_session_cookie(head.headers.get("cookie").map(String::as_str));
 
     let auth_ctx_res = if bearer.is_some() || session_cookie.is_some() {
-        runtime
-            .auth
-            .authenticate_secret(bearer, session_cookie)
-            .map(|mut ctx| {
+        if !origin.is_local_ipc() {
+            runtime.auth.check_failed_secret_rate_limit(effective_ip)?;
+        }
+        match runtime.auth.authenticate_secret(bearer, session_cookie) {
+            Ok(mut ctx) => {
                 ctx.is_local_ipc = origin.is_local_ipc();
-                ctx
-            })
+                Ok(ctx)
+            }
+            Err(err) => {
+                if !origin.is_local_ipc() {
+                    runtime.auth.record_failed_secret_auth(effective_ip)?;
+                }
+                Err(err)
+            }
+        }
     } else if origin.is_local_ipc() && !runtime.security.require_local_ipc_auth {
         Ok(AuthContext {
             scope: RbacScope::Admin,
@@ -772,9 +780,12 @@ async fn handle_qbt_http_request<S: StreamIo>(
     let qbt_sid = wire::extract_qbt_sid_cookie(head.headers.get("cookie").map(String::as_str));
 
     let auth_ctx_res = if bearer.is_some() || qbt_sid.is_some() {
-        runtime
+        if !origin.is_local_ipc() {
+            runtime.auth.check_failed_secret_rate_limit(effective_ip)?;
+        }
+        match runtime
             .auth
-            .authenticate_secret(bearer, qbt_sid)
+            .authenticate_qbt_secret(bearer, qbt_sid)
             .and_then(|mut ctx| {
                 ctx.is_local_ipc = origin.is_local_ipc();
                 let scope_ok = if ctx.via_cookie {
@@ -787,7 +798,15 @@ async fn handle_qbt_http_request<S: StreamIo>(
                 } else {
                     Err(ControlError::Api(ApiError::Unauthorized))
                 }
-            })
+            }) {
+            Ok(ctx) => Ok(ctx),
+            Err(err) => {
+                if !origin.is_local_ipc() {
+                    runtime.auth.record_failed_secret_auth(effective_ip)?;
+                }
+                Err(err)
+            }
+        }
     } else if origin.is_local_ipc() && !runtime.security.require_local_ipc_auth {
         Ok(AuthContext {
             scope: RbacScope::Admin,

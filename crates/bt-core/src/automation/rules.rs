@@ -617,7 +617,11 @@ impl RssAutoDownloader {
             let items = match self.fetch_feed_with_backend(&feed.url, parser).await {
                 Ok(it) => it,
                 Err(err) => {
-                    report.errors.push(format!("feed '{}': {err}", feed.url));
+                    let safe_feed = bt_state::redact_sensitive(&feed.url);
+                    let safe_err = bt_state::redact_sensitive(&err.to_string());
+                    report
+                        .errors
+                        .push(format!("feed '{safe_feed}': {safe_err}"));
                     continue;
                 }
             };

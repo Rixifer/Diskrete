@@ -18,7 +18,8 @@ Please allow reasonable time for investigation and a patch before public disclos
 
 | Version | Status |
 |---|---|
-| `0.3.x` | Supported |
+| `0.4.x` | Supported |
+| `0.3.x` | Security fixes / upgrade recommended |
 
 ---
 
@@ -34,7 +35,7 @@ Clean startup performs zero background telemetry, analytics, or update requests 
 
 When a user triggers a check manually (`diskrete-ctl check-release` or desktop UI/API) or explicitly enables scheduled checks (`6` to `168` hours), manifest, signature, and artifact fetches route strictly over HTTPS through the active network compartment with SSRF, IDNA/punycode, embedded-credential, and redirect-downgrade guards, bounded payload sizes (`256 KiB` manifest, `4 KiB` signature, `256 MiB` artifact), and zero telemetry headers.
 
-Manifests are verified strictly with `ed25519_dalek::VerifyingKey::verify_strict` against the compile-time pinned public key (`DISKRETE_PINNED_RELEASE_PUBKEY_HEX`, failing closed when unconfigured), with SemVer 2.0.0 anti-downgrade, `expires_at` expiry checks, and a persisted monotonic `min_seq` floor in SQLite `app_meta`. Downloaded installers stream to owner-only `<state_dir>/updates/<version>/<filename>.part`, unlink on any size or SHA-256 mismatch, and never auto-execute. Desktop folder reveal under `<state_dir>/updates/<version>/` rejects symlinks, reparse points, and `..` traversal. `/api/v1/system/updates*` requires `ManageUpdates` (`DesktopUi` or `Admin`), and `DesktopUi` is blocked with `403` from setting or clearing `manifest_url` (`Admin`-only).
+Manifests are verified strictly with `ed25519_dalek::VerifyingKey::verify_strict` against the compile-time pinned public key (`DISKRETE_PINNED_RELEASE_PUBKEY_HEX`, failing closed when unconfigured), with SemVer 2.0.0 anti-downgrade, `expires_at` expiry checks, and a persisted monotonic `min_seq` floor in SQLite `app_meta`. Downloaded installers stream to owner-only `<state_dir>/updates/<version>/<filename>.part`, unlink on any size or SHA-256 mismatch, and never auto-execute in the background. On standalone Windows and Linux AppImage desktop installs, an explicit user-triggered in-place install requires matching `target_triple` and `recommended_artifact`, a native OS confirmation dialog (outside WebView control) showing the exact version, filename, and SHA-256 prefix, and handle-pinned size and SHA-256 re-verification (`FILE_SHARE_READ`-only handle held across `CreateProcessW` on Windows; ancestor-symlink-free, owner-owned non-group/world-writable `0700` CSPRNG staging and atomic rename on Linux). Desktop folder reveal under `<state_dir>/updates/<version>/` rejects symlinks, reparse points, and `..` traversal. `/api/v1/system/updates*` requires `ManageUpdates` (`DesktopUi` or `Admin`), and `DesktopUi` is blocked with `403` from setting or clearing `manifest_url` (`Admin`-only).
 
 ### Memory Safety & Minimal `unsafe`
 

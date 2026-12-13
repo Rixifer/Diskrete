@@ -504,8 +504,9 @@ impl WebSeedClient {
             )
             .await?;
         if resp.status != 200 {
+            let safe_url = bt_state::redact_sensitive(url);
             return Err(CoreError::Net(NetError::PolicyRejected(format!(
-                "HTTP status {} rejected for {url}",
+                "HTTP status {} rejected for {safe_url}",
                 resp.status
             ))));
         }
@@ -621,7 +622,7 @@ impl WebSeedClient {
         let parsed = parse_tracker_url_basic(raw)?;
         if !matches!(parsed.scheme, TrackerScheme::Http | TrackerScheme::Https) {
             return Err(CoreError::Tracker(TrackerError::UnsupportedScheme(
-                raw.to_owned(),
+                bt_state::redact_sensitive(raw),
             )));
         }
         if !self.config.allow_idna {
