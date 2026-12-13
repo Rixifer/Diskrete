@@ -1784,27 +1784,27 @@ mod tests {
 
     fn test_manifest() -> ReleaseManifest {
         ReleaseManifest {
-            version: "0.4.0".to_owned(),
-            tag: "v0.4.0".to_owned(),
+            version: "0.5.0".to_owned(),
+            tag: "v0.5.0".to_owned(),
             published_at: "2026-12-09T00:00:00Z".to_owned(),
             seq: Some(4),
             expires_at: None,
             artifacts: vec![
                 ReleaseArtifact {
                     target: "x86_64-pc-windows-msvc".to_owned(),
-                    filename: "diskrete-v0.4.0-x86_64-pc-windows-msvc.zip".to_owned(),
+                    filename: "diskrete-v0.5.0-x86_64-pc-windows-msvc.zip".to_owned(),
                     sha256: "a".repeat(64),
                     size_bytes: 100,
                 },
                 ReleaseArtifact {
                     target: "x86_64-pc-windows-msvc".to_owned(),
-                    filename: "Diskrete_0.4.0_x64_en-US.msi".to_owned(),
+                    filename: "Diskrete_0.5.0_x64_en-US.msi".to_owned(),
                     sha256: "b".repeat(64),
                     size_bytes: 200,
                 },
                 ReleaseArtifact {
                     target: "universal-apple-darwin".to_owned(),
-                    filename: "Diskrete_0.4.0_universal.dmg".to_owned(),
+                    filename: "Diskrete_0.5.0_universal.dmg".to_owned(),
                     sha256: "c".repeat(64),
                     size_bytes: 300,
                 },
@@ -1816,13 +1816,13 @@ mod tests {
                 },
                 ReleaseArtifact {
                     target: "x86_64-unknown-linux-gnu".to_owned(),
-                    filename: "Diskrete_0.4.0_amd64.AppImage".to_owned(),
+                    filename: "Diskrete_0.5.0_amd64.AppImage".to_owned(),
                     sha256: "e".repeat(64),
                     size_bytes: 400,
                 },
                 ReleaseArtifact {
                     target: "aarch64-unknown-linux-gnu".to_owned(),
-                    filename: "diskrete-v0.4.0-aarch64-unknown-linux-gnu.tar.gz".to_owned(),
+                    filename: "diskrete-v0.5.0-aarch64-unknown-linux-gnu.tar.gz".to_owned(),
                     sha256: "f".repeat(64),
                     size_bytes: 500,
                 },
@@ -1923,12 +1923,12 @@ mod tests {
         assert_eq!(
             derive_artifact_url(
                 "https://github.com/Rixifer/Diskrete/releases/latest/download/release-manifest.json",
-                "Diskrete_0.4.0_x64_en-US.msi"
+                "Diskrete_0.5.0_x64_en-US.msi"
             )
             .ok()
             .as_deref(),
             Some(
-                "https://github.com/Rixifer/Diskrete/releases/latest/download/Diskrete_0.4.0_x64_en-US.msi"
+                "https://github.com/Rixifer/Diskrete/releases/latest/download/Diskrete_0.5.0_x64_en-US.msi"
             )
         );
         assert!(derive_artifact_url("https://203.0.113.42/manifest.json", "../evil").is_err());
@@ -1938,12 +1938,12 @@ mod tests {
             select_platform_artifact(&manifest, "x86_64-pc-windows-msvc", None)
                 .ok()
                 .map(|a| a.filename.as_str()),
-            Some("Diskrete_0.4.0_x64_en-US.msi")
+            Some("Diskrete_0.5.0_x64_en-US.msi")
         );
         let mut win_exe_manifest = manifest.clone();
         win_exe_manifest.artifacts.push(ReleaseArtifact {
             target: "x86_64-pc-windows-msvc".to_owned(),
-            filename: "Diskrete_0.4.0_x64-setup.exe".to_owned(),
+            filename: "Diskrete_0.5.0_x64-setup.exe".to_owned(),
             sha256: "1".repeat(64),
             size_bytes: 250,
         });
@@ -1951,25 +1951,25 @@ mod tests {
             select_platform_artifact(&win_exe_manifest, "x86_64-pc-windows-msvc", None)
                 .ok()
                 .map(|a| a.filename.as_str()),
-            Some("Diskrete_0.4.0_x64-setup.exe")
+            Some("Diskrete_0.5.0_x64-setup.exe")
         );
         assert_eq!(
             select_platform_artifact(&manifest, "aarch64-apple-darwin", None)
                 .ok()
                 .map(|a| a.filename.as_str()),
-            Some("Diskrete_0.4.0_universal.dmg")
+            Some("Diskrete_0.5.0_universal.dmg")
         );
         assert_eq!(
             select_platform_artifact(&manifest, "x86_64-unknown-linux-gnu", None)
                 .ok()
                 .map(|a| a.filename.as_str()),
-            Some("Diskrete_0.4.0_amd64.AppImage")
+            Some("Diskrete_0.5.0_amd64.AppImage")
         );
         assert_eq!(
             select_platform_artifact(&manifest, "aarch64-unknown-linux-gnu", None)
                 .ok()
                 .map(|a| a.filename.as_str()),
-            Some("diskrete-v0.4.0-aarch64-unknown-linux-gnu.tar.gz")
+            Some("diskrete-v0.5.0-aarch64-unknown-linux-gnu.tar.gz")
         );
     }
 

@@ -19,8 +19,8 @@ use crate::krpc::{
 use crate::routing::{InsertOutcome, KBUCKET_SIZE, RoutingTable, xor_distance};
 use crate::{DhtAction, DhtEngine, DhtError, DhtNodeId};
 
-/// Canonical 4-byte Diskrete DHT KRPC version (`"DK03"`).
-pub const DEFAULT_CLIENT_VERSION: [u8; 4] = *b"DK03";
+/// Canonical 4-byte Diskrete DHT KRPC version (`"DK04"`).
+pub const DEFAULT_CLIENT_VERSION: [u8; 4] = *b"DK04";
 const ALPHA_CONCURRENCY: usize = 6;
 const MAX_PENDING_QUERIES: usize = 1024;
 const MAX_ACTIVE_LOOKUPS: usize = 128;
@@ -2042,7 +2042,7 @@ mod sec_tests {
             panic!("expected query packet");
         };
         let decoded = decode_krpc_packet(payload).unwrap_or_else(|e| panic!("decode: {e}"));
-        assert_eq!(decoded.version.as_deref(), Some(b"DK03".as_slice()));
+        assert_eq!(decoded.version.as_deref(), Some(b"DK04".as_slice()));
 
         eng1.set_stealth_mode(true);
         let stealth_actions = eng1

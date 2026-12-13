@@ -4362,7 +4362,7 @@ mod tests {
             r"\\attacker\share\Diskrete",
             r#"C:\Users\bad"dir\Diskrete"#,
             r"C:\Users\%APPDATA%\Diskrete",
-            r"C:\Program Files\WindowsApps\org.diskrete.desktop_0.3.3.0_x64",
+            r"C:\Program Files\WindowsApps\org.diskrete.desktop_0.4.0.0_x64",
         ] {
             assert!(
                 sanitize_windows_inno_dir(Path::new(bad)).is_err(),
@@ -4377,7 +4377,7 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         let base = confined_scratch_dir("appimage-target");
-        let appimage = base.join("Diskrete_0.3.3_amd64.AppImage");
+        let appimage = base.join("Diskrete_0.4.0_amd64.AppImage");
         std::fs::write(&appimage, b"appimage-bytes").unwrap_or_else(|e| panic!("write: {e}"));
         assert_eq!(
             validate_linux_appimage_target(&appimage).ok().as_deref(),

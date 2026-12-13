@@ -273,7 +273,7 @@ try {
           return {
             status: 200,
             data: {
-              current_version: "0.3.3",
+              current_version: "0.4.0",
               target_triple: "x86_64-unknown-linux-gnu",
               install_method: "standalone",
               package_manager_hint: null,

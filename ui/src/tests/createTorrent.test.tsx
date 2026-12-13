@@ -32,7 +32,7 @@ function makeCreatorTransport(
     mintToken: vi.fn(),
     revokeToken: vi.fn(),
     getStatus: vi.fn(async () => ({
-      client_version: "0.3.3",
+      client_version: "0.4.0",
       compartment_policy: "Clearnet",
       compartment_ready: true,
       client_ip: "127.0.0.1",

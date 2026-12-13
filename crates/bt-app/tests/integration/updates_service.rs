@@ -359,22 +359,22 @@ async fn updates_service_compartment_check_verified_download_and_sqlite_persiste
 
     let signing_key = SigningKey::from_bytes(&[0x44_u8; 32]);
     let pubkey_hex = hex_encode(signing_key.verifying_key().as_bytes());
-    let msi_payload = b"verified-windows-msi-installer-bytes-0.4.0".to_vec();
+    let msi_payload = b"verified-windows-msi-installer-bytes-0.5.0".to_vec();
     let (_, m04_bytes, m04_sig) = signed_manifest_and_sig(
         &signing_key,
-        "0.4.0",
+        "0.5.0",
         Some(10),
         "x86_64-pc-windows-msvc",
-        "Diskrete_0.4.0_x64_en-US.msi",
+        "Diskrete_0.5.0_x64_en-US.msi",
         &msi_payload,
     );
     let chunked_payload = vec![0x5A_u8; 9_123];
     let (_, m05_bytes, m05_sig) = signed_manifest_and_sig(
         &signing_key,
-        "0.5.0",
+        "0.6.0",
         Some(12),
         "x86_64-pc-windows-msvc",
-        "Diskrete_0.5.0_x64_en-US.msi",
+        "Diskrete_0.6.0_x64_en-US.msi",
         &chunked_payload,
     );
 
@@ -388,7 +388,7 @@ async fn updates_service_compartment_check_verified_download_and_sqlite_persiste
             MockRouteReply::Bytes(m04_sig),
         ),
         (
-            "/Diskrete_0.4.0_x64_en-US.msi".to_owned(),
+            "/Diskrete_0.5.0_x64_en-US.msi".to_owned(),
             MockRouteReply::Bytes(msi_payload.clone()),
         ),
         (
@@ -400,7 +400,7 @@ async fn updates_service_compartment_check_verified_download_and_sqlite_persiste
             MockRouteReply::Bytes(m05_sig),
         ),
         (
-            "/chunked/Diskrete_0.5.0_x64_en-US.msi".to_owned(),
+            "/chunked/Diskrete_0.6.0_x64_en-US.msi".to_owned(),
             MockRouteReply::Chunked(chunked_payload.clone()),
         ),
     ])));
@@ -469,7 +469,7 @@ async fn updates_service_compartment_check_verified_download_and_sqlite_persiste
 
     daemon.updater().set_pinned_pubkey_hex(Some(pubkey_hex));
     daemon.updater().set_tls_config(client_tls);
-    daemon.updater().set_current_version("0.3.3");
+    daemon.updater().set_current_version("0.4.0");
     daemon.updater().set_target_triple("x86_64-pc-windows-msvc");
 
     let admin_cli = ControlClient::for_local_ipc(daemon.local_ipc_endpoint().clone())
@@ -578,14 +578,14 @@ async fn updates_service_compartment_check_verified_download_and_sqlite_persiste
     let cand = checked
         .candidate
         .unwrap_or_else(|| panic!("expected candidate view"));
-    assert_eq!(cand.version, "0.4.0");
+    assert_eq!(cand.version, "0.5.0");
     assert!(cand.signature_verified);
     assert!(cand.is_newer_than_current);
     assert_eq!(
         cand.recommended_artifact
             .as_ref()
             .map(|a| a.filename.as_str()),
-        Some("Diskrete_0.4.0_x64_en-US.msi")
+        Some("Diskrete_0.5.0_x64_en-US.msi")
     );
     let persisted_seq_bytes = must(
         state.load_meta(UPDATES_MIN_SEQ_META_KEY).await,
@@ -607,11 +607,11 @@ async fn updates_service_compartment_check_verified_download_and_sqlite_persiste
     );
     assert!(dl.verified);
     assert!(!dl.already_downloaded);
-    assert_eq!(dl.filename, "Diskrete_0.4.0_x64_en-US.msi");
+    assert_eq!(dl.filename, "Diskrete_0.5.0_x64_en-US.msi");
     let final_path = data_dir
         .join("updates")
-        .join("0.4.0")
-        .join("Diskrete_0.4.0_x64_en-US.msi");
+        .join("0.5.0")
+        .join("Diskrete_0.5.0_x64_en-US.msi");
     assert_eq!(PathBuf::from(&dl.downloaded_path), final_path);
     assert_eq!(
         must(std::fs::read(&final_path), "read downloaded msi"),
@@ -620,8 +620,8 @@ async fn updates_service_compartment_check_verified_download_and_sqlite_persiste
     assert!(
         !data_dir
             .join("updates")
-            .join("0.4.0")
-            .join("Diskrete_0.4.0_x64_en-US.msi.part")
+            .join("0.5.0")
+            .join("Diskrete_0.5.0_x64_en-US.msi.part")
             .exists()
     );
 
@@ -656,8 +656,8 @@ async fn updates_service_compartment_check_verified_download_and_sqlite_persiste
     assert!(!dl_chunked.already_downloaded);
     let chunked_path = data_dir
         .join("updates")
-        .join("0.5.0")
-        .join("Diskrete_0.5.0_x64_en-US.msi");
+        .join("0.6.0")
+        .join("Diskrete_0.6.0_x64_en-US.msi");
     assert_eq!(
         must(std::fs::read(&chunked_path), "read chunked msi"),
         chunked_payload
@@ -813,7 +813,7 @@ async fn updates_service_rejects_tampered_hash_size_rollback_and_cleans_part_fil
         None,
         shutdown_rx.clone(),
     );
-    updater.set_current_version("0.3.3");
+    updater.set_current_version("0.4.0");
     updater.set_target_triple("x86_64-unknown-linux-gnu");
 
     // Unconfigured pinned key fails closed before making any network request.
@@ -911,7 +911,7 @@ async fn updates_service_rejects_tampered_hash_size_rollback_and_cleans_part_fil
         shutdown_rx,
     );
     reloaded.set_pinned_pubkey_hex(Some(pubkey_hex));
-    reloaded.set_current_version("0.3.3");
+    reloaded.set_current_version("0.4.0");
     assert!(bt_api::UpdateService::check_now(&*reloaded).await.is_err());
 
     let _ = must(
@@ -1180,7 +1180,7 @@ async fn updates_service_background_stages_standalone_and_detects_prestaged_arti
         shutdown_rx.clone(),
     );
     pkg_updater.set_pinned_pubkey_hex(Some(pubkey_hex.clone()));
-    pkg_updater.set_current_version("0.3.3");
+    pkg_updater.set_current_version("0.4.0");
     pkg_updater.set_target_triple("x86_64-pc-windows-msvc");
     pkg_updater.set_install_environment(bt_app::InstallEnvironment {
         install_method: "package_manager",
@@ -1225,7 +1225,7 @@ async fn updates_service_background_stages_standalone_and_detects_prestaged_arti
         shutdown_rx.clone(),
     );
     standalone_updater.set_pinned_pubkey_hex(Some(pubkey_hex.clone()));
-    standalone_updater.set_current_version("0.3.3");
+    standalone_updater.set_current_version("0.4.0");
     standalone_updater.set_target_triple("x86_64-pc-windows-msvc");
     standalone_updater.set_install_environment(bt_app::InstallEnvironment {
         install_method: "standalone",
@@ -1285,7 +1285,7 @@ async fn updates_service_background_stages_standalone_and_detects_prestaged_arti
         shutdown_rx,
     );
     fresh_updater.set_pinned_pubkey_hex(Some(pubkey_hex));
-    fresh_updater.set_current_version("0.3.3");
+    fresh_updater.set_current_version("0.4.0");
     fresh_updater.set_target_triple("x86_64-pc-windows-msvc");
     fresh_updater.set_install_environment(bt_app::InstallEnvironment {
         install_method: "standalone",

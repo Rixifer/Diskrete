@@ -20,7 +20,7 @@ const INSECURE_MANIFEST_URL = `${HTTP_PREFIX}mirror.example/diskrete/release-man
 
 function makeCandidateSnapshot(overrides: Partial<UpdateStatusSnapshot> = {}): UpdateStatusSnapshot {
   return {
-    current_version: "0.3.3",
+    current_version: "0.4.0",
     target_triple: "x86_64-pc-windows-msvc",
     install_method: "standalone",
     package_manager_hint: null,
@@ -37,8 +37,8 @@ function makeCandidateSnapshot(overrides: Partial<UpdateStatusSnapshot> = {}): U
     last_checked_unix_secs: 1_700_000_000,
     last_error: null,
     candidate: {
-      version: "0.4.0",
-      tag: "v0.4.0",
+      version: "0.5.0",
+      tag: "v0.5.0",
       published_at: "2026-12-09T12:00:00Z",
       seq: 4,
       expires_at: null,
@@ -47,14 +47,14 @@ function makeCandidateSnapshot(overrides: Partial<UpdateStatusSnapshot> = {}): U
       manifest_sha256: "a".repeat(64),
       recommended_artifact: {
         target: "x86_64-pc-windows-msvc",
-        filename: `diskrete-0.4.0-${RLO}x86_64.msi`,
+        filename: `diskrete-0.5.0-${RLO}x86_64.msi`,
         sha256: "b".repeat(64),
         size_bytes: 24 * 1024 * 1024,
       },
       artifacts: [
         {
           target: "x86_64-pc-windows-msvc",
-          filename: `diskrete-0.4.0-${RLO}x86_64.msi`,
+          filename: `diskrete-0.5.0-${RLO}x86_64.msi`,
           sha256: "b".repeat(64),
           size_bytes: 24 * 1024 * 1024,
         },
@@ -82,7 +82,7 @@ describe("Verified Updater Settings UI", () => {
       expect(transport.getUpdateStatusSpy).toHaveBeenCalledTimes(1);
     });
 
-    expect(screen.getByTestId("updates-current-version")).toHaveTextContent("0.3.3");
+    expect(screen.getByTestId("updates-current-version")).toHaveTextContent("0.4.0");
     expect(screen.getByTestId("updates-target-triple")).toHaveTextContent(
       "x86_64-pc-windows-msvc",
     );
@@ -128,8 +128,8 @@ describe("Verified Updater Settings UI", () => {
     const user = userEvent.setup();
     const upToDateSnap = makeCandidateSnapshot({
       candidate: {
-        version: "0.3.3",
-        tag: "v0.3.3",
+        version: "0.4.0",
+        tag: "v0.4.0",
         published_at: "2026-12-01T00:00:00Z",
         seq: 3,
         expires_at: null,
@@ -161,7 +161,7 @@ describe("Verified Updater Settings UI", () => {
     expect(screen.getByTestId("updates-signature-badge")).toHaveTextContent("Ed25519 verified");
     unmount();
 
-    const rawDownloadedPath = `/state/updates/0.4.0/diskrete-0.4.0-${RLO}x86_64.msi`;
+    const rawDownloadedPath = `/state/updates/0.5.0/diskrete-0.5.0-${RLO}x86_64.msi`;
     const revealPath = vi.fn(async (_p: string) => undefined);
     window.__BT_DESKTOP_BRIDGE__ = {
       request: vi.fn(),
@@ -180,10 +180,10 @@ describe("Verified Updater Settings UI", () => {
         },
         checkUpdatesResult: candidateSnap,
         downloadUpdateResult: {
-          version: "0.4.0",
-          tag: "v0.4.0",
+          version: "0.5.0",
+          tag: "v0.5.0",
           target: "x86_64-pc-windows-msvc",
-          filename: `diskrete-0.4.0-${RLO}x86_64.msi`,
+          filename: `diskrete-0.5.0-${RLO}x86_64.msi`,
           sha256: "b".repeat(64),
           size_bytes: 24 * 1024 * 1024,
           downloaded_path: rawDownloadedPath,
@@ -220,7 +220,7 @@ describe("Verified Updater Settings UI", () => {
       await user.click(screen.getByTestId("updates-download-btn"));
       await waitFor(() => {
         expect(transport.downloadUpdateSpy).toHaveBeenCalledWith({
-          artifact_filename: `diskrete-0.4.0-${RLO}x86_64.msi`,
+          artifact_filename: `diskrete-0.5.0-${RLO}x86_64.msi`,
         });
       });
 
@@ -245,13 +245,13 @@ describe("Verified Updater Settings UI", () => {
       scope: "Admin",
       updateSnapshot: makeCandidateSnapshot({
         downloaded: {
-          version: "0.4.0",
-          tag: "v0.4.0",
+          version: "0.5.0",
+          tag: "v0.5.0",
           target: "x86_64-pc-windows-msvc",
-          filename: "diskrete-0.4.0-x86_64.msi",
+          filename: "diskrete-0.5.0-x86_64.msi",
           sha256: "b".repeat(64),
           size_bytes: 24 * 1024 * 1024,
-          downloaded_path: "/state/updates/0.4.0/diskrete-0.4.0-x86_64.msi",
+          downloaded_path: "/state/updates/0.5.0/diskrete-0.5.0-x86_64.msi",
           verified: true,
           already_downloaded: true,
         },
@@ -402,13 +402,13 @@ describe("Verified Updater Settings UI", () => {
   it("wires HttpControlTransport and DesktopBridgeControlTransport to system update endpoints", async () => {
     const snap = makeCandidateSnapshot();
     const dlReport = {
-      version: "0.4.0",
-      tag: "v0.4.0",
+      version: "0.5.0",
+      tag: "v0.5.0",
       target: "x86_64-pc-windows-msvc",
-      filename: "diskrete-0.4.0-x86_64.msi",
+      filename: "diskrete-0.5.0-x86_64.msi",
       sha256: "b".repeat(64),
       size_bytes: 1024,
-      downloaded_path: "/state/updates/0.4.0/diskrete-0.4.0-x86_64.msi",
+      downloaded_path: "/state/updates/0.5.0/diskrete-0.5.0-x86_64.msi",
       verified: true,
       already_downloaded: false,
     };
@@ -448,7 +448,7 @@ describe("Verified Updater Settings UI", () => {
       expect.objectContaining({ method: "POST" }),
     );
 
-    await http.downloadUpdate({ artifact_filename: "diskrete-0.4.0-x86_64.msi" });
+    await http.downloadUpdate({ artifact_filename: "diskrete-0.5.0-x86_64.msi" });
     expect(fetchMock).toHaveBeenNthCalledWith(
       4,
       "/app/api/v1/system/updates/download",
@@ -484,17 +484,17 @@ describe("Verified Updater Settings UI", () => {
       body: {},
     });
 
-    await ipc.downloadUpdate({ artifact_filename: "diskrete-0.4.0-x86_64.msi" });
+    await ipc.downloadUpdate({ artifact_filename: "diskrete-0.5.0-x86_64.msi" });
     expect(reqSpy).toHaveBeenNthCalledWith(4, {
       method: "POST",
       path: "/api/v1/system/updates/download",
-      body: { artifact_filename: "diskrete-0.4.0-x86_64.msi" },
+      body: { artifact_filename: "diskrete-0.5.0-x86_64.msi" },
     });
   });
 
   it("supports one-click Update and restart plus Restart to update in Settings and sidebar when supported", async () => {
     const user = userEvent.setup();
-    const exeName = `Diskrete_0.4.0_x64-setup.exe`;
+    const exeName = `Diskrete_0.5.0_x64-setup.exe`;
     const installVerifiedUpdate = vi.fn(async () => undefined);
     const revealPath = vi.fn(async (_p: string) => undefined);
     window.__BT_DESKTOP_BRIDGE__ = {
@@ -507,8 +507,8 @@ describe("Verified Updater Settings UI", () => {
     try {
       const candidateSnap = makeCandidateSnapshot({
         candidate: {
-          version: "0.4.0",
-          tag: "v0.4.0",
+          version: "0.5.0",
+          tag: "v0.5.0",
           published_at: "2026-12-09T12:00:00Z",
           seq: 4,
           expires_at: null,
@@ -534,13 +534,13 @@ describe("Verified Updater Settings UI", () => {
       });
 
       const downloadReport = {
-        version: "0.4.0",
-        tag: "v0.4.0",
+        version: "0.5.0",
+        tag: "v0.5.0",
         target: "x86_64-pc-windows-msvc",
         filename: exeName,
         sha256: "b".repeat(64),
         size_bytes: 13 * 1024 * 1024,
-        downloaded_path: `C:\\Users\\demo\\AppData\\Local\\Diskrete\\updates\\0.4.0\\${exeName}`,
+        downloaded_path: `C:\\Users\\demo\\AppData\\Local\\Diskrete\\updates\\0.5.0\\${exeName}`,
         verified: true,
         already_downloaded: false,
       };
@@ -602,7 +602,7 @@ describe("Verified Updater Settings UI", () => {
       });
       unmountStaged();
 
-      // Sidebar in App shows compact "Restart to update (0.4.0)" when staged and invokes installVerifiedUpdate.
+      // Sidebar in App shows compact "Restart to update (0.5.0)" when staged and invokes installVerifiedUpdate.
       installVerifiedUpdate.mockClear();
       const { unmount: unmountApp } = render(
         <App
@@ -613,7 +613,7 @@ describe("Verified Updater Settings UI", () => {
         />,
       );
       const sidebarRestartBtn = await screen.findByTestId("sidebar-restart-update-btn");
-      expect(sidebarRestartBtn).toHaveTextContent("Restart to update (0.4.0)");
+      expect(sidebarRestartBtn).toHaveTextContent("Restart to update (0.5.0)");
       await user.click(sidebarRestartBtn);
       await waitFor(() => {
         expect(installVerifiedUpdate).toHaveBeenCalledTimes(1);

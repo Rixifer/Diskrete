@@ -84,7 +84,7 @@ impl StubUpdateService {
             .clone();
         let effective = cfg.effective_manifest_url().to_owned();
         UpdateStatusSnapshot {
-            current_version: "0.3.3".to_owned(),
+            current_version: "0.4.0".to_owned(),
             target_triple: "x86_64-unknown-linux-gnu".to_owned(),
             install_method: "standalone".to_owned(),
             package_manager_hint: None,
@@ -151,13 +151,13 @@ impl UpdateService for StubUpdateService {
             }
             let art = UpdateArtifactView {
                 target: "x86_64-unknown-linux-gnu".to_owned(),
-                filename: "diskrete-v0.4.0-x86_64-unknown-linux-gnu.tar.gz".to_owned(),
+                filename: "diskrete-v0.5.0-x86_64-unknown-linux-gnu.tar.gz".to_owned(),
                 sha256: "a".repeat(64),
                 size_bytes: 1024,
             };
             Ok(self.snapshot_with(Some(UpdateCandidateView {
-                version: "0.4.0".to_owned(),
-                tag: "v0.4.0".to_owned(),
+                version: "0.5.0".to_owned(),
+                tag: "v0.5.0".to_owned(),
                 published_at: "2026-12-09T00:00:00Z".to_owned(),
                 seq: Some(2),
                 expires_at: None,
@@ -176,14 +176,14 @@ impl UpdateService for StubUpdateService {
     ) -> BoxFuture<'_, Result<UpdateDownloadReport, ControlError>> {
         Box::pin(async move {
             Ok(UpdateDownloadReport {
-                version: "0.4.0".to_owned(),
-                tag: "v0.4.0".to_owned(),
+                version: "0.5.0".to_owned(),
+                tag: "v0.5.0".to_owned(),
                 target: "x86_64-unknown-linux-gnu".to_owned(),
-                filename: "diskrete-v0.4.0-x86_64-unknown-linux-gnu.tar.gz".to_owned(),
+                filename: "diskrete-v0.5.0-x86_64-unknown-linux-gnu.tar.gz".to_owned(),
                 sha256: "a".repeat(64),
                 size_bytes: 1024,
                 downloaded_path:
-                    "/tmp/updates/0.4.0/diskrete-v0.4.0-x86_64-unknown-linux-gnu.tar.gz".to_owned(),
+                    "/tmp/updates/0.5.0/diskrete-v0.5.0-x86_64-unknown-linux-gnu.tar.gz".to_owned(),
                 verified: true,
                 already_downloaded: false,
             })
@@ -369,7 +369,7 @@ async fn updates_routes_enforce_rbac_desktop_lockout_and_semaphore_serialization
     );
     assert_eq!(
         checked.candidate.as_ref().map(|c| c.version.as_str()),
-        Some("0.4.0")
+        Some("0.5.0")
     );
 
     let dl = must(

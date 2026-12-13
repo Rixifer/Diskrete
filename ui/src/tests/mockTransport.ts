@@ -238,7 +238,7 @@ export class MockControlTransport implements ControlTransport {
     this.updateState = opts.updateSnapshot
       ? structuredClone(opts.updateSnapshot)
       : {
-          current_version: "0.3.3",
+          current_version: "0.4.0",
           target_triple: "x86_64-pc-windows-msvc",
           install_method: "standalone",
           package_manager_hint: null,
@@ -766,7 +766,7 @@ export class MockControlTransport implements ControlTransport {
     this.getDiagnosticsSpy();
     return {
       schema_version: 1,
-      client_version: "0.3.3",
+      client_version: "0.4.0",
       target_os: "windows",
       target_arch: "x86_64",
       generated_unix_secs: 1_700_000_000,
@@ -874,18 +874,18 @@ export class MockControlTransport implements ControlTransport {
     const report: UpdateDownloadReport = this.downloadUpdateOverride
       ? structuredClone(this.downloadUpdateOverride)
       : {
-          version: this.updateState.candidate?.version ?? "0.4.0",
-          tag: this.updateState.candidate?.tag ?? "v0.4.0",
+          version: this.updateState.candidate?.version ?? "0.5.0",
+          tag: this.updateState.candidate?.tag ?? "v0.5.0",
           target: this.updateState.target_triple,
           filename:
             req.artifact_filename ??
             this.updateState.candidate?.recommended_artifact?.filename ??
-            "diskrete-0.4.0-x86_64.msi",
+            "diskrete-0.5.0-x86_64.msi",
           sha256:
             this.updateState.candidate?.recommended_artifact?.sha256 ?? "b".repeat(64),
           size_bytes:
             this.updateState.candidate?.recommended_artifact?.size_bytes ?? 24_500_000,
-          downloaded_path: "/state/updates/0.4.0/diskrete-0.4.0-x86_64.msi",
+          downloaded_path: "/state/updates/0.5.0/diskrete-0.5.0-x86_64.msi",
           verified: true,
           already_downloaded: false,
         };

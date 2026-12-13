@@ -4,6 +4,27 @@ Notable changes to Diskrete are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-12
+
+- Redesigned the desktop and web interface around an Obsidian and Antique Gold theme (keeping Graphite, Midnight, Daylight, and alternate accent options), with a floating top capsule bar, a left instrument rail with live Swarm Telemetry orbital gauge and 60-second throughput graph, and refreshed dialogs, inspector console, and settings screens.
+- Added Chrome/Brave-style in-place updating for standalone Windows (`.exe`) and Linux AppImage installs: opt-in automatic checks stage verified updates in the background, and clicking **Update and restart** or **Restart to update** re-verifies the Ed25519 signature and SHA-256 digest on disk, applies the update, and relaunches Diskrete.
+- Centered and refreshed the app icons and Windows installer artwork across desktop, tray, and setup screens.
+
+### Technical Details
+
+- Desktop & web UI overhaul (`ui/src`, `ui/public/icons`, `src-tauri/icons`, `packaging/windows`):
+  - Split `ui/src/styles/app.css` into scoped theme/motion/primitive tokens (`tokens.css`, `motion.css`, `primitives.css`) and per-view/per-modal stylesheets while preserving strict CSP, zero external requests, and tabular numerals on live telemetry.
+  - Added `SwarmTelemetryCard` (`ui/src/components/SwarmTelemetryCard.tsx`) with an orbital speed gauge and toggleable 60-second sparkline, plus updated `BrandLogo`, `TorrentTable`, `InspectorPanel`, `SettingsView`, `FirstRunWizard`, `PairIntakeScreen`, `CommandPalette`, and all action modals.
+  - Updated `ui/public/icons/icon*.svg`, `src-tauri/icons/*`, and `packaging/windows/wizard-*.png` (`328x628` light/dark and `110x110` small RGBA PNGs) to match the Obsidian and Antique Gold mark.
+- In-place auto-updater (`crates/bt-sys`, `crates/bt-app`, `src-tauri`, `packaging/windows/diskrete.iss`, `ui`):
+  - Added `InPlaceUpdateTarget`, `resolve_in_place_update_target`, `supports_in_place_update_apply`, and `apply_verified_in_place_update` in `crates/bt-sys/src/fs.rs`, plus `/LAUNCHAFTER=1` gated silent relaunch in `packaging/windows/diskrete.iss`.
+  - Extended `ReleaseUpdater` in `crates/bt-app/src/updater.rs` to stage verified standalone updates during opt-in background checks and detect pre-staged verified files on disk while keeping `auto_check_enabled = false` by default.
+  - Added `DesktopBridgeHandler::prepare_verified_update_install` in `crates/bt-app/src/desktop.rs` (confined to `<data_dir>/updates/<version>/`, re-hashing the file right before launch) and `desktop_install_verified_update` in `src-tauri/src/main.rs` with clean daemon teardown before launch.
+  - Added `Update and restart`, `Restart to update`, and the compact sidebar update button in `UpdatesSettingsSection.tsx` and `App.tsx`.
+- Reliability, packaging & identity updates (`tools/diskrete-wfp-helper`, `.github/workflows`, `crates/bt-net`, `crates/bt-dht`):
+  - Fixed a Windows Named Pipe `FlushFileBuffers` race (`os error 233`) in `tools/diskrete-wfp-helper/src/ipc.rs`, added cross-OS desktop smoke checks in `ci.yml` and `release.yml`, and temporarily paused macOS CI/DMG builds.
+  - Updated `0.4.0` protocol identity strings (`-DK0400-`, `Diskrete/0.4.0`, `"Diskrete 0.4.0"`, `DK04`).
+
 ## [0.3.3] - 2026-12-10
 
 - Fixed slow connection and network detection on startup, and replaced the placeholder VPN route shown before the engine finishes loading with a neutral "Connecting..." status.

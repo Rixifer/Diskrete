@@ -2260,7 +2260,7 @@ async fn prepare_verified_update_install_rehashes_staged_artifact_and_fails_clos
     );
     daemon.updater().set_pinned_pubkey_hex(Some(pubkey_hex));
     daemon.updater().set_tls_config(client_tls.clone());
-    daemon.updater().set_current_version("0.3.3");
+    daemon.updater().set_current_version("0.4.0");
     daemon.updater().set_target_triple(target_triple);
     daemon
         .updater()
