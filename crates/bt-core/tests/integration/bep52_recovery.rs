@@ -754,3 +754,445 @@ async fn hash_request_for_a_single_piece_file_returns_its_real_root() {
         other => panic!("single-piece file must answer with its root, got {other:?}"),
     }
 }
+
+fn build_v2_dup_files_metainfo(
+    piece_len: u32,
+    seed: u64,
+    file_len: usize,
+    include_layers: bool,
+) -> (
+    bt_metainfo::TorrentMetainfo,
+    Vec<u8>,
+    [u8; 32],
+    Vec<[u8; 32]>,
+) {
+    use std::collections::BTreeMap;
+
+    use bt_bencode::BencodeValue;
+    use bt_metainfo::{merkle_root_from_file_bytes, parse_info_bytes, parse_torrent};
+
+    let data = super::common::prng_bytes(seed, file_len);
+    let pieces_root = merkle_root_from_file_bytes(&data).unwrap_or([0_u8; 32]);
+    let layer = compute_piece_layer(&data, piece_len).unwrap_or_default();
+
+    let mut file_tree: BTreeMap<Vec<u8>, BencodeValue> = BTreeMap::new();
+    for name in [b"dup_a.bin".as_slice(), b"dup_b.bin".as_slice()] {
+        let mut leaf_meta: BTreeMap<Vec<u8>, BencodeValue> = BTreeMap::new();
+        leaf_meta.insert(
+            b"length".to_vec(),
+            BencodeValue::Int(i64::try_from(file_len).unwrap_or(0)),
+        );
+        leaf_meta.insert(
+            b"pieces root".to_vec(),
+            BencodeValue::Bytes(pieces_root.to_vec()),
+        );
+        let mut leaf_wrap: BTreeMap<Vec<u8>, BencodeValue> = BTreeMap::new();
+        leaf_wrap.insert(Vec::new(), BencodeValue::Dict(leaf_meta));
+        file_tree.insert(name.to_vec(), BencodeValue::Dict(leaf_wrap));
+    }
+
+    let mut info_map: BTreeMap<Vec<u8>, BencodeValue> = BTreeMap::new();
+    info_map.insert(b"file tree".to_vec(), BencodeValue::Dict(file_tree));
+    info_map.insert(b"meta version".to_vec(), BencodeValue::Int(2));
+    info_map.insert(
+        b"name".to_vec(),
+        BencodeValue::Bytes(b"dup-bundle".to_vec()),
+    );
+    info_map.insert(
+        b"piece length".to_vec(),
+        BencodeValue::Int(i64::from(piece_len)),
+    );
+
+    let meta = if include_layers {
+        let mut layer_bytes = Vec::new();
+        for h in &layer {
+            layer_bytes.extend_from_slice(h);
+        }
+        let mut piece_layers_map: BTreeMap<Vec<u8>, BencodeValue> = BTreeMap::new();
+        piece_layers_map.insert(pieces_root.to_vec(), BencodeValue::Bytes(layer_bytes));
+        let mut root_map: BTreeMap<Vec<u8>, BencodeValue> = BTreeMap::new();
+        root_map.insert(b"info".to_vec(), BencodeValue::Dict(info_map));
+        root_map.insert(
+            b"piece layers".to_vec(),
+            BencodeValue::Dict(piece_layers_map),
+        );
+        let raw = bt_bencode::encode_value(&BencodeValue::Dict(root_map));
+        parse_torrent(&raw).unwrap_or_else(|e| panic!("parse v2 dup torrent failed: {e}"))
+    } else {
+        let raw_info = bt_bencode::encode_value(&BencodeValue::Dict(info_map));
+        parse_info_bytes(&raw_info).unwrap_or_else(|e| panic!("parse v2 dup info failed: {e}"))
+    };
+    (meta, data, pieces_root, layer)
+}
+
+#[test]
+fn h7_duplicate_content_v2_and_hybrid_files_fan_out_hashes_and_preserve_entries() {
+    use std::collections::BTreeMap;
+
+    use bt_bencode::BencodeValue;
+    use bt_core::layout::build_torrent_layout;
+    use bt_metainfo::parse_info_bytes;
+    use sha1::{Digest as _, Sha1};
+
+    // 1. Two identical-content files in a layerless v2 torrent (2 pieces each = 4 global pieces).
+    let (meta, data, pieces_root, layer) =
+        build_v2_dup_files_metainfo(PIECE_LEN, 0xD002, 2_usize.saturating_mul(16_384), false);
+    assert_eq!(meta.piece_count(), 4);
+
+    let built = build_torrent_layout(TorrentId(701), "/sim/h7-v2", &meta, None)
+        .unwrap_or_else(|e| panic!("build_torrent_layout v2 failed: {e}"));
+    let entries = built.v2_files_for_root(&pieces_root);
+    assert_eq!(entries.len(), 2, "both duplicate v2 files must be retained");
+    assert_eq!(entries.first().map(|e| e.first_global_piece), Some(0));
+    assert_eq!(entries.get(1).map(|e| e.first_global_piece), Some(2));
+
+    let (mut swarm, _) = TorrentSwarm::from_metainfo(
+        SwarmIdentity {
+            id: TorrentId(701),
+            generation: 1,
+            local_peer_id: PeerId([0x71_u8; 20]),
+            save_path: "/sim/h7-v2".to_owned(),
+        },
+        meta,
+        None,
+        Vec::new(),
+        SwarmInitConfig::default(),
+        &IpBlocklist::new(),
+        1_000,
+    )
+    .unwrap_or_else(|e| panic!("swarm init failed: {e}"));
+
+    let pk = PeerKey(1);
+    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+    let policy = clearnet_policy();
+    let _ = swarm.on_peer_connected(
+        pk,
+        SocketAddr::from(([198, 51, 100, 71], 51_413)),
+        PeerTransportKind::Tcp,
+        false,
+        tx,
+        1_050,
+    );
+    let hs = PeerHandshake::new(
+        swarm.info_hashes.primary_v1_or_truncated(),
+        PeerId([0x72_u8; 20]),
+    )
+    .with_v2(true);
+    let mut join_events = vec![PeerWireEvent::HandshakeCompleted(hs)];
+    join_events.extend((0_u32..4).map(PeerWireEvent::Have));
+    join_events.push(PeerWireEvent::Unchoke);
+    let _ = swarm.on_peer_events(pk, join_events, &policy, &IpBlocklist::new(), 1_060);
+
+    // Deliver piece 0 (first file) and piece 2 (second file) while piece layers are missing.
+    let block0 = data.get(..16_384).unwrap_or(&[]).to_vec();
+    let _ = swarm.on_peer_events(
+        pk,
+        vec![
+            PeerWireEvent::Piece {
+                index: 0,
+                begin: 0,
+                data: block0.clone(),
+            },
+            PeerWireEvent::Piece {
+                index: 2,
+                begin: 0,
+                data: block0,
+            },
+        ],
+        &policy,
+        &IpBlocklist::new(),
+        1_100,
+    );
+    let _ = swarm.on_block_write_finished(0, 0, pk, true, 1_110);
+    let _ = swarm.on_block_write_finished(2, 0, pk, true, 1_110);
+    let parked0 = swarm.on_piece_verified(0, Ok(VerifyResult::MissingExpectedHash(0)), 1_120);
+    let _parked2 = swarm.on_piece_verified(2, Ok(VerifyResult::MissingExpectedHash(2)), 1_130);
+    let (_, key) = single_hash_request(&parked0);
+    assert_eq!(swarm.hash_stalled_piece_count(), 2);
+
+    let (root, base_layer, index, length, proof_layers) = key;
+    let hashes = build_bep52_hashes_proof(
+        u64::try_from(data.len()).unwrap_or(0),
+        PIECE_LEN,
+        &layer,
+        None,
+        Bep52HashQuery {
+            base_layer,
+            index,
+            length,
+            proof_layers,
+        },
+    )
+    .unwrap_or_else(|| panic!("build proof failed"));
+
+    let answered = swarm.on_peer_events(
+        pk,
+        vec![PeerWireEvent::Hashes {
+            pieces_root: root,
+            base_layer,
+            index,
+            length,
+            proof_layers,
+            hashes,
+        }],
+        &policy,
+        &IpBlocklist::new(),
+        1_200,
+    );
+    let mut verified = verify_pieces(&answered);
+    verified.sort_unstable();
+    assert_eq!(
+        verified,
+        vec![0, 2],
+        "verified piece layer must unpark both duplicate files' pieces: {answered:?}"
+    );
+    let updated_global_pieces: Vec<u32> = answered
+        .iter()
+        .find_map(|eff| match eff {
+            SwarmEffect::UpdateDiskV2PieceRoots { roots, .. } => {
+                Some(roots.iter().map(|(gp, _)| *gp).collect())
+            }
+            _ => None,
+        })
+        .unwrap_or_default();
+    assert_eq!(updated_global_pieces, vec![0, 1, 2, 3]);
+    assert_eq!(swarm.hash_stalled_piece_count(), 0);
+
+    for gp in [0_u32, 2] {
+        let _ = swarm.on_piece_verified(gp, Ok(VerifyResult::V2Passed(gp)), 1_210);
+        assert!(swarm.has_piece(gp));
+    }
+
+    // 2. Hybrid layout also preserves both duplicate-content entries in `v2_files_by_root`.
+    let piece_bytes = 16_384_usize;
+    let mut v1_pieces = Vec::new();
+    for chunk in data.chunks(piece_bytes) {
+        let d: [u8; 20] = Sha1::digest(chunk).into();
+        v1_pieces.extend_from_slice(&d);
+    }
+    for chunk in data.chunks(piece_bytes) {
+        let d: [u8; 20] = Sha1::digest(chunk).into();
+        v1_pieces.extend_from_slice(&d);
+    }
+    let mut files_list = Vec::new();
+    let mut file_tree: BTreeMap<Vec<u8>, BencodeValue> = BTreeMap::new();
+    for name in [b"dup_a.bin".as_slice(), b"dup_b.bin".as_slice()] {
+        let mut f_dict: BTreeMap<Vec<u8>, BencodeValue> = BTreeMap::new();
+        f_dict.insert(
+            b"length".to_vec(),
+            BencodeValue::Int(i64::try_from(data.len()).unwrap_or(0)),
+        );
+        f_dict.insert(
+            b"path".to_vec(),
+            BencodeValue::List(vec![BencodeValue::Bytes(name.to_vec())]),
+        );
+        files_list.push(BencodeValue::Dict(f_dict));
+
+        let mut leaf_meta: BTreeMap<Vec<u8>, BencodeValue> = BTreeMap::new();
+        leaf_meta.insert(
+            b"length".to_vec(),
+            BencodeValue::Int(i64::try_from(data.len()).unwrap_or(0)),
+        );
+        leaf_meta.insert(
+            b"pieces root".to_vec(),
+            BencodeValue::Bytes(pieces_root.to_vec()),
+        );
+        let mut leaf_wrap: BTreeMap<Vec<u8>, BencodeValue> = BTreeMap::new();
+        leaf_wrap.insert(Vec::new(), BencodeValue::Dict(leaf_meta));
+        file_tree.insert(name.to_vec(), BencodeValue::Dict(leaf_wrap));
+    }
+    let mut h_info: BTreeMap<Vec<u8>, BencodeValue> = BTreeMap::new();
+    h_info.insert(b"file tree".to_vec(), BencodeValue::Dict(file_tree));
+    h_info.insert(b"files".to_vec(), BencodeValue::List(files_list));
+    h_info.insert(b"meta version".to_vec(), BencodeValue::Int(2));
+    h_info.insert(
+        b"name".to_vec(),
+        BencodeValue::Bytes(b"dup-hybrid".to_vec()),
+    );
+    h_info.insert(b"piece length".to_vec(), BencodeValue::Int(16_384));
+    h_info.insert(b"pieces".to_vec(), BencodeValue::Bytes(v1_pieces));
+    let h_raw = bt_bencode::encode_value(&BencodeValue::Dict(h_info));
+    let h_meta =
+        parse_info_bytes(&h_raw).unwrap_or_else(|e| panic!("parse hybrid dup info failed: {e}"));
+    let h_built = build_torrent_layout(TorrentId(702), "/sim/h7-hybrid", &h_meta, None)
+        .unwrap_or_else(|e| panic!("build_torrent_layout hybrid failed: {e}"));
+    let h_entries = h_built.v2_files_for_root(&pieces_root);
+    assert_eq!(h_entries.len(), 2);
+    assert_eq!(h_entries.first().map(|e| e.first_global_piece), Some(0));
+    assert_eq!(h_entries.get(1).map(|e| e.first_global_piece), Some(2));
+}
+
+async fn read_n_hash_replies(
+    stream: &mut dyn TransportStream,
+    harness: &SimNetHarness,
+    expected: usize,
+) -> Vec<PeerMessage> {
+    let clock = harness.clock();
+    let mut codec = StandardWireCodec::with_config(WireConfig::default());
+    let mut ring = WireRingBuffer::with_max_frame_size(256 * 1024);
+    let mut skipped_hs = 0_usize;
+    let mut buf = vec![0_u8; 16 * 1024];
+    let mut decoded = Vec::new();
+    let mut out = Vec::new();
+    for _ in 0..600 {
+        if out.len() >= expected {
+            break;
+        }
+        clock.advance_ms(10);
+        harness.deliver_due_now();
+        let Ok(read) = tokio::time::timeout(Duration::from_millis(20), stream.read(&mut buf)).await
+        else {
+            continue;
+        };
+        let Ok(n) = read else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        let mut slice = buf.get(..n).unwrap_or(&[]);
+        if skipped_hs < bt_wire::HANDSHAKE_LEN {
+            let need = bt_wire::HANDSHAKE_LEN
+                .saturating_sub(skipped_hs)
+                .min(slice.len());
+            skipped_hs = skipped_hs.saturating_add(need);
+            slice = slice.get(need..).unwrap_or(&[]);
+        }
+        if slice.is_empty() {
+            continue;
+        }
+        decoded.clear();
+        if ring
+            .feed_and_decode(slice, &mut codec, &mut decoded)
+            .is_err()
+        {
+            break;
+        }
+        for msg in decoded.drain(..) {
+            if matches!(
+                msg,
+                PeerMessage::Hashes { .. } | PeerMessage::HashReject { .. }
+            ) {
+                out.push(msg);
+            }
+        }
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn h7_hash_request_served_when_only_first_duplicate_file_is_complete() {
+    let piece_len = 32_768_u32;
+    let file_len = 2_usize.saturating_mul(32_768);
+    let (meta, data, pieces_root, _layer) =
+        build_v2_dup_files_metainfo(piece_len, 0xD007, file_len, true);
+    let info_hash = meta.info_hashes.primary_v1_or_truncated();
+
+    let harness = SimNetHarness::new(0x5219_0077);
+    let clock = harness.clock();
+    let seed_ip = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 40));
+    let (seeder, _disk, _backend) = spawn_node(
+        &harness,
+        &clock,
+        ("seed_h7", seed_ip, "/seed_h7"),
+        &[
+            ("dup_a.bin", data.as_slice()),
+            ("dup_b.bin", data.as_slice()),
+        ],
+        OutboundTransportPreference::Tcp,
+        0x77_07,
+        |_| {},
+    )
+    .await;
+
+    let tid = TorrentId(703);
+    let mut resume = all_have_resume(tid, &meta, "/seed_h7");
+    let mut partial_bf = bt_state::CompactBitfield::new(4);
+    // Only the FIRST duplicate file (global pieces 0 and 1) is complete locally;
+    // the second duplicate file (global pieces 2 and 3) is incomplete.
+    partial_bf.set(0, true);
+    partial_bf.set(1, true);
+    resume.have_bitfield = partial_bf.into_bytes();
+    resume.left = u64::try_from(file_len).unwrap_or(0);
+
+    seeder
+        .add_torrent_with_resume(tid, "/seed_h7", meta, Some(resume), Vec::new(), None)
+        .await
+        .unwrap_or_else(|e| panic!("add dup v2 torrent failed: {e}"));
+
+    let peer_ip = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 41));
+    harness.add_interface("rawpeer_h7", vec![peer_ip]);
+    let peer_transport = harness.transport(clearnet_policy(), "rawpeer_h7", empty_tls());
+    let mut stream = peer_transport
+        .connect_tcp(TargetEndpoint::SocketAddr(SocketAddr::new(seed_ip, 51413)))
+        .await
+        .unwrap_or_else(|e| panic!("raw peer connect failed: {e}"));
+
+    let mut out = Vec::new();
+    PeerHandshake::new(info_hash, PeerId([0xD7_u8; 20]))
+        .with_fast(true)
+        .with_v2(true)
+        .encode(&mut out);
+    let mut codec = StandardWireCodec::with_config(WireConfig::default());
+    // Request piece-layer hashes (base_layer=1) and block-layer hashes (base_layer=0).
+    let _ = codec.encode(
+        &PeerMessage::HashRequest {
+            pieces_root,
+            base_layer: 1,
+            index: 0,
+            length: 2,
+            proof_layers: 0,
+        },
+        &mut out,
+    );
+    let _ = codec.encode(
+        &PeerMessage::HashRequest {
+            pieces_root,
+            base_layer: 0,
+            index: 0,
+            length: 2,
+            proof_layers: 1,
+        },
+        &mut out,
+    );
+    write_exact(&mut *stream, &out)
+        .await
+        .unwrap_or_else(|e| panic!("raw peer write failed: {e}"));
+
+    let replies = read_n_hash_replies(&mut *stream, &harness, 2).await;
+    assert_eq!(
+        replies.len(),
+        2,
+        "expected 2 Hashes replies, got {replies:?}"
+    );
+    for reply in replies {
+        match reply {
+            PeerMessage::Hashes {
+                pieces_root: r,
+                base_layer,
+                index,
+                length,
+                proof_layers,
+                hashes,
+            } => {
+                assert_eq!(r, pieces_root);
+                assert!(
+                    verify_bep52_hashes_proof(
+                        &pieces_root,
+                        u64::try_from(file_len).unwrap_or(0),
+                        base_layer,
+                        index,
+                        length,
+                        proof_layers,
+                        &hashes,
+                    )
+                    .is_ok(),
+                    "served Hashes proof at base_layer={base_layer} must verify"
+                );
+            }
+            other => panic!("expected Hashes for first complete duplicate file, got {other:?}"),
+        }
+    }
+
+    seeder.shutdown().await;
+}

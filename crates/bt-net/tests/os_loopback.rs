@@ -942,3 +942,170 @@ async fn default_route_change_bumps_both_vpn_and_clearnet_epochs() {
     assert!(*clearnet_epoch_rx.borrow() >= 2);
     vpn.close();
 }
+
+#[tokio::test]
+async fn os_loopback_dot_alpn_is_dot_and_dns_ttl_cache_avoids_duplicate_queries() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let Ok(ifaces) = list_network_interfaces() else {
+        panic!("OS interface enumeration must succeed");
+    };
+    let Some(loopback) = ifaces
+        .iter()
+        .find(|i| i.is_up && i.ipv4_addrs.contains(&Ipv4Addr::LOCALHOST))
+        .cloned()
+    else {
+        panic!("active IPv4 loopback must exist");
+    };
+    let Ok(pki) = common::TestPki::generate(&["dot.local"], &[IpAddr::V4(Ipv4Addr::LOCALHOST)])
+    else {
+        panic!("TestPki generation must succeed");
+    };
+
+    // Build a server config advertising both `http/1.1` and `dot` so we prove DoT selects `dot`.
+    let provider_crypto = Arc::new(rustls::crypto::ring::default_provider());
+    let Ok(builder) = rustls::ServerConfig::builder_with_provider(provider_crypto)
+        .with_safe_default_protocol_versions()
+    else {
+        panic!("server TLS versions");
+    };
+    let Ok(mut srv_cfg) = builder.with_no_client_auth().with_single_cert(
+        vec![pki.server_cert_der.clone()],
+        pki.server_key_der.clone_key(),
+    ) else {
+        panic!("server TLS cert");
+    };
+    srv_cfg.alpn_protocols = vec![b"http/1.1".to_vec(), b"dot".to_vec()];
+    let srv_cfg = Arc::new(srv_cfg);
+
+    let iface_provider = Arc::new(MockInterfaceProvider::new(vec![loopback.clone()]));
+    let server_transport = NetworkCompartment::new(NetworkCompartmentConfig {
+        policy: CompartmentPolicy::VpnInterface {
+            if_name: loopback.name.clone(),
+            address_family: AddressFamilyPolicy::Ipv4Only,
+            strict_kill_switch: true,
+            suppress_v6_if_v4_only: true,
+            dns_policy: DnsPolicy::InterfaceDnsOnly,
+        },
+        tls: pki.client_tls.clone(),
+        interface_provider: Arc::clone(&iface_provider) as Arc<dyn InterfaceProvider>,
+        bootstrap_hosts: BTreeMap::new(),
+        clock: Arc::new(SystemClock::new()),
+        connect_timeout_ms: 5_000,
+        dns_timeout_ms: 5_000,
+    });
+
+    let Ok(mut dot_listener) = server_transport.listen_tcp(0).await else {
+        panic!("DoT listener must bind");
+    };
+    let Ok(dot_addr) = dot_listener.local_addr() else {
+        panic!("DoT listener local_addr");
+    };
+
+    let mut records = BTreeMap::new();
+    records.insert(
+        "cached.vpn.local".to_owned(),
+        vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 44))],
+    );
+    let query_count = Arc::new(AtomicUsize::new(0));
+    let seen_alpns = Arc::new(tokio::sync::Mutex::new(Vec::<Option<Vec<u8>>>::new()));
+    let query_count_srv = Arc::clone(&query_count);
+    let seen_alpns_srv = Arc::clone(&seen_alpns);
+    let srv_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = dot_listener.accept().await {
+            let cfg = Arc::clone(&srv_cfg);
+            let recs = records.clone();
+            let qc = Arc::clone(&query_count_srv);
+            let alpns = Arc::clone(&seen_alpns_srv);
+            tokio::spawn(async move {
+                let Ok(mut tls) = common::RustlsServerStream::accept(stream, cfg).await else {
+                    return;
+                };
+                alpns
+                    .lock()
+                    .await
+                    .push(tls.conn.alpn_protocol().map(<[u8]>::to_vec));
+                let mut app = Vec::new();
+                while app.len() < 4 {
+                    let prev = app.len();
+                    if tls.read_all_app_bytes(&mut app).await.is_err() || app.len() == prev {
+                        return;
+                    }
+                }
+                let Some(len_arr) = app.get(..2).and_then(|s| s.try_into().ok()) else {
+                    return;
+                };
+                let qlen = usize::from(u16::from_be_bytes(len_arr));
+                while app.len() < qlen.saturating_add(2) {
+                    let prev = app.len();
+                    if tls.read_all_app_bytes(&mut app).await.is_err() || app.len() == prev {
+                        return;
+                    }
+                }
+                let Some(q) = app.get(2..qlen.saturating_add(2)) else {
+                    return;
+                };
+                qc.fetch_add(1, Ordering::SeqCst);
+                if let Some(ans) = common::build_dns_answer_for_query(q, &recs) {
+                    let alen = u16::try_from(ans.len()).unwrap_or(0);
+                    let mut framed = Vec::with_capacity(ans.len().saturating_add(2));
+                    framed.extend_from_slice(&alen.to_be_bytes());
+                    framed.extend_from_slice(&ans);
+                    let _ = tls.write_all_app(&framed).await;
+                }
+            });
+        }
+    });
+
+    let client = NetworkCompartment::new(NetworkCompartmentConfig {
+        policy: CompartmentPolicy::VpnInterface {
+            if_name: loopback.name,
+            address_family: AddressFamilyPolicy::Ipv4Only,
+            strict_kill_switch: true,
+            suppress_v6_if_v4_only: true,
+            dns_policy: DnsPolicy::BoundDoT {
+                endpoints: vec![format!("dot.local@{dot_addr}")],
+            },
+        },
+        tls: pki.client_tls,
+        interface_provider: iface_provider as Arc<dyn InterfaceProvider>,
+        bootstrap_hosts: BTreeMap::new(),
+        clock: Arc::new(SystemClock::new()),
+        connect_timeout_ms: 5_000,
+        dns_timeout_ms: 5_000,
+    });
+
+    let r1 = client
+        .dns()
+        .resolve("cached.vpn.local", AddressFamilyPolicy::Ipv4Only)
+        .await;
+    assert_eq!(r1, Ok(vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 44))]));
+    assert_eq!(query_count.load(Ordering::SeqCst), 1);
+
+    // Second lookup must hit the bounded wire-TTL DNS cache without hitting the DoT server.
+    let r2 = client
+        .dns()
+        .resolve("cached.vpn.local", AddressFamilyPolicy::Ipv4Only)
+        .await;
+    assert_eq!(r2, Ok(vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 44))]));
+    assert_eq!(query_count.load(Ordering::SeqCst), 1);
+
+    // Clearing the DNS pool also invalidates the DNS cache so the third lookup hits the server.
+    client.clear_dns_pool();
+    let r3 = client
+        .dns()
+        .resolve("cached.vpn.local", AddressFamilyPolicy::Ipv4Only)
+        .await;
+    assert_eq!(r3, Ok(vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 44))]));
+    assert_eq!(query_count.load(Ordering::SeqCst), 2);
+
+    let alpns = seen_alpns.lock().await.clone();
+    assert_eq!(alpns.len(), 2);
+    for alpn in alpns {
+        assert_eq!(alpn.as_deref(), Some(b"dot".as_slice()));
+    }
+
+    srv_task.abort();
+    client.close();
+    server_transport.close();
+}

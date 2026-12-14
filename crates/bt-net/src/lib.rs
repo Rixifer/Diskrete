@@ -211,8 +211,33 @@ pub enum NetError {
     },
 }
 
+/// Async read half of a split [`TransportStream`].
+pub trait TransportReadHalf: Send + Sync {
+    fn read<'a>(&'a mut self, buf: &'a mut [u8]) -> BoxFuture<'a, Result<usize, NetError>>;
+}
+
+/// Async write half of a split [`TransportStream`].
+pub trait TransportWriteHalf: Send + Sync {
+    fn write<'a>(&'a mut self, buf: &'a [u8]) -> BoxFuture<'a, Result<usize, NetError>>;
+    fn flush(&mut self) -> BoxFuture<'_, Result<(), NetError>>;
+    fn shutdown(&mut self) -> BoxFuture<'_, Result<(), NetError>>;
+}
+
+/// Helper trait allowing a default `TransportStream::into_split` implementation to return
+/// `Err(self)` as `Box<dyn TransportStream>` while keeping `into_split` object-safe.
+#[doc(hidden)]
+pub trait IntoBoxedTransportStream {
+    fn into_boxed_transport_stream(self: Box<Self>) -> Box<dyn TransportStream>;
+}
+
+impl<T: TransportStream + 'static> IntoBoxedTransportStream for T {
+    fn into_boxed_transport_stream(self: Box<Self>) -> Box<dyn TransportStream> {
+        self
+    }
+}
+
 /// Async stream socket abstraction produced exclusively by `NetTransport`.
-pub trait TransportStream: Send + Sync {
+pub trait TransportStream: Send + Sync + IntoBoxedTransportStream {
     fn read<'a>(&'a mut self, buf: &'a mut [u8]) -> BoxFuture<'a, Result<usize, NetError>>;
     fn write<'a>(&'a mut self, buf: &'a [u8]) -> BoxFuture<'a, Result<usize, NetError>>;
     fn flush(&mut self) -> BoxFuture<'_, Result<(), NetError>>;
@@ -224,6 +249,17 @@ pub trait TransportStream: Send + Sync {
     /// interface binding in the kernel before a pooled stream is reused.
     fn verify_binding(&self) -> Result<(), NetError> {
         Ok(())
+    }
+
+    /// Splits this stream into independent read and write halves for concurrent full-duplex I/O.
+    ///
+    /// Streams that do not support splitting return `Err(self)` untouched.
+    #[allow(clippy::type_complexity)]
+    fn into_split(
+        self: Box<Self>,
+    ) -> Result<(Box<dyn TransportReadHalf>, Box<dyn TransportWriteHalf>), Box<dyn TransportStream>>
+    {
+        Err(self.into_boxed_transport_stream())
     }
 }
 

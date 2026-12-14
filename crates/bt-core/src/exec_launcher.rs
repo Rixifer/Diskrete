@@ -9,7 +9,7 @@
 
 use std::io::{self, Write as _};
 use std::path::PathBuf;
-use std::process::{ChildStdin, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -134,15 +134,43 @@ impl ExecRunner for DirectExecRunner {
 
 struct PersistentExecChild {
     confined: ConfinedChild,
-    stdin: Option<ChildStdin>,
+    write_tx: Option<mpsc::SyncSender<ExecRequest>>,
+    write_done_rx: mpsc::Receiver<io::Result<()>>,
+    writer_join: Option<std::thread::JoinHandle<()>>,
     rx: mpsc::Receiver<io::Result<Option<ExecWireResponse>>>,
     reader_join: Option<std::thread::JoinHandle<()>>,
     report: SandboxReport,
+    force_kill: bool,
 }
 
 impl Drop for PersistentExecChild {
     fn drop(&mut self) {
-        drop(self.stdin.take());
+        // Dropping `write_tx` signals the dedicated writer thread to exit and close `stdin`.
+        drop(self.write_tx.take());
+        if self.force_kill {
+            let _ = self.confined.terminate(1);
+            let _ = self.confined.wait();
+            let writer = self.writer_join.take();
+            let reader = self.reader_join.take();
+            if (writer.is_some() || reader.is_some())
+                && let Err(err) = std::thread::Builder::new()
+                    .name("diskrete-exec-reap".to_owned())
+                    .spawn(move || {
+                        if let Some(join) = writer {
+                            let _ = join.join();
+                        }
+                        if let Some(join) = reader {
+                            let _ = join.join();
+                        }
+                    })
+            {
+                let _ = err;
+            }
+            return;
+        }
+        if let Some(join) = self.writer_join.take() {
+            let _ = join.join();
+        }
         let started = Instant::now();
         let wait_limit = Duration::from_millis(150);
         loop {
@@ -302,12 +330,39 @@ impl OutOfProcessExecLauncher {
             merged.detail.push_str(&confined.report.detail);
         }
 
+        let mut stdin = stdin;
+        let (write_tx, write_rx) = mpsc::sync_channel::<ExecRequest>(1);
+        let (write_done_tx, write_done_rx) = mpsc::sync_channel::<io::Result<()>>(1);
+        let writer_join = match std::thread::Builder::new()
+            .name("diskrete-exec-tx".to_owned())
+            .spawn(move || {
+                while let Ok(req) = write_rx.recv() {
+                    let res = write_envelope(&mut stdin, &req, &[]);
+                    let failed = res.is_err();
+                    if write_done_tx.send(res).is_err() || failed {
+                        break;
+                    }
+                }
+                drop(stdin);
+            }) {
+            Ok(join) => join,
+            Err(e) => {
+                let _ = confined.terminate(1);
+                let _ = confined.wait();
+                let _ = reader_join.join();
+                return Err(format!("failed starting exec launcher writer thread: {e}"));
+            }
+        };
+
         Ok(PersistentExecChild {
             confined,
-            stdin: Some(stdin),
+            write_tx: Some(write_tx),
+            write_done_rx,
+            writer_join: Some(writer_join),
             rx: resp_rx,
             reader_join: Some(reader_join),
             report: merged,
+            force_kill: false,
         })
     }
     fn mark_launcher_degraded(&self, reason: &str) {
@@ -353,34 +408,84 @@ impl ExecRunner for OutOfProcessExecLauncher {
                 ));
             };
 
-            let write_res = match child.stdin.as_mut() {
-                Some(stdin) => write_envelope(stdin, req, &[]),
-                None => Err(io::Error::new(io::ErrorKind::BrokenPipe, "stdin closed")),
-            };
-            if let Err(err) = write_res {
-                let dead = guard.take();
-                drop(dead);
-                if attempt == 0 {
-                    continue;
-                }
-                let msg = format!("failed writing exec request: {err}");
-                self.mark_launcher_degraded(&msg);
-                return Err(ExecError::WorkerError(msg));
-            }
-
             let effective_timeout_ms = if req.timeout_ms == 0 {
                 DEFAULT_EXEC_TIMEOUT_MS
             } else {
                 req.timeout_ms
             };
             let ipc_wait = Duration::from_millis(effective_timeout_ms.saturating_add(5_000));
-            match child.rx.recv_timeout(ipc_wait) {
+            let deadline = Instant::now().checked_add(ipc_wait);
+            let remaining = |dl: Option<Instant>, fallback: Duration| -> Duration {
+                dl.map_or(fallback, |end| {
+                    end.saturating_duration_since(Instant::now())
+                })
+            };
+
+            let sent = match child.write_tx.as_ref() {
+                Some(tx) => tx.send(req.clone()),
+                None => {
+                    let dead = guard.take();
+                    drop(guard);
+                    drop(dead);
+                    if attempt == 0 {
+                        guard = self.session.lock();
+                        continue;
+                    }
+                    let msg = "failed writing exec request: stdin closed".to_owned();
+                    self.mark_launcher_degraded(&msg);
+                    return Err(ExecError::WorkerError(msg));
+                }
+            };
+            if sent.is_err() {
+                let dead = guard.take();
+                drop(guard);
+                drop(dead);
+                if attempt == 0 {
+                    guard = self.session.lock();
+                    continue;
+                }
+                let msg = "failed writing exec request: writer thread exited".to_owned();
+                self.mark_launcher_degraded(&msg);
+                return Err(ExecError::WorkerError(msg));
+            }
+
+            let write_wait = remaining(deadline, ipc_wait);
+            match child.write_done_rx.recv_timeout(write_wait) {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    let dead = guard.take();
+                    drop(guard);
+                    drop(dead);
+                    if attempt == 0 {
+                        guard = self.session.lock();
+                        continue;
+                    }
+                    let msg = format!("failed writing exec request: {err}");
+                    self.mark_launcher_degraded(&msg);
+                    return Err(ExecError::WorkerError(msg));
+                }
+                Err(_) => {
+                    child.force_kill = true;
+                    let _ = child.confined.terminate(1);
+                    let dead = guard.take();
+                    drop(guard);
+                    drop(dead);
+                    let msg = "exec launcher stalled writing request past IPC timeout".to_owned();
+                    self.mark_launcher_degraded(&msg);
+                    return Err(ExecError::WorkerError(msg));
+                }
+            }
+
+            let read_wait = remaining(deadline, ipc_wait);
+            match child.rx.recv_timeout(read_wait) {
                 Ok(Ok(Some(ExecWireResponse::Ok(res)))) => return Ok(res),
                 Ok(Ok(Some(ExecWireResponse::Err(err)))) => return Err(err),
                 Ok(Ok(None)) => {
                     let dead = guard.take();
+                    drop(guard);
                     drop(dead);
                     if attempt == 0 {
+                        guard = self.session.lock();
                         continue;
                     }
                     let msg = "exec launcher closed stdout unexpectedly".to_owned();
@@ -389,14 +494,17 @@ impl ExecRunner for OutOfProcessExecLauncher {
                 }
                 Ok(Err(err)) => {
                     let dead = guard.take();
+                    drop(guard);
                     drop(dead);
                     let msg = format!("malformed response frame from exec launcher: {err}");
                     self.mark_launcher_degraded(&msg);
                     return Err(ExecError::WorkerError(msg));
                 }
                 Err(_) => {
+                    child.force_kill = true;
                     let _ = child.confined.terminate(1);
                     let dead = guard.take();
+                    drop(guard);
                     drop(dead);
                     let msg = "exec launcher stalled past IPC timeout".to_owned();
                     self.mark_launcher_degraded(&msg);
@@ -705,4 +813,136 @@ fn read_bounded_bytes<R: io::Read>(pipe: Option<R>, limit: usize) -> Vec<u8> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const H6_EXEC_MARKER_PREFIX: &str = "diskrete-h6-stalled-exec-";
+
+    #[test]
+    #[ignore]
+    fn h6_stalled_exec_child_helper() {
+        let should_stall = std::env::current_dir()
+            .ok()
+            .and_then(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|s| s.starts_with(H6_EXEC_MARKER_PREFIX))
+            })
+            .unwrap_or(false);
+        if !should_stall {
+            return;
+        }
+        std::thread::sleep(Duration::from_secs(20));
+    }
+
+    #[test]
+    fn h6_stalled_child_write_envelope_times_out_within_ipc_wait() {
+        let exe = std::env::current_exe().unwrap_or_else(|e| panic!("current_exe failed: {e}"));
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let marker_dir = std::env::temp_dir().join(format!(
+            "{H6_EXEC_MARKER_PREFIX}{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&marker_dir)
+            .unwrap_or_else(|e| panic!("create_dir_all failed: {e}"));
+
+        let policy = build_exec_launcher_policy();
+        let mut cmd = Command::new(&exe);
+        cmd.args([
+            "--ignored",
+            "--exact",
+            "exec_launcher::tests::h6_stalled_exec_child_helper",
+        ])
+        .current_dir(&marker_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+        let mut confined = spawn_confined_child(&mut cmd, &policy)
+            .unwrap_or_else(|e| panic!("spawn_confined_child failed: {e}"));
+        let mut stdin = confined
+            .child
+            .stdin
+            .take()
+            .unwrap_or_else(|| panic!("missing stdin"));
+        let mut stdout = confined
+            .child
+            .stdout
+            .take()
+            .unwrap_or_else(|| panic!("missing stdout"));
+
+        let (resp_tx, resp_rx) = mpsc::sync_channel(1);
+        let reader_join = std::thread::Builder::new()
+            .name("test-h6-exec-rx".to_owned())
+            .spawn(move || {
+                let res = read_envelope::<_, ExecWireResponse>(&mut stdout);
+                let _ = resp_tx.send(res.map(|opt| opt.map(|(r, _)| r)));
+            })
+            .unwrap_or_else(|e| panic!("spawn reader failed: {e}"));
+
+        let (write_tx, write_rx) = mpsc::sync_channel::<ExecRequest>(1);
+        let (write_done_tx, write_done_rx) = mpsc::sync_channel::<io::Result<()>>(1);
+        let writer_join = std::thread::Builder::new()
+            .name("test-h6-exec-tx".to_owned())
+            .spawn(move || {
+                while let Ok(req) = write_rx.recv() {
+                    let res = write_envelope(&mut stdin, &req, &[]);
+                    let failed = res.is_err();
+                    if write_done_tx.send(res).is_err() || failed {
+                        break;
+                    }
+                }
+                drop(stdin);
+            })
+            .unwrap_or_else(|e| panic!("spawn writer failed: {e}"));
+
+        let report = confined.report.clone();
+        let child = PersistentExecChild {
+            confined,
+            write_tx: Some(write_tx),
+            write_done_rx,
+            writer_join: Some(writer_join),
+            rx: resp_rx,
+            reader_join: Some(reader_join),
+            report,
+            force_kill: false,
+        };
+
+        let launcher = OutOfProcessExecLauncher::new(exe.clone());
+        *launcher.session.lock() = Some(child);
+
+        // Exceed OS pipe buffer (4 KiB Windows / 64 KiB Unix) so `write_envelope` blocks.
+        let req = ExecRequest {
+            program: exe,
+            argv: vec!["x".repeat(4096); 64],
+            cwd: None,
+            allow_script_wrappers: false,
+            env_allowlist: Vec::new(),
+            timeout_ms: 50,
+            max_stdout_bytes: 1024,
+            max_stderr_bytes: 1024,
+        };
+        let started = Instant::now();
+        let res = launcher.run(&req);
+        let elapsed = started.elapsed();
+
+        let _ = std::fs::remove_dir_all(&marker_dir);
+        assert!(
+            matches!(res, Err(ExecError::WorkerError(_))),
+            "stalled exec launcher must return WorkerError on write timeout, got {res:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(9),
+            "stalled write_envelope must time out near ipc_wait (~5.05s), took {elapsed:?}"
+        );
+        assert!(launcher.session.lock().is_none());
+        assert_eq!(
+            launcher.last_sandbox_report().map(|r| r.tier),
+            Some(SandboxTier::Degraded)
+        );
+    }
 }

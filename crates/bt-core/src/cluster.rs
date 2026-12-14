@@ -585,23 +585,29 @@ pub async fn relocate_torrent_cluster(
     .map_err(|e| ClusterError::Io(format!("relocate entry planning panicked: {e}")))??;
 
     // Pause active cluster members and flush dirty disk cache before closing FDs and moving files.
+    let mut paused_ids = Vec::with_capacity(snapshots.len());
     for &(mid, _, _, was_paused) in &snapshots {
         if !was_paused {
-            session.pause_torrent(mid).await?;
+            if let Err(err) = session.pause_torrent(mid).await {
+                rollback_relocation_state(session, &snapshots, &[], &paused_ids).await;
+                return Err(ClusterError::Core(err));
+            }
+            paused_ids.push(mid);
         }
     }
     for &mid in &member_ids {
         if let Err(err) = session.disk().flush_torrent_cache(mid).await {
-            for &(restore_id, _, _, was_paused) in &snapshots {
-                if !was_paused {
-                    let _ = session.resume_torrent(restore_id).await;
-                }
-            }
+            rollback_relocation_state(session, &snapshots, &[], &paused_ids).await;
             return Err(ClusterError::Disk(err));
         }
     }
+    let mut unregistered_ids = Vec::with_capacity(member_ids.len());
     for &mid in &member_ids {
-        let _ = session.disk().unregister_torrent_layout(mid).await;
+        if let Err(err) = session.disk().unregister_torrent_layout(mid).await {
+            rollback_relocation_state(session, &snapshots, &unregistered_ids, &paused_ids).await;
+            return Err(ClusterError::Disk(err));
+        }
+        unregistered_ids.push(mid);
     }
 
     let roots_move = approved_save_roots.to_vec();
@@ -630,12 +636,7 @@ pub async fn relocate_torrent_cluster(
     let report = match move_res {
         Ok(rep) => rep,
         Err(disk_err) => {
-            for (mid, _, old_save_path, was_paused) in snapshots {
-                let _ = session.rebind_torrent_save_path(mid, old_save_path).await;
-                if !was_paused {
-                    let _ = session.resume_torrent(mid).await;
-                }
-            }
+            rollback_relocation_state(session, &snapshots, &unregistered_ids, &paused_ids).await;
             return Err(map_relocate_disk_err(disk_err));
         }
     };
@@ -646,9 +647,15 @@ pub async fn relocate_torrent_cluster(
             .get(mid)
             .cloned()
             .unwrap_or_else(|| dest_sanitized.clone());
-        session
+        if let Err(err) = session
             .rebind_torrent_save_path(*mid, new_save_path.clone())
-            .await?;
+            .await
+        {
+            // Re-register any still-unregistered members at their old path and resume paused ones.
+            rollback_relocation_state(session, &snapshots, &unregistered_ids, &paused_ids).await;
+            return Err(ClusterError::Core(err));
+        }
+        unregistered_ids.retain(|id| id != mid);
 
         let is_auto_tmm = automation
             .torrent_metadata(*mid)
@@ -697,6 +704,24 @@ pub async fn relocate_torrent_cluster(
         unchanged: report.unchanged,
         bytes_copied: report.bytes_copied,
     })
+}
+
+async fn rollback_relocation_state(
+    session: &SessionHandle,
+    snapshots: &[(TorrentId, String, String, bool)],
+    unregistered_ids: &[TorrentId],
+    paused_ids: &[TorrentId],
+) {
+    for &mid in unregistered_ids {
+        if let Some((_, _, old_save_path, _)) = snapshots.iter().find(|(id, _, _, _)| *id == mid) {
+            let _ = session
+                .rebind_torrent_save_path(mid, old_save_path.clone())
+                .await;
+        }
+    }
+    for &mid in paused_ids {
+        let _ = session.resume_torrent(mid).await;
+    }
 }
 
 /// Removes `id` from `session` and unlinks only canonical files not directly shared by a same-path sibling.
@@ -1646,6 +1671,111 @@ mod tests {
             std::fs::read(root_same.join("exact.bin")).ok().as_deref(),
             Some(b"same-path-bytes".as_slice())
         );
+
+        session.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn m4_partial_failure_resumes_paused_and_reregisters_unregistered_members() {
+        let scratch = ScratchDir::new("m4_rollback");
+        let approved = scratch.path.join("approved");
+        let src_a = approved.join("src_a");
+        let src_b = approved.join("src_b");
+        let dst_collision = approved.join("dst_file");
+        std::fs::create_dir_all(&src_a).unwrap_or_else(|e| panic!("mkdir src_a: {e}"));
+        std::fs::create_dir_all(&src_b).unwrap_or_else(|e| panic!("mkdir src_b: {e}"));
+        std::fs::write(src_a.join("m4.mkv"), vec![0x7B_u8; 4_096])
+            .unwrap_or_else(|e| panic!("write m4 a: {e}"));
+        hardlink_confined_file(&src_a, "m4.mkv", &src_b, "m4.mkv")
+            .unwrap_or_else(|e| panic!("hardlink m4 b: {e}"));
+        // Existing regular file at destination path causes `relocate_cluster_files` to fail
+        // AFTER both members were paused and unregistered from disk.
+        std::fs::write(&dst_collision, b"not-a-dir").unwrap_or_else(|e| panic!("write dst: {e}"));
+
+        let (session, _) = start_test_session().await;
+        let automation = AutomationManager::default();
+        for (tid, root, tag, paused) in [
+            (30_u64, &src_a, "M4-A", false),
+            (31_u64, &src_b, "M4-B", false),
+        ] {
+            session
+                .add_torrent_with_resume_paused(
+                    TorrentId(tid),
+                    root.to_string_lossy().into_owned(),
+                    single_file_metainfo("m4.mkv", 4_096, tag),
+                    None,
+                    Vec::new(),
+                    None,
+                    paused,
+                )
+                .await
+                .unwrap_or_else(|e| panic!("add {tid}: {e}"));
+        }
+
+        let err = relocate_torrent_cluster(
+            &session,
+            &automation,
+            std::slice::from_ref(&approved),
+            TorrentId(30),
+            &dst_collision.to_string_lossy(),
+            false,
+        )
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("expected relocate failure when destination is a regular file"));
+        let _ = err;
+
+        // Both active members must have been resumed AND re-registered on rollback.
+        for tid in [TorrentId(30), TorrentId(31)] {
+            let snap = session
+                .torrent_status(tid)
+                .await
+                .unwrap_or_else(|| panic!("status {tid:?}"));
+            assert!(!snap.paused, "{tid:?} must be resumed on rollback");
+            session
+                .disk()
+                .flush_torrent_cache(tid)
+                .await
+                .unwrap_or_else(|e| panic!("{tid:?} disk layout must be re-registered: {e}"));
+        }
+
+        // Also verify `rollback_relocation_state` directly with partial unregistered/paused sets.
+        session
+            .pause_torrent(TorrentId(30))
+            .await
+            .unwrap_or_else(|e| panic!("pause 30: {e}"));
+        session
+            .disk()
+            .unregister_torrent_layout(TorrentId(30))
+            .await
+            .unwrap_or_else(|e| panic!("unreg 30: {e}"));
+        let snaps = vec![
+            (
+                TorrentId(30),
+                "a".to_owned(),
+                src_a.to_string_lossy().into_owned(),
+                false,
+            ),
+            (
+                TorrentId(31),
+                "b".to_owned(),
+                src_b.to_string_lossy().into_owned(),
+                false,
+            ),
+        ];
+        rollback_relocation_state(&session, &snaps, &[TorrentId(30)], &[TorrentId(30)]).await;
+        assert!(
+            !session
+                .torrent_status(TorrentId(30))
+                .await
+                .unwrap_or_else(|| panic!("status 30"))
+                .paused
+        );
+        session
+            .disk()
+            .flush_torrent_cache(TorrentId(30))
+            .await
+            .unwrap_or_else(|e| panic!("30 must be re-registered after partial rollback: {e}"));
 
         session.shutdown().await;
     }

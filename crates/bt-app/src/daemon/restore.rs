@@ -38,37 +38,39 @@ async fn load_restored_torrent_secret(
     }
 }
 
-/// Returns the `(tracker_tiers, web_seeds)` to graft onto a restored torrent identified by
-/// `info_hashes`. A payload bound to a different torrent (left behind by a removed torrent whose
-/// numeric id was reused) or an unbound legacy row is deleted and contributes nothing.
+/// Returns `(tracker_tiers, web_seeds, vault_authoritative)` to graft onto a restored torrent
+/// identified by `info_hashes`. When `vault_authoritative` is `true`, the returned lists are
+/// authoritative and MUST replace any legacy plaintext/inline `tr=`/`ws=` parameters (even when
+/// empty). Only when no vault row exists (`Absent`) may legacy extras / inline parameters apply.
 async fn resolve_restored_torrent_secret(
     state: &dyn bt_state::StateStore,
     tid: bt_metainfo::TorrentId,
     info_hashes: &bt_metainfo::InfoHashSet,
     stored: RestoredTorrentSecret,
     extras: Option<&bt_core::TorrentExtrasRecord>,
-) -> (Vec<Vec<String>>, Vec<String>) {
+) -> (Vec<Vec<String>>, Vec<String>, bool) {
     match stored {
-        RestoredTorrentSecret::Absent => extras.map_or_else(Default::default, |ex| {
-            (ex.tracker_tiers.clone(), ex.web_seeds.clone())
-        }),
+        RestoredTorrentSecret::Absent => extras.map_or_else(
+            || (Vec::new(), Vec::new(), false),
+            |ex| (ex.tracker_tiers.clone(), ex.web_seeds.clone(), false),
+        ),
         RestoredTorrentSecret::Record(rec) if rec.is_bound_to(info_hashes) => {
-            (rec.tracker_tiers, rec.web_seeds)
+            (rec.tracker_tiers, rec.web_seeds, true)
         }
         RestoredTorrentSecret::Record(_) | RestoredTorrentSecret::Unbound => {
             let _ = state
                 .delete_secret(&format!("torrent_trackers:{}", tid.0))
                 .await;
-            Default::default()
+            (Vec::new(), Vec::new(), true)
         }
-        RestoredTorrentSecret::Unreadable(_) => Default::default(),
+        RestoredTorrentSecret::Unreadable(_) => (Vec::new(), Vec::new(), true),
     }
 }
 
 pub(super) async fn restore_persisted_torrents(
     session: &bt_core::SessionHandle,
     state: &dyn bt_state::StateStore,
-    logger: Option<&crate::debug_log::DebugLogger>,
+    logger: Option<&crate::debug_log::DebugLogController>,
 ) -> Vec<(
     bt_metainfo::TorrentId,
     Option<String>,
@@ -151,7 +153,7 @@ pub(super) async fn restore_persisted_torrents(
         {
             match bt_metainfo::parse_info_bytes(raw) {
                 Ok(mut meta) => {
-                    let (tiers, web_seeds) = resolve_restored_torrent_secret(
+                    let (tiers, web_seeds, vault_authoritative) = resolve_restored_torrent_secret(
                         state,
                         tid,
                         &meta.info_hashes,
@@ -159,10 +161,10 @@ pub(super) async fn restore_persisted_torrents(
                         extras.as_ref(),
                     )
                     .await;
-                    if !tiers.is_empty() {
+                    if vault_authoritative || !tiers.is_empty() {
                         meta.tracker_tiers = tiers;
                     }
-                    if !web_seeds.is_empty() {
+                    if vault_authoritative || !web_seeds.is_empty() {
                         meta.web_seeds = web_seeds;
                     }
                     if let Some(ref ex) = extras
@@ -215,7 +217,8 @@ pub(super) async fn restore_persisted_torrents(
         } else if let Some(uri) = extras.as_ref().and_then(|e| e.magnet_uri.as_deref()) {
             match bt_metainfo::parse_magnet_uri(uri) {
                 Ok(mut magnet) => {
-                    let effective_initial_paused = if rec.info_hashes == magnet.info_hashes {
+                    let resume_matches = rec.info_hashes == magnet.info_hashes;
+                    let effective_initial_paused = if resume_matches {
                         initial_paused
                     } else {
                         let warn = format!(
@@ -231,24 +234,39 @@ pub(super) async fn restore_persisted_torrents(
                         let _ = state.remove_torrent(tid).await;
                         mount_err.is_some() || secret_unreadable
                     };
-                    if secret_unreadable {
-                        // Legacy records may still carry inline `tr=` / `ws=` parameters.
+                    if !resume_matches || secret_unreadable {
+                        // Legacy records may still carry inline `tr=` / `ws=` parameters; strip
+                        // them on unreadable secrets or mismatched resume records.
                         magnet.tracker_tiers.clear();
                         magnet.web_seeds.clear();
                     }
-                    let (tiers, web_seeds) = resolve_restored_torrent_secret(
+                    let (tiers, web_seeds, vault_authoritative) = resolve_restored_torrent_secret(
                         state,
                         tid,
                         &magnet.info_hashes,
                         stored_secret,
-                        extras.as_ref(),
+                        if resume_matches {
+                            extras.as_ref()
+                        } else {
+                            None
+                        },
                     )
                     .await;
-                    if magnet.tracker_tiers.is_empty() && !tiers.is_empty() {
+                    if !resume_matches || secret_unreadable {
+                        magnet.tracker_tiers.clear();
+                        magnet.web_seeds.clear();
+                    } else if vault_authoritative {
+                        // Vault records (including empty/unbound/cleared overrides) are
+                        // authoritative over inline magnet `tr=` / `ws=` parameters.
                         magnet.tracker_tiers = tiers;
-                    }
-                    if magnet.web_seeds.is_empty() && !web_seeds.is_empty() {
                         magnet.web_seeds = web_seeds;
+                    } else {
+                        if !tiers.is_empty() {
+                            magnet.tracker_tiers = tiers;
+                        }
+                        if !web_seeds.is_empty() {
+                            magnet.web_seeds = web_seeds;
+                        }
                     }
                     session
                         .add_magnet_paused(

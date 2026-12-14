@@ -221,6 +221,7 @@ describe("Interactive file filtering, Command Palette, bandwidth schedule, and r
     const openBtns = screen.getAllByTestId("open-command-palette-btn");
     await user.click(openBtns[openBtns.length - 1]!);
     expect(screen.queryByTestId("command-option-export-diagnostics")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("command-option-debug-logs")).not.toBeInTheDocument();
     expect(screen.queryByTestId("command-option-speed-balanced")).not.toBeInTheDocument();
   });
 
@@ -268,5 +269,48 @@ describe("Interactive file filtering, Command Palette, bandwidth schedule, and r
     } finally {
       anchorClickSpy.mockRestore();
     }
+  });
+
+  it("opens Debug Mode & Live Logs modal, toggles live mode, filters, and clears logs", async () => {
+    const user = userEvent.setup();
+    const transport = new MockControlTransport({
+      scope: "Admin",
+      authenticated: true,
+    });
+    transport.debugLogLines = [
+      "1700000001000 [core] transfer tick id=1 state=downloading progress=12/100 left=880000B dl=524288B/s ul=0B/s peers=2",
+      "1700000002000 [core] tracker announce err id=1 url=https://t.example/announce?passkey=[REDACTED] err=timeout",
+      "1700000003000 [core] dht discovered peers id=1 count=6",
+    ];
+
+    render(<App transport={transport} initialWizardOpen={false} initialView="settings" />);
+
+    await user.click(screen.getByTestId("open-debug-logs-btn"));
+    expect(screen.getByTestId("debug-logs-modal")).toBeInTheDocument();
+
+    const toggle = screen.getByTestId("debug-mode-toggle") as HTMLInputElement;
+    expect(toggle.checked).toBe(false);
+    await user.click(toggle);
+    await waitFor(() => {
+      expect(transport.setDebugModeSpy).toHaveBeenCalledWith(true);
+      expect(screen.getByTestId("debug-mode-status-pill")).toHaveTextContent(/Recording Live/i);
+    });
+
+    // Category filter isolates errors vs transfer lines.
+    await user.click(screen.getByTestId("debug-cat-errors"));
+    expect(screen.getByTestId("debug-logs-viewport")).toHaveTextContent(/tracker announce err/i);
+    expect(screen.getByTestId("debug-logs-viewport")).not.toHaveTextContent(/transfer tick id=1/i);
+
+    // Reset category and test search filter.
+    await user.click(screen.getByTestId("debug-cat-all"));
+    await user.type(screen.getByTestId("debug-logs-search-input"), "dht discovered");
+    expect(screen.getByTestId("debug-logs-viewport")).toHaveTextContent(/dht discovered peers/i);
+    expect(screen.getByTestId("debug-logs-viewport")).not.toHaveTextContent(/tracker announce err/i);
+
+    await user.clear(screen.getByTestId("debug-logs-search-input"));
+    await user.click(screen.getByTestId("debug-logs-clear-btn"));
+    await waitFor(() => {
+      expect(transport.clearDebugLogsSpy).toHaveBeenCalledTimes(1);
+    });
   });
 });

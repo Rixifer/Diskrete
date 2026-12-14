@@ -761,13 +761,9 @@ impl WriteHashCache {
         tasks
     }
 
-    /// Collects all dirty blocks belonging to `torrent` (used before `move_storage`).
-    pub(crate) fn collect_torrent_flush_tasks(&self, torrent: TorrentId) -> Vec<FlushPieceTask> {
-        self.collect_torrent_flush_batch(torrent).0
-    }
-
     /// Collects non-flushing dirty piece tasks for `torrent` plus a `Notify` handle if any piece
-    /// of `torrent` is already mid-flush so `flush_torrent` can await in-flight flushes cleanly.
+    /// of `torrent` is already mid-flush so `flush_torrent` and `move_storage` can await
+    /// in-flight flushes cleanly.
     pub(crate) fn collect_torrent_flush_batch(
         &self,
         torrent: TorrentId,

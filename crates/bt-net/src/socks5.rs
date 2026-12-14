@@ -210,7 +210,9 @@ pub fn decode_socks5_udp_datagram<'a>(
     expected_relay: SocketAddr,
     actual_src: SocketAddr,
 ) -> Option<Socks5UdpPacket<'a>> {
-    if actual_src != expected_relay {
+    if actual_src.port() != expected_relay.port()
+        || actual_src.ip().to_canonical() != expected_relay.ip().to_canonical()
+    {
         return None;
     }
     if pkt.len() < 4 {
@@ -267,6 +269,21 @@ pub fn decode_socks5_udp_datagram<'a>(
     Some(Socks5UdpPacket { target, payload })
 }
 
+struct ZeroizeBuf(Vec<u8>);
+
+impl ZeroizeBuf {
+    fn wipe(buf: &mut [u8]) {
+        buf.fill(0);
+        std::hint::black_box(buf);
+    }
+}
+
+impl Drop for ZeroizeBuf {
+    fn drop(&mut self) {
+        Self::wipe(&mut self.0);
+    }
+}
+
 /// Runs SOCKS5 greeting + optional RFC 1929 username/password auth over `stream`.
 pub async fn socks5_negotiate_auth(
     stream: &mut dyn TransportStream,
@@ -305,17 +322,18 @@ pub async fn socks5_negotiate_auth(
                 .map_err(|_| NetError::InvalidEndpoint("SOCKS5 username overflow".to_owned()))?;
             let p_len = u8::try_from(p_bytes.len())
                 .map_err(|_| NetError::InvalidEndpoint("SOCKS5 password overflow".to_owned()))?;
-            let mut pkt = Vec::with_capacity(
+            let mut pkt = ZeroizeBuf(Vec::with_capacity(
                 3_usize
                     .saturating_add(u_bytes.len())
                     .saturating_add(p_bytes.len()),
-            );
-            pkt.push(0x01); // RFC 1929 subnegotiation version
-            pkt.push(u_len);
-            pkt.extend_from_slice(u_bytes);
-            pkt.push(p_len);
-            pkt.extend_from_slice(p_bytes);
-            write_all_stream(stream, &pkt).await?;
+            ));
+            pkt.0.push(0x01); // RFC 1929 subnegotiation version
+            pkt.0.push(u_len);
+            pkt.0.extend_from_slice(u_bytes);
+            pkt.0.push(p_len);
+            pkt.0.extend_from_slice(p_bytes);
+            write_all_stream(stream, &pkt.0).await?;
+            drop(pkt);
             stream.flush().await?;
 
             let mut auth_resp = [0_u8; 2];
@@ -800,15 +818,33 @@ pub async fn http_connect_handshake(
     proxy_hostnames: bool,
 ) -> Result<PrefixedTransportStream, NetError> {
     let authority = format_connect_authority(target, proxy_hostnames)?;
-    let mut req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
+    let mut req = ZeroizeBuf(Vec::with_capacity(128));
+    req.0.extend_from_slice(b"CONNECT ");
+    req.0.extend_from_slice(authority.as_bytes());
+    req.0.extend_from_slice(b" HTTP/1.1\r\nHost: ");
+    req.0.extend_from_slice(authority.as_bytes());
+    req.0.extend_from_slice(b"\r\n");
     if let Some(creds) = auth {
-        let raw = format!("{}:{}", creds.username, creds.password);
-        let b64 = encode_base64(raw.as_bytes());
-        req.push_str(&format!("Proxy-Authorization: Basic {b64}\r\n"));
+        let mut raw = ZeroizeBuf(Vec::with_capacity(
+            creds
+                .username
+                .len()
+                .saturating_add(creds.password.len())
+                .saturating_add(1),
+        ));
+        raw.0.extend_from_slice(creds.username.as_bytes());
+        raw.0.push(b':');
+        raw.0.extend_from_slice(creds.password.as_bytes());
+        let b64 = ZeroizeBuf(encode_base64(&raw.0).into_bytes());
+        req.0.extend_from_slice(b"Proxy-Authorization: Basic ");
+        req.0.extend_from_slice(&b64.0);
+        req.0.extend_from_slice(b"\r\n");
     }
-    req.push_str("Proxy-Connection: keep-alive\r\n\r\n");
+    req.0
+        .extend_from_slice(b"Proxy-Connection: keep-alive\r\n\r\n");
 
-    write_all_stream(&mut *stream, req.as_bytes()).await?;
+    write_all_stream(&mut *stream, &req.0).await?;
+    drop(req);
     stream.flush().await?;
 
     let mut raw = Vec::new();
@@ -1024,5 +1060,99 @@ mod socks5_tests {
             )
             .await;
         assert!(matches!(send_res, Err(NetError::KillSwitchEngaged { .. })));
+    }
+
+    #[test]
+    fn decode_socks5_udp_datagram_accepts_canonical_ipv4_mapped_ipv6_relay() {
+        let target = TargetEndpoint::SocketAddr(SocketAddr::from(([203, 0, 113, 9], 6881)));
+        let pkt = encode_socks5_udp_datagram(&target, b"hello-relay", false)
+            .unwrap_or_else(|e| panic!("encode: {e}"));
+
+        let expected_v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1081);
+        let mapped_v6 = SocketAddr::new(IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()), 1081);
+        let wrong_port_v6 = SocketAddr::new(IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()), 1082);
+        let spoof_v6 = SocketAddr::new(
+            IpAddr::V6(Ipv4Addr::new(198, 51, 100, 99).to_ipv6_mapped()),
+            1081,
+        );
+
+        let dec1 = decode_socks5_udp_datagram(&pkt, expected_v4, mapped_v6);
+        assert!(dec1.is_some());
+        if let Some(d) = dec1 {
+            assert_eq!(d.target, target);
+            assert_eq!(d.payload, b"hello-relay");
+        }
+
+        // Symmetric direction: expected is IPv4-mapped IPv6, actual is IPv4.
+        assert!(decode_socks5_udp_datagram(&pkt, mapped_v6, expected_v4).is_some());
+        // Port mismatch and spoofed IPv4-mapped IP still rejected.
+        assert!(decode_socks5_udp_datagram(&pkt, expected_v4, wrong_port_v6).is_none());
+        assert!(decode_socks5_udp_datagram(&pkt, expected_v4, spoof_v6).is_none());
+    }
+
+    #[tokio::test]
+    async fn socks5_auth_zeroizes_secret_buffers_including_on_error() {
+        struct DropSlice<'a>(&'a mut [u8]);
+        impl Drop for DropSlice<'_> {
+            fn drop(&mut self) {
+                ZeroizeBuf::wipe(self.0);
+            }
+        }
+
+        let mut backing = *b"user:supersecret";
+        {
+            let guard = DropSlice(&mut backing);
+            assert_eq!(guard.0, b"user:supersecret");
+        }
+        assert_eq!(backing, [0_u8; 16]);
+
+        // Also exercise error path in `socks5_negotiate_auth` (write fails during RFC 1929 auth).
+        struct GreetThenFailStream {
+            reads: usize,
+        }
+        impl TransportStream for GreetThenFailStream {
+            fn read<'a>(&'a mut self, buf: &'a mut [u8]) -> BoxFuture<'a, Result<usize, NetError>> {
+                Box::pin(async move {
+                    self.reads = self.reads.saturating_add(1);
+                    if self.reads == 1 && buf.len() >= 2 {
+                        if let Some(dst) = buf.get_mut(..2) {
+                            dst.copy_from_slice(&[0x05, 0x02]);
+                        }
+                        return Ok(2);
+                    }
+                    Err(NetError::ConnectionReset)
+                })
+            }
+            fn write<'a>(&'a mut self, buf: &'a [u8]) -> BoxFuture<'a, Result<usize, NetError>> {
+                let len = buf.len();
+                Box::pin(async move {
+                    if len > 4 {
+                        Err(NetError::ConnectionReset)
+                    } else {
+                        Ok(len)
+                    }
+                })
+            }
+            fn flush(&mut self) -> BoxFuture<'_, Result<(), NetError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn shutdown<'a>(&'a mut self) -> BoxFuture<'a, Result<(), NetError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn local_addr(&self) -> Result<SocketAddr, NetError> {
+                Ok(SocketAddr::from(([127, 0, 0, 1], 0)))
+            }
+            fn peer_addr(&self) -> Result<SocketAddr, NetError> {
+                Ok(SocketAddr::from(([127, 0, 0, 1], 1080)))
+            }
+        }
+
+        let mut stream = GreetThenFailStream { reads: 0 };
+        let auth = ProxyAuth {
+            username: "alice".to_owned(),
+            password: "secret-password".to_owned(),
+        };
+        let res = socks5_negotiate_auth(&mut stream, Some(&auth)).await;
+        assert!(matches!(res, Err(NetError::ConnectionReset)));
     }
 }

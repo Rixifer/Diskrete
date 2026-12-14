@@ -310,21 +310,59 @@ impl RoutingTable {
         want_v4: bool,
         want_v6: bool,
     ) -> Vec<RoutingContact> {
-        let mut all: Vec<(RoutingContact, [u8; 20])> = Vec::new();
-        for bucket in &self.buckets {
-            for &c in &bucket.nodes {
-                if c.status == NodeStatus::Bad {
-                    continue;
+        if k == 0 || (!want_v4 && !want_v6) {
+            return Vec::new();
+        }
+        let d = xor_distance(&self.local_id.0, target);
+        let mut collected: Vec<(RoutingContact, [u8; 20])> = Vec::with_capacity(k.min(64));
+
+        // Pass 1: buckets where bit(local ^ target, bit_pos) == 1, ordered from MSB to LSB.
+        for (byte_idx, &byte_val) in d.iter().enumerate() {
+            if byte_val == 0 {
+                continue;
+            }
+            for bit_in_byte in 0_usize..8 {
+                let shift = 7_usize.saturating_sub(bit_in_byte);
+                if ((byte_val >> shift) & 1) != 0 {
+                    let bit_pos = byte_idx.saturating_mul(8).saturating_add(bit_in_byte);
+                    let bucket_idx = 159_usize.saturating_sub(bit_pos);
+                    if let Some(bucket) = self.buckets.get(bucket_idx) {
+                        collect_bucket_candidates(bucket, target, want_v4, want_v6, &mut collected);
+                        if collected.len() >= k {
+                            collected.sort_by_key(|a| a.1);
+                            collected.truncate(k);
+                            return collected.into_iter().map(|(c, _)| c).collect();
+                        }
+                    }
                 }
-                let is_v6 = matches!(c.addr.ip(), IpAddr::V6(_));
-                if (is_v6 && !want_v6) || (!is_v6 && !want_v4) {
-                    continue;
-                }
-                all.push((c, xor_distance(&c.id.0, target)));
             }
         }
-        all.sort_by_key(|a| a.1);
-        all.into_iter().take(k).map(|(c, _)| c).collect()
+
+        // Pass 2: buckets where bit(local ^ target, bit_pos) == 0, ordered from LSB to MSB.
+        for (byte_idx, &byte_val) in d.iter().enumerate().rev() {
+            if byte_val == u8::MAX {
+                continue;
+            }
+            for bit_in_byte in (0_usize..8).rev() {
+                let shift = 7_usize.saturating_sub(bit_in_byte);
+                if ((byte_val >> shift) & 1) == 0 {
+                    let bit_pos = byte_idx.saturating_mul(8).saturating_add(bit_in_byte);
+                    let bucket_idx = 159_usize.saturating_sub(bit_pos);
+                    if let Some(bucket) = self.buckets.get(bucket_idx) {
+                        collect_bucket_candidates(bucket, target, want_v4, want_v6, &mut collected);
+                        if collected.len() >= k {
+                            collected.sort_by_key(|a| a.1);
+                            collected.truncate(k);
+                            return collected.into_iter().map(|(c, _)| c).collect();
+                        }
+                    }
+                }
+            }
+        }
+
+        collected.sort_by_key(|a| a.1);
+        collected.truncate(k);
+        collected.into_iter().map(|(c, _)| c).collect()
     }
 
     /// Returns all nodes currently stored (for tick refresh checks).
@@ -350,6 +388,25 @@ impl RoutingTable {
             }
         }
         counts
+    }
+}
+
+fn collect_bucket_candidates(
+    bucket: &KBucket,
+    target: &[u8; 20],
+    want_v4: bool,
+    want_v6: bool,
+    out: &mut Vec<(RoutingContact, [u8; 20])>,
+) {
+    for &c in &bucket.nodes {
+        if c.status == NodeStatus::Bad {
+            continue;
+        }
+        let is_v6 = matches!(c.addr.ip(), IpAddr::V6(_));
+        if (is_v6 && !want_v6) || (!is_v6 && !want_v4) {
+            continue;
+        }
+        out.push((c, xor_distance(&c.id.0, target)));
     }
 }
 

@@ -2,6 +2,7 @@
 //! server-side filtered/sorted/searched pagination (`bt-api`).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use bt_core::{SessionHandle, SwarmEvent, TorrentStatusSnapshot};
@@ -10,6 +11,7 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
+use crate::ws::{WsOpcode, encode_ws_frame};
 use crate::{DeltaSyncFrame, error::hex_encode};
 
 /// Maximum retained revision diffs in the delta journal before falling back to `full_update`.
@@ -18,6 +20,12 @@ pub const DEFAULT_MAX_RETAINED_REVISIONS: usize = 512;
 pub const MAX_PAGINATION_LIMIT: usize = 500;
 /// Target chunk payload cap (`2 MiB`, strictly `< MAX_WS_FRAME_BYTES`) for chunked WS snapshots.
 pub const MAX_WS_SYNC_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum dirty torrent IDs refreshed individually before coalescing into a shard-batch reconcile.
+const MAX_DIRTY_INCREMENTAL_IDS: usize = 256;
+/// Maximum `SwarmEvent`s drained per sync-loop wakeup so shutdown/timers remain responsive.
+const MAX_EVENTS_PER_BATCH: usize = 4096;
+/// Minimum interval (ms) between periodic full-reconcile safety sweeps.
+const FULL_RECONCILE_MIN_INTERVAL_MS: u64 = 5_000;
 
 /// Coarse UI-friendly lifecycle state derived from a [`TorrentStatusSnapshot`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -322,33 +330,120 @@ impl ServerStatsView {
             ..Self::default()
         };
         for t in items.values() {
-            if t.paused {
-                stats.paused_torrents = stats.paused_torrents.saturating_add(1);
-            } else {
-                stats.active_torrents = stats.active_torrents.saturating_add(1);
-            }
-            if t.is_seeding && !t.paused {
-                stats.seeding_torrents = stats.seeding_torrents.saturating_add(1);
-            }
-            stats.connected_peers = stats.connected_peers.saturating_add(t.connected_peers);
-            stats.total_uploaded = stats.total_uploaded.saturating_add(t.uploaded_delta);
-            stats.total_downloaded = stats.total_downloaded.saturating_add(t.downloaded_delta);
-            stats.encrypted_peers = stats.encrypted_peers.saturating_add(t.encrypted_peers);
-            stats.mse_fallback_peers = stats
-                .mse_fallback_peers
-                .saturating_add(t.mse_fallback_peers);
-            stats.blocked_internal_peers = stats
-                .blocked_internal_peers
-                .saturating_add(t.blocked_internal_peers);
-            stats.total_download_rate_bps = stats
-                .total_download_rate_bps
-                .saturating_add(t.download_rate_bps);
-            stats.total_upload_rate_bps = stats
-                .total_upload_rate_bps
-                .saturating_add(t.upload_rate_bps);
+            add_view_counters(&mut stats, t);
         }
         stats
     }
+}
+
+#[inline]
+fn add_view_counters(stats: &mut ServerStatsView, t: &TorrentView) {
+    if t.paused {
+        stats.paused_torrents = stats.paused_torrents.saturating_add(1);
+    } else {
+        stats.active_torrents = stats.active_torrents.saturating_add(1);
+    }
+    if t.is_seeding && !t.paused {
+        stats.seeding_torrents = stats.seeding_torrents.saturating_add(1);
+    }
+    stats.connected_peers = stats.connected_peers.saturating_add(t.connected_peers);
+    stats.total_uploaded = stats.total_uploaded.saturating_add(t.uploaded_delta);
+    stats.total_downloaded = stats.total_downloaded.saturating_add(t.downloaded_delta);
+    stats.encrypted_peers = stats.encrypted_peers.saturating_add(t.encrypted_peers);
+    stats.mse_fallback_peers = stats
+        .mse_fallback_peers
+        .saturating_add(t.mse_fallback_peers);
+    stats.blocked_internal_peers = stats
+        .blocked_internal_peers
+        .saturating_add(t.blocked_internal_peers);
+    stats.total_download_rate_bps = stats
+        .total_download_rate_bps
+        .saturating_add(t.download_rate_bps);
+    stats.total_upload_rate_bps = stats
+        .total_upload_rate_bps
+        .saturating_add(t.upload_rate_bps);
+}
+
+#[inline]
+fn add_view_to_stats(stats: &mut ServerStatsView, t: &TorrentView) {
+    stats.total_torrents = stats.total_torrents.saturating_add(1);
+    add_view_counters(stats, t);
+}
+
+#[inline]
+fn sub_view_from_stats(stats: &mut ServerStatsView, t: &TorrentView) {
+    stats.total_torrents = stats.total_torrents.saturating_sub(1);
+    if t.paused {
+        stats.paused_torrents = stats.paused_torrents.saturating_sub(1);
+    } else {
+        stats.active_torrents = stats.active_torrents.saturating_sub(1);
+    }
+    if t.is_seeding && !t.paused {
+        stats.seeding_torrents = stats.seeding_torrents.saturating_sub(1);
+    }
+    stats.connected_peers = stats.connected_peers.saturating_sub(t.connected_peers);
+    stats.total_uploaded = stats.total_uploaded.saturating_sub(t.uploaded_delta);
+    stats.total_downloaded = stats.total_downloaded.saturating_sub(t.downloaded_delta);
+    stats.encrypted_peers = stats.encrypted_peers.saturating_sub(t.encrypted_peers);
+    stats.mse_fallback_peers = stats
+        .mse_fallback_peers
+        .saturating_sub(t.mse_fallback_peers);
+    stats.blocked_internal_peers = stats
+        .blocked_internal_peers
+        .saturating_sub(t.blocked_internal_peers);
+    stats.total_download_rate_bps = stats
+        .total_download_rate_bps
+        .saturating_sub(t.download_rate_bps);
+    stats.total_upload_rate_bps = stats
+        .total_upload_rate_bps
+        .saturating_sub(t.upload_rate_bps);
+}
+
+#[inline]
+fn is_potentially_active(t: &TorrentView) -> bool {
+    (!t.paused && !t.is_finished)
+        || !t.metadata_known
+        || t.connected_peers > 0
+        || t.download_rate_bps > 0
+        || t.upload_rate_bps > 0
+        || t.num_flushed < t.num_have
+}
+
+/// Pre-serialized sync packet chunk keyed by revision `rid` for zero-re-serialization
+/// WebSocket broadcasts across multiple connected clients.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CachedSyncChunk {
+    pub rid: u64,
+    pub packet: Arc<DeltaSyncPacket>,
+    pub json: Arc<str>,
+    pub ws_frame: Arc<[u8]>,
+}
+
+impl CachedSyncChunk {
+    /// Returns the pre-serialized UTF-8 JSON payload bytes.
+    #[must_use]
+    pub fn json_bytes(&self) -> &[u8] {
+        self.json.as_bytes()
+    }
+
+    fn from_packet(pkt: DeltaSyncPacket) -> Self {
+        let rid = pkt.frame.rid;
+        let json_str = serde_json::to_string(&pkt).unwrap_or_else(|_| "{}".to_owned());
+        let ws_frame =
+            Arc::<[u8]>::from(encode_ws_frame(WsOpcode::Text, json_str.as_bytes(), None));
+        Self {
+            rid,
+            packet: Arc::new(pkt),
+            json: Arc::from(json_str),
+            ws_frame,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CachedFullSync {
+    rid: u64,
+    chunks: Vec<CachedSyncChunk>,
 }
 
 /// Wire JSON payload wrapping [`DeltaSyncFrame`].
@@ -380,7 +475,9 @@ struct SnapshotInner {
     rid: u64,
     synced_session_seq: Option<u64>,
     torrents: BTreeMap<u64, TorrentView>,
+    active_ids: BTreeSet<u64>,
     cached_stats: ServerStatsView,
+    cached_full_chunks: Option<Arc<CachedFullSync>>,
     history: VecDeque<RevisionDelta>,
     max_history: usize,
 }
@@ -461,10 +558,12 @@ impl SharedSnapshotStore {
                 rid: 1,
                 synced_session_seq: None,
                 torrents: BTreeMap::new(),
+                active_ids: BTreeSet::new(),
                 cached_stats: ServerStatsView {
                     rid: 1,
                     ..ServerStatsView::default()
                 },
+                cached_full_chunks: None,
                 history: VecDeque::new(),
                 max_history: max_history.max(16),
             }),
@@ -507,6 +606,152 @@ impl SharedSnapshotStore {
     /// and recording minimal diff metadata if any item changed or disappeared.
     pub fn apply_snapshot(&self, views: impl IntoIterator<Item = TorrentView>) -> u64 {
         self.apply_snapshot_internal(views, None)
+    }
+
+    /// Incrementally applies dirty `upserts` and `removed_ids` to the materialized snapshot in
+    /// `O(D log N)` time without scanning or cloning unchanged torrents.
+    pub fn apply_dirty_views(
+        &self,
+        upserts: impl IntoIterator<Item = TorrentView>,
+        removed_ids: impl IntoIterator<Item = TorrentId>,
+    ) -> u64 {
+        let upsert_map: BTreeMap<u64, TorrentView> =
+            upserts.into_iter().map(|v| (v.id, v)).collect();
+        let remove_candidates: BTreeSet<u64> = removed_ids.into_iter().map(|id| id.0).collect();
+        if upsert_map.is_empty() && remove_candidates.is_empty() {
+            return self.current_rid();
+        }
+
+        let new_rid = {
+            let mut guard = self.inner.write();
+            let inner = &mut *guard;
+            let mut changed_ids = BTreeSet::new();
+            let mut removed_set = BTreeSet::new();
+            let mut base_before_rev = BTreeMap::new();
+            let mut next_stats = inner.cached_stats.clone();
+
+            for (id, new_view) in upsert_map {
+                if remove_candidates.contains(&id) {
+                    continue;
+                }
+                let active = is_potentially_active(&new_view);
+                let mut changed = false;
+                match inner.torrents.get_mut(&id) {
+                    Some(old_view) if *old_view == new_view => {}
+                    Some(old_view) => {
+                        changed = true;
+                        changed_ids.insert(id);
+                        base_before_rev.insert(id, old_view.clone());
+                        sub_view_from_stats(&mut next_stats, old_view);
+                        add_view_to_stats(&mut next_stats, &new_view);
+                        *old_view = new_view;
+                    }
+                    None => {
+                        changed = true;
+                        changed_ids.insert(id);
+                        add_view_to_stats(&mut next_stats, &new_view);
+                        inner.torrents.insert(id, new_view);
+                    }
+                }
+                if changed {
+                    if active {
+                        inner.active_ids.insert(id);
+                    } else {
+                        inner.active_ids.remove(&id);
+                    }
+                }
+            }
+
+            for id in remove_candidates {
+                if let Some(old_view) = inner.torrents.remove(&id) {
+                    removed_set.insert(id);
+                    inner.active_ids.remove(&id);
+                    sub_view_from_stats(&mut next_stats, &old_view);
+                }
+            }
+
+            if changed_ids.is_empty() && removed_set.is_empty() {
+                return guard.rid;
+            }
+
+            guard.rid = guard.rid.saturating_add(1);
+            let rev_rid = guard.rid;
+            next_stats.rid = rev_rid;
+            guard.cached_stats = next_stats;
+            guard.cached_full_chunks = None;
+            let rev = RevisionDelta {
+                rid: rev_rid,
+                changed_ids,
+                removed_ids: removed_set,
+                base_before_rev,
+            };
+            guard.history.push_back(rev);
+            while guard.history.len() > guard.max_history {
+                guard.history.pop_front();
+            }
+            rev_rid
+        };
+        let _ = self.rid_tx.send(new_rid);
+        new_rid
+    }
+
+    /// Incrementally fetches status snapshots only for `dirty_ids` and applies `removed_ids`.
+    /// Falls back to a full `refresh_from_session` when the dirty batch exceeds
+    /// `MAX_DIRTY_INCREMENTAL_IDS`.
+    pub async fn refresh_dirty_from_session(
+        &self,
+        session: &SessionHandle,
+        dirty_ids: &BTreeSet<TorrentId>,
+        removed_ids: &BTreeSet<TorrentId>,
+    ) -> u64 {
+        if dirty_ids.is_empty() && removed_ids.is_empty() {
+            return self.current_rid();
+        }
+        if dirty_ids.len().saturating_add(removed_ids.len()) > MAX_DIRTY_INCREMENTAL_IDS {
+            return self.refresh_from_session(session).await;
+        }
+
+        let _refresh_guard = self.refresh_lock.lock().await;
+        let seq = session.change_seq();
+        {
+            let guard = self.inner.read();
+            if let Some(prev_seq) = guard.synced_session_seq
+                && seq <= prev_seq
+            {
+                return guard.rid;
+            }
+        }
+
+        let mut upserts = Vec::with_capacity(dirty_ids.len());
+        let mut final_removed = BTreeSet::new();
+        for &id in dirty_ids {
+            if let Some(snap) = session.torrent_status(id).await {
+                upserts.push(TorrentView::from_snapshot(&snap));
+            } else {
+                final_removed.insert(id);
+            }
+        }
+        for &id in removed_ids {
+            if !dirty_ids.contains(&id) {
+                final_removed.insert(id);
+            }
+        }
+
+        self.apply_dirty_views(upserts, final_removed)
+    }
+
+    /// Returns up to `limit` torrent IDs that are currently active or transitioning and thus
+    /// require rate/progress polling even without discrete `SwarmEvent` emissions.
+    #[must_use]
+    pub fn active_torrent_ids(&self, limit: usize) -> BTreeSet<TorrentId> {
+        self.inner
+            .read()
+            .active_ids
+            .iter()
+            .take(limit)
+            .copied()
+            .map(TorrentId)
+            .collect()
     }
 
     fn apply_snapshot_internal(
@@ -563,7 +808,12 @@ impl SharedSnapshotStore {
             while guard.history.len() > guard.max_history {
                 guard.history.pop_front();
             }
+            guard.active_ids = next_map
+                .iter()
+                .filter_map(|(&id, v)| is_potentially_active(v).then_some(id))
+                .collect();
             guard.cached_stats = ServerStatsView::from_torrents(rev_rid, &next_map);
+            guard.cached_full_chunks = None;
             guard.torrents = next_map;
             rev_rid
         };
@@ -571,9 +821,9 @@ impl SharedSnapshotStore {
         new_rid
     }
 
-    /// Spawns a background event-driven refresh loop that tracks [`SwarmEvent`] notifications
-    /// with a 250 ms coalesce debounce (`tick_ms.max(250)` when `PiecePassed` storms occur,
-    /// preserving faster ticks if explicitly requested >= 50 ms) and a monotonic sequence guard.
+    /// Spawns a background event-driven refresh loop that applies [`SwarmEvent`] dirty torrent
+    /// IDs incrementally with a 250 ms coalesce debounce, polls only active torrents on `tick_ms`,
+    /// and runs a bounded periodic full-reconcile fallback for safety.
     #[must_use]
     pub fn spawn_session_sync_loop(
         self: &Arc<Self>,
@@ -587,7 +837,19 @@ impl SharedSnapshotStore {
             let mut events = session.subscribe_events();
             let interval_dur = std::time::Duration::from_millis(tick_ms.max(50));
             let debounce_dur = std::time::Duration::from_millis(tick_ms.max(250));
+            let reconcile_dur = std::time::Duration::from_millis(
+                tick_ms
+                    .saturating_mul(20)
+                    .max(FULL_RECONCILE_MIN_INTERVAL_MS),
+            );
             let mut debounce_deadline: Option<tokio::time::Instant> = None;
+            let mut next_reconcile_at = tokio::time::Instant::now()
+                .checked_add(reconcile_dur)
+                .unwrap_or_else(tokio::time::Instant::now);
+            let mut dirty_ids: BTreeSet<TorrentId> = BTreeSet::new();
+            let mut removed_ids: BTreeSet<TorrentId> = BTreeSet::new();
+            let mut needs_full_reconcile = false;
+            let mut last_seen_seq = session.change_seq();
 
             loop {
                 tokio::select! {
@@ -605,38 +867,47 @@ impl SharedSnapshotStore {
                         }
                     }, if debounce_deadline.is_some() => {
                         debounce_deadline = None;
-                        let _ = store.refresh_from_session(&session).await;
+                        if core::mem::take(&mut needs_full_reconcile) {
+                            dirty_ids.clear();
+                            removed_ids.clear();
+                            let _ = store.refresh_from_session(&session).await;
+                            next_reconcile_at = tokio::time::Instant::now()
+                                .checked_add(reconcile_dur)
+                                .unwrap_or_else(tokio::time::Instant::now);
+                        } else {
+                            let batch_dirty = core::mem::take(&mut dirty_ids);
+                            let batch_removed = core::mem::take(&mut removed_ids);
+                            let _ = store
+                                .refresh_dirty_from_session(&session, &batch_dirty, &batch_removed)
+                                .await;
+                        }
+                        last_seen_seq = session.change_seq();
                     }
                     ev = events.recv() => {
-                        let mut needs_refresh = matches!(
-                            ev,
-                            Ok(
-                                SwarmEvent::TorrentAdded { .. }
-                                | SwarmEvent::MetadataReceived { .. }
-                                | SwarmEvent::PiecePassed { .. }
-                                | SwarmEvent::TorrentCompleted { .. }
-                                | SwarmEvent::TrackerStatusChanged { .. }
-                                | SwarmEvent::TorrentRemoved { .. }
-                            ) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_))
-                        );
-                        let mut channel_closed =
-                            matches!(ev, Err(tokio::sync::broadcast::error::RecvError::Closed));
+                        let mut channel_closed = false;
+                        match ev {
+                            Ok(ev) => {
+                                record_swarm_event(ev, &mut dirty_ids, &mut removed_ids);
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                needs_full_reconcile = true;
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                channel_closed = true;
+                            }
+                        }
+
                         // Coalesce burst notifications (e.g., batch torrent startup / 50 PiecePassed/s).
-                        while !channel_closed {
+                        let mut drained = 0_usize;
+                        while !channel_closed && drained < MAX_EVENTS_PER_BATCH {
                             match events.try_recv() {
-                                Ok(
-                                    SwarmEvent::TorrentAdded { .. }
-                                    | SwarmEvent::MetadataReceived { .. }
-                                    | SwarmEvent::PiecePassed { .. }
-                                    | SwarmEvent::TorrentCompleted { .. }
-                                    | SwarmEvent::TrackerStatusChanged { .. }
-                                    | SwarmEvent::TorrentRemoved { .. }
-                                ) => {
-                                    needs_refresh = true;
+                                Ok(ev) => {
+                                    record_swarm_event(ev, &mut dirty_ids, &mut removed_ids);
+                                    drained = drained.saturating_add(1);
                                 }
-                                Ok(_) => {}
                                 Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
-                                    needs_refresh = true;
+                                    needs_full_reconcile = true;
+                                    break;
                                 }
                                 Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
                                 Err(tokio::sync::broadcast::error::TryRecvError::Closed) => {
@@ -644,18 +915,77 @@ impl SharedSnapshotStore {
                                 }
                             }
                         }
-                        if needs_refresh && debounce_deadline.is_none() {
-                            debounce_deadline = tokio::time::Instant::now().checked_add(debounce_dur);
+
+                        if !needs_full_reconcile
+                            && dirty_ids.len().saturating_add(removed_ids.len())
+                                > MAX_DIRTY_INCREMENTAL_IDS
+                        {
+                            needs_full_reconcile = true;
+                            dirty_ids.clear();
+                            removed_ids.clear();
+                        }
+
+                        let has_pending =
+                            needs_full_reconcile || !dirty_ids.is_empty() || !removed_ids.is_empty();
+                        if has_pending && debounce_deadline.is_none() {
+                            debounce_deadline =
+                                tokio::time::Instant::now().checked_add(debounce_dur);
                         }
                         if channel_closed {
                             if debounce_deadline.take().is_some() {
-                                let _ = store.refresh_from_session(&session).await;
+                                if core::mem::take(&mut needs_full_reconcile) {
+                                    let _ = store.refresh_from_session(&session).await;
+                                } else {
+                                    let batch_dirty = core::mem::take(&mut dirty_ids);
+                                    let batch_removed = core::mem::take(&mut removed_ids);
+                                    let _ = store
+                                        .refresh_dirty_from_session(
+                                            &session,
+                                            &batch_dirty,
+                                            &batch_removed,
+                                        )
+                                        .await;
+                                }
                             }
                             break;
                         }
                     }
+                    () = tokio::time::sleep_until(next_reconcile_at) => {
+                        next_reconcile_at = tokio::time::Instant::now()
+                            .checked_add(reconcile_dur)
+                            .unwrap_or_else(tokio::time::Instant::now);
+                        if debounce_deadline.is_some() {
+                            needs_full_reconcile = true;
+                        } else {
+                            let _ = store.refresh_from_session(&session).await;
+                            last_seen_seq = session.change_seq();
+                        }
+                    }
                     () = tokio::time::sleep(interval_dur), if debounce_deadline.is_none() => {
-                        let _ = store.refresh_from_session(&session).await;
+                        let seq = session.change_seq();
+                        if seq != last_seen_seq {
+                            last_seen_seq = seq;
+                            let active = store.active_torrent_ids(
+                                MAX_DIRTY_INCREMENTAL_IDS.saturating_add(1),
+                            );
+                            if !active.is_empty() {
+                                if active.len() <= MAX_DIRTY_INCREMENTAL_IDS {
+                                    let empty_removed = BTreeSet::new();
+                                    let _ = store
+                                        .refresh_dirty_from_session(
+                                            &session,
+                                            &active,
+                                            &empty_removed,
+                                        )
+                                        .await;
+                                } else {
+                                    let _ = store.refresh_from_session(&session).await;
+                                    next_reconcile_at = tokio::time::Instant::now()
+                                        .checked_add(reconcile_dur)
+                                        .unwrap_or_else(tokio::time::Instant::now);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -798,6 +1128,49 @@ impl SharedSnapshotStore {
     /// serialized JSON frame remains strictly under `MAX_WS_FRAME_BYTES` (even for 10k+ torrents).
     #[must_use]
     pub fn build_sync_packets(&self, since_rid: u64) -> Vec<DeltaSyncPacket> {
+        if self.is_full_update_needed(since_rid) {
+            let cached = self.get_or_build_full_chunks();
+            return cached.chunks.iter().map(|c| (*c.packet).clone()).collect();
+        }
+        self.build_delta_sync_packets(since_rid)
+    }
+
+    /// Returns cached pre-serialized JSON chunk frames (`Arc<str>`, `Arc<[u8]>` WS frame, and
+    /// `Arc<DeltaSyncPacket>`) keyed by revision `rid`. Multiple clients requesting `full_update`
+    /// (`since_rid == 0` or out-of-history) at the same `rid` reuse the exact cached serialized
+    /// frames without re-serializing or cloning the catalog.
+    #[must_use]
+    pub fn build_cached_sync_chunks(&self, since_rid: u64) -> Vec<CachedSyncChunk> {
+        if self.is_full_update_needed(since_rid) {
+            return self.get_or_build_full_chunks().chunks.clone();
+        }
+        self.build_delta_sync_packets(since_rid)
+            .into_iter()
+            .map(CachedSyncChunk::from_packet)
+            .collect()
+    }
+
+    fn get_or_build_full_chunks(&self) -> Arc<CachedFullSync> {
+        {
+            let guard = self.inner.read();
+            if let Some(ref cached) = guard.cached_full_chunks
+                && cached.rid == guard.rid
+            {
+                return Arc::clone(cached);
+            }
+        }
+        let mut guard = self.inner.write();
+        if let Some(ref cached) = guard.cached_full_chunks
+            && cached.rid == guard.rid
+        {
+            return Arc::clone(cached);
+        }
+        let built = build_full_sync_cache_locked(&guard);
+        guard.cached_full_chunks = Some(Arc::clone(&built));
+        built
+    }
+
+    fn build_delta_sync_packets(&self, since_rid: u64) -> Vec<DeltaSyncPacket> {
         let mut base = self.build_sync_packet(since_rid);
         base.chunk_index = None;
         base.chunk_total = None;
@@ -849,7 +1222,7 @@ impl SharedSnapshotStore {
                     t_pos = end;
                     break;
                 }
-                take_n = (take_n / 2).max(1);
+                take_n = take_n.checked_div(2).unwrap_or(1).max(1);
             }
         }
 
@@ -868,7 +1241,7 @@ impl SharedSnapshotStore {
                     p_pos = end;
                     break;
                 }
-                take_n = (take_n / 2).max(1);
+                take_n = take_n.checked_div(2).unwrap_or(1).max(1);
             }
         }
 
@@ -1057,6 +1430,187 @@ impl SharedSnapshotStore {
     }
 }
 
+fn record_swarm_event(
+    ev: SwarmEvent,
+    dirty_ids: &mut BTreeSet<TorrentId>,
+    removed_ids: &mut BTreeSet<TorrentId>,
+) {
+    match ev {
+        SwarmEvent::TorrentAdded { id, .. }
+        | SwarmEvent::MetadataReceived { id, .. }
+        | SwarmEvent::PrivateLockdownActivated { id }
+        | SwarmEvent::PiecePassed { id, .. }
+        | SwarmEvent::PieceFailed { id, .. }
+        | SwarmEvent::V2BlocksIsolated { id, .. }
+        | SwarmEvent::PeerBanned { id, .. }
+        | SwarmEvent::TorrentCompleted { id }
+        | SwarmEvent::TrackerStatusChanged { id } => {
+            dirty_ids.insert(id);
+        }
+        SwarmEvent::TorrentRemoved { id } => {
+            removed_ids.insert(id);
+        }
+    }
+}
+
+/// Serializes each `TorrentView` exactly once, packs chunks up to `MAX_WS_SYNC_CHUNK_BYTES`,
+/// and produces pre-serialized JSON + WS frame buffers cached per `rid`.
+fn build_full_sync_cache_locked(guard: &SnapshotInner) -> Arc<CachedFullSync> {
+    let cur_rid = guard.rid;
+    let stats = &guard.cached_stats;
+
+    if guard.torrents.is_empty() {
+        let pkt = DeltaSyncPacket {
+            frame: DeltaSyncFrame {
+                rid: cur_rid,
+                full_update: true,
+                removed: Vec::new(),
+            },
+            torrents: Vec::new(),
+            patches: Vec::new(),
+            server_stats: stats.clone(),
+            chunk_index: None,
+            chunk_total: None,
+        };
+        return Arc::new(CachedFullSync {
+            rid: cur_rid,
+            chunks: vec![CachedSyncChunk::from_packet(pkt)],
+        });
+    }
+
+    let frame_first_json = serde_json::to_string(&DeltaSyncFrame {
+        rid: cur_rid,
+        full_update: true,
+        removed: Vec::new(),
+    })
+    .unwrap_or_else(|_| "{}".to_owned());
+    let frame_next_json = serde_json::to_string(&DeltaSyncFrame {
+        rid: cur_rid,
+        full_update: false,
+        removed: Vec::new(),
+    })
+    .unwrap_or_else(|_| "{}".to_owned());
+    let stats_json = serde_json::to_string(stats).unwrap_or_else(|_| "{}".to_owned());
+
+    let frame_first_inner = frame_first_json
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'));
+    let frame_next_inner = frame_next_json
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'));
+
+    let (Some(first_inner), Some(next_inner)) = (frame_first_inner, frame_next_inner) else {
+        // Unreachable for valid DeltaSyncFrame serialization; safe fallback.
+        let pkt = DeltaSyncPacket {
+            frame: DeltaSyncFrame {
+                rid: cur_rid,
+                full_update: true,
+                removed: Vec::new(),
+            },
+            torrents: guard.torrents.values().cloned().collect(),
+            patches: Vec::new(),
+            server_stats: stats.clone(),
+            chunk_index: None,
+            chunk_total: None,
+        };
+        return Arc::new(CachedFullSync {
+            rid: cur_rid,
+            chunks: vec![CachedSyncChunk::from_packet(pkt)],
+        });
+    };
+
+    // Envelope overhead: `{` + frame_inner + `,"torrents":[` + `],"server_stats":` + stats_json + optional chunk fields + `}`
+    const CHUNK_SUFFIX_RESERVE: usize = 64;
+    let envelope_overhead = first_inner
+        .len()
+        .max(next_inner.len())
+        .saturating_add(stats_json.len())
+        .saturating_add(31)
+        .saturating_add(CHUNK_SUFFIX_RESERVE);
+    let max_items_bytes = MAX_WS_SYNC_CHUNK_BYTES.saturating_sub(envelope_overhead);
+
+    let mut serialized_items: Vec<(&TorrentView, String)> =
+        Vec::with_capacity(guard.torrents.len());
+    for view in guard.torrents.values() {
+        let item_json = serde_json::to_string(view).unwrap_or_else(|_| "{}".to_owned());
+        serialized_items.push((view, item_json));
+    }
+
+    let mut ranges: Vec<(core::ops::Range<usize>, usize)> = Vec::new();
+    let mut cur_start = 0_usize;
+    let mut cur_bytes = 0_usize;
+    for (idx, (_, item_json)) in serialized_items.iter().enumerate() {
+        let added = if idx == cur_start {
+            item_json.len()
+        } else {
+            item_json.len().saturating_add(1)
+        };
+        if idx > cur_start && cur_bytes.saturating_add(added) > max_items_bytes {
+            ranges.push((cur_start..idx, cur_bytes));
+            cur_start = idx;
+            cur_bytes = item_json.len();
+        } else {
+            cur_bytes = cur_bytes.saturating_add(added);
+        }
+    }
+    if cur_start < serialized_items.len() {
+        ranges.push((cur_start..serialized_items.len(), cur_bytes));
+    }
+
+    let total = ranges.len();
+    let mut chunks = Vec::with_capacity(total);
+    for (chunk_idx, (range, items_bytes)) in ranges.into_iter().enumerate() {
+        let is_first = chunk_idx == 0;
+        let chunk_index_opt = (total > 1).then(|| u32::try_from(chunk_idx).unwrap_or(u32::MAX));
+        let chunk_total_opt = (total > 1).then(|| u32::try_from(total).unwrap_or(u32::MAX));
+        let slice = serialized_items.get(range).unwrap_or(&[]);
+
+        let mut json_str = String::with_capacity(envelope_overhead.saturating_add(items_bytes));
+        json_str.push('{');
+        json_str.push_str(if is_first { first_inner } else { next_inner });
+        json_str.push_str(",\"torrents\":[");
+        for (i, (_, item_json)) in slice.iter().enumerate() {
+            if i > 0 {
+                json_str.push(',');
+            }
+            json_str.push_str(item_json);
+        }
+        json_str.push_str("],\"server_stats\":");
+        json_str.push_str(&stats_json);
+        if let (Some(ci), Some(ct)) = (chunk_index_opt, chunk_total_opt) {
+            let _ = write!(json_str, ",\"chunk_index\":{ci},\"chunk_total\":{ct}");
+        }
+        json_str.push('}');
+
+        let torrents: Vec<TorrentView> = slice.iter().map(|(v, _)| (*v).clone()).collect();
+        let pkt = DeltaSyncPacket {
+            frame: DeltaSyncFrame {
+                rid: cur_rid,
+                full_update: is_first,
+                removed: Vec::new(),
+            },
+            torrents,
+            patches: Vec::new(),
+            server_stats: stats.clone(),
+            chunk_index: chunk_index_opt,
+            chunk_total: chunk_total_opt,
+        };
+        let ws_frame =
+            Arc::<[u8]>::from(encode_ws_frame(WsOpcode::Text, json_str.as_bytes(), None));
+        chunks.push(CachedSyncChunk {
+            rid: cur_rid,
+            packet: Arc::new(pkt),
+            json: Arc::from(json_str),
+            ws_frame,
+        });
+    }
+
+    Arc::new(CachedFullSync {
+        rid: cur_rid,
+        chunks,
+    })
+}
+
 #[inline]
 fn cmp_ascii_ignore_case(a: &str, b: &str) -> core::cmp::Ordering {
     a.bytes()
@@ -1201,5 +1755,140 @@ mod tests {
         let leave_patch = TorrentPatch::from_diff(&paused_exit, &base)
             .unwrap_or_else(|| panic!("expected diff when leaving exit pause"));
         assert_eq!(leave_patch.paused_for_exit_change, Some(false));
+    }
+
+    #[test]
+    fn apply_dirty_views_matches_full_snapshot_state_and_stats() {
+        let store_inc = SharedSnapshotStore::new(64);
+        let store_full = SharedSnapshotStore::new(64);
+
+        let initial: Vec<TorrentView> = (1_u64..=500)
+            .map(|id| sample_view(id, &format!("torrent_{id:04}")))
+            .collect();
+        let rid_inc_1 = store_inc.apply_snapshot(initial.clone());
+        let rid_full_1 = store_full.apply_snapshot(initial.clone());
+        assert_eq!(rid_inc_1, rid_full_1);
+        assert_eq!(store_inc.server_stats(), store_full.server_stats());
+
+        // No-op dirty update must NOT bump rid.
+        let unchanged = initial.first().cloned().into_iter();
+        assert_eq!(store_inc.apply_dirty_views(unchanged, []), rid_inc_1);
+
+        // Mutate 3 torrents, add 2 new torrents, remove 2 torrents.
+        let mut next_full: BTreeMap<u64, TorrentView> =
+            initial.into_iter().map(|v| (v.id, v)).collect();
+        let mut dirty_upserts = Vec::new();
+
+        if let Some(t10) = next_full.get_mut(&10) {
+            t10.paused = true;
+            t10.ui_state = TorrentUiState::Paused;
+            t10.is_seeding = false;
+            dirty_upserts.push(t10.clone());
+        }
+        if let Some(t20) = next_full.get_mut(&20) {
+            t20.connected_peers = 12;
+            t20.download_rate_bps = 1_500_000;
+            t20.downloaded_delta = 50_000;
+            t20.is_seeding = false;
+            t20.is_finished = false;
+            t20.ui_state = TorrentUiState::Downloading;
+            dirty_upserts.push(t20.clone());
+        }
+        if let Some(t30) = next_full.get_mut(&30) {
+            t30.uploaded_delta = 99_999;
+            t30.upload_rate_bps = 400_000;
+            dirty_upserts.push(t30.clone());
+        }
+        let added_a = sample_view(501, "added_501");
+        let added_b = sample_view(502, "added_502");
+        next_full.insert(501, added_a.clone());
+        next_full.insert(502, added_b.clone());
+        dirty_upserts.push(added_a);
+        dirty_upserts.push(added_b);
+
+        next_full.remove(&40);
+        next_full.remove(&41);
+        let removed = [TorrentId(40), TorrentId(41), TorrentId(99_999)];
+
+        let rid_inc_2 = store_inc.apply_dirty_views(dirty_upserts, removed);
+        let rid_full_2 = store_full.apply_snapshot(next_full.into_values());
+        assert_eq!(rid_inc_2, rid_full_2);
+        assert_eq!(store_inc.all_views(), store_full.all_views());
+        assert_eq!(store_inc.server_stats(), store_full.server_stats());
+        assert_eq!(
+            store_inc.build_sync_packet(rid_inc_1),
+            store_full.build_sync_packet(rid_full_1)
+        );
+    }
+
+    #[test]
+    fn cached_sync_chunks_reuse_arc_frames_and_round_trip_10k_json() {
+        let store = SharedSnapshotStore::new(64);
+        let views: Vec<TorrentView> = (1_u64..=10_000)
+            .map(|id| sample_view(id, &format!("ubuntu-24.04-desktop-amd64-{id:05}.iso")))
+            .collect();
+        let rid1 = store.apply_snapshot(views);
+
+        let chunks_client_a = store.build_cached_sync_chunks(0);
+        let chunks_client_b = store.build_cached_sync_chunks(0);
+        assert!(chunks_client_a.len() > 1);
+        assert_eq!(chunks_client_a.len(), chunks_client_b.len());
+
+        for (idx, (a, b)) in chunks_client_a
+            .iter()
+            .zip(chunks_client_b.iter())
+            .enumerate()
+        {
+            assert_eq!(a.rid, rid1);
+            assert!(
+                Arc::ptr_eq(&a.json, &b.json),
+                "chunk {idx} JSON Arc must be reused across clients at rid {rid1}"
+            );
+            assert!(
+                Arc::ptr_eq(&a.ws_frame, &b.ws_frame),
+                "chunk {idx} WS frame Arc must be reused across clients at rid {rid1}"
+            );
+            assert!(
+                Arc::ptr_eq(&a.packet, &b.packet),
+                "chunk {idx} packet Arc must be reused across clients at rid {rid1}"
+            );
+            assert!(a.json.len() <= MAX_WS_SYNC_CHUNK_BYTES);
+            let decoded_pkt: DeltaSyncPacket = serde_json::from_str(&a.json)
+                .unwrap_or_else(|e| panic!("chunk {idx} JSON decode failed: {e}"));
+            assert_eq!(&decoded_pkt, a.packet.as_ref());
+            let (ws_frame, consumed) = crate::ws::try_decode_ws_frame(&a.ws_frame, false)
+                .unwrap_or_else(|e| panic!("ws frame decode failed: {e}"))
+                .unwrap_or_else(|| panic!("incomplete ws frame"));
+            assert_eq!(consumed, a.ws_frame.len());
+            assert_eq!(ws_frame.payload.as_slice(), a.json_bytes());
+        }
+
+        // Incremental dirty update invalidates old cached chunks and produces fresh cached chunks at rid2.
+        let mut updated_1 = store
+            .get_torrent(TorrentId(1))
+            .unwrap_or_else(|| panic!("torrent 1 missing"));
+        updated_1.name = "updated_first_item.iso".to_owned();
+        let rid2 = store.apply_dirty_views([updated_1], []);
+        assert!(rid2 > rid1);
+
+        let chunks_r2_a = store.build_cached_sync_chunks(0);
+        let chunks_r2_b = store.build_cached_sync_chunks(0);
+        assert_eq!(chunks_r2_a.len(), chunks_r2_b.len());
+        let first_r1 = chunks_client_a
+            .first()
+            .unwrap_or_else(|| panic!("missing r1 chunk"));
+        let first_r2_a = chunks_r2_a
+            .first()
+            .unwrap_or_else(|| panic!("missing r2 chunk a"));
+        let first_r2_b = chunks_r2_b
+            .first()
+            .unwrap_or_else(|| panic!("missing r2 chunk b"));
+        assert_eq!(first_r2_a.rid, rid2);
+        assert!(!Arc::ptr_eq(&first_r1.json, &first_r2_a.json));
+        assert!(Arc::ptr_eq(&first_r2_a.json, &first_r2_b.json));
+        assert_eq!(
+            first_r2_a.packet.torrents.first().map(|t| t.name.as_str()),
+            Some("updated_first_item.iso")
+        );
     }
 }

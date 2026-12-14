@@ -170,7 +170,7 @@ export function resolveDisplayState(torrent: TorrentView): DisplayStateInfo {
     return {
       label: "Select files",
       className: "state-select-files",
-      hint: "Paused before downloading — click to choose which files to keep.",
+      hint: "Paused before downloading: click to choose which files to keep.",
     };
   }
   return {

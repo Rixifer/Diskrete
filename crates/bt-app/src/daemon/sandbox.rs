@@ -219,40 +219,83 @@ pub(super) fn configured_wfp_helper_pipe_name() -> Option<String> {
     }
 }
 
-pub(super) async fn probe_optional_wfp_helper_status() -> Option<RoleSandboxStatus> {
+#[cfg(windows)]
+struct ProbeInFlightGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+#[cfg(windows)]
+impl Drop for ProbeInFlightGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+pub(super) async fn probe_optional_wfp_helper_status_guarded(
+    in_flight: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Option<Option<RoleSandboxStatus>> {
     #[cfg(windows)]
     {
-        let pipe_name = configured_wfp_helper_pipe_name()?;
+        let guard = if let Some(flag) = in_flight {
+            if flag
+                .compare_exchange(
+                    false,
+                    true,
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                )
+                .is_err()
+            {
+                return None;
+            }
+            Some(ProbeInFlightGuard(std::sync::Arc::clone(flag)))
+        } else {
+            None
+        };
+
+        let Some(pipe_name) = configured_wfp_helper_pipe_name() else {
+            drop(guard);
+            return Some(None);
+        };
         match tokio::time::timeout(
-            std::time::Duration::from_millis(250),
-            tokio::task::spawn_blocking(move || bt_sys::probe_wfp_helper_status_json(&pipe_name)),
+            std::time::Duration::from_millis(350),
+            tokio::task::spawn_blocking(move || {
+                let _guard = guard;
+                bt_sys::probe_wfp_helper_status_json(&pipe_name)
+            }),
         )
         .await
         {
             Ok(Ok(Ok(Some(raw)))) => match std::env::current_exe() {
-                Ok(current_exe) => {
-                    role_sandbox_status_from_wfp_json_for_exe(&raw, Some(current_exe.as_path()))
-                }
-                Err(err) => Some(degraded_role_sandbox_status(format!(
+                Ok(current_exe) => Some(role_sandbox_status_from_wfp_json_for_exe(
+                    &raw,
+                    Some(current_exe.as_path()),
+                )),
+                Err(err) => Some(Some(degraded_role_sandbox_status(format!(
                     "Unable to resolve current executable path to verify WFP App ID: {err}"
-                ))),
+                )))),
             },
-            Ok(Ok(Ok(None))) => None,
-            Ok(Ok(Err(err))) => Some(degraded_role_sandbox_status(format!(
+            Ok(Ok(Ok(None))) => Some(None),
+            Ok(Ok(Err(err))) => Some(Some(degraded_role_sandbox_status(format!(
                 "WFP helper probe failed: {err}"
-            ))),
-            Ok(Err(err)) => Some(degraded_role_sandbox_status(format!(
+            )))),
+            Ok(Err(err)) => Some(Some(degraded_role_sandbox_status(format!(
                 "WFP helper probe task error: {err}"
-            ))),
-            Err(_) => Some(degraded_role_sandbox_status(
+            )))),
+            Err(_) => Some(Some(degraded_role_sandbox_status(
                 "WFP helper status probe timed out".to_owned(),
-            )),
+            ))),
         }
     }
     #[cfg(not(windows))]
     {
-        None
+        let _ = in_flight;
+        Some(None)
     }
+}
+
+pub(super) async fn probe_optional_wfp_helper_status() -> Option<RoleSandboxStatus> {
+    probe_optional_wfp_helper_status_guarded(None)
+        .await
+        .flatten()
 }
 
 pub(super) fn build_engine_sandbox_policy(
@@ -301,7 +344,7 @@ pub(super) fn build_engine_sandbox_policy(
         if !rw_paths.contains(&path) {
             rw_paths.push(path.clone());
         }
-        if let Ok(canon) = std::fs::canonicalize(&path)
+        if let Some(canon) = canonicalize_or_longest_existing_ancestor(&path)
             && !rw_paths.contains(&canon)
         {
             rw_paths.push(canon);
@@ -336,4 +379,76 @@ pub(super) fn build_engine_sandbox_policy(
     }
 
     SandboxPolicy::for_engine(ro_paths, rw_paths, false)
+}
+
+fn canonicalize_or_longest_existing_ancestor(path: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return Some(canon);
+    }
+    let mut missing_tail = Vec::new();
+    let mut cursor = Some(path);
+    while let Some(cur) = cursor {
+        if let Ok(canon) = std::fs::canonicalize(cur) {
+            let mut resolved = canon;
+            for comp in missing_tail.iter().rev() {
+                resolved.push(comp);
+            }
+            return Some(resolved);
+        }
+        let file_name = cur.file_name()?;
+        missing_tail.push(file_name.to_os_string());
+        cursor = cur.parent().filter(|p| !p.as_os_str().is_empty());
+    }
+    None
+}
+
+#[cfg(test)]
+mod sandbox_policy_tests {
+    use super::canonicalize_or_longest_existing_ancestor;
+
+    #[test]
+    fn canonicalize_nonexistent_child_uses_longest_existing_ancestor() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0_u128, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "diskrete-sandbox-m12-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("mkdir tempdir: {e}"));
+        let existing_canon =
+            std::fs::canonicalize(&dir).unwrap_or_else(|e| panic!("canonicalize tempdir: {e}"));
+        let nonexistent = dir.join("nested").join("newdir");
+        let resolved = canonicalize_or_longest_existing_ancestor(&nonexistent)
+            .unwrap_or_else(|| panic!("should resolve via existing ancestor"));
+        assert_eq!(resolved, existing_canon.join("nested").join("newdir"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::probe_optional_wfp_helper_status_guarded;
+
+    #[tokio::test]
+    async fn wfp_probe_in_flight_guard_skips_overlapping_probes_and_resets_after_completion() {
+        let in_flight = Arc::new(AtomicBool::new(true));
+        let skipped = probe_optional_wfp_helper_status_guarded(Some(&in_flight)).await;
+        assert!(
+            skipped.is_none(),
+            "probe must skip immediately when an earlier probe is still in flight"
+        );
+        assert!(in_flight.load(Ordering::Acquire));
+
+        in_flight.store(false, Ordering::Release);
+        let ran = probe_optional_wfp_helper_status_guarded(Some(&in_flight)).await;
+        assert!(ran.is_some(), "probe should execute when idle");
+        assert!(
+            !in_flight.load(Ordering::Acquire),
+            "in_flight flag must be cleared after probe finishes"
+        );
+    }
 }

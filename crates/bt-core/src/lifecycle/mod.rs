@@ -309,7 +309,7 @@ impl LifecycleEngine {
                 }
             } else {
                 self.unregistered_since_ms.remove(&snap.id);
-                let rem = self.unregistered_tagged.remove(&snap.id).or_else(|| {
+                let rem = self.unregistered_tagged.get(&snap.id).cloned().or_else(|| {
                     automation
                         .torrent_metadata(snap.id)
                         .filter(|m| m.tags.contains(tag))
@@ -321,7 +321,10 @@ impl LifecycleEngine {
                         ..Default::default()
                     };
                     match automation.update_torrent_metadata(snap.id, &snap.save_path, upd) {
-                        Ok(_) => report.untagged_recovered.push((snap.id.0, rem_tag)),
+                        Ok(_) => {
+                            self.unregistered_tagged.remove(&snap.id);
+                            report.untagged_recovered.push((snap.id.0, rem_tag));
+                        }
                         Err(e) => report
                             .warnings
                             .push(format!("untag {} failed: {e}", snap.id.0)),
@@ -392,4 +395,99 @@ fn probe_cached<'a>(
     }
     cache.insert(save_path, res.clone());
     res
+}
+
+#[cfg(test)]
+mod l17_tests {
+    use std::sync::Arc;
+
+    use bt_metainfo::{InfoHashSet, InfoHashV1, PeerId, TorrentId};
+
+    use super::{LifecycleConfig, LifecycleEngine};
+    use crate::automation::{AutomationManager, OsDiskSpaceProbe, SimDiskSpaceProbe};
+    use crate::swarm::TorrentStatusSnapshot;
+
+    fn test_snap(id: u64, save_path: &str, has_unregistered: bool) -> TorrentStatusSnapshot {
+        TorrentStatusSnapshot {
+            id: TorrentId(id),
+            generation: 1,
+            info_hashes: InfoHashSet::V1(InfoHashV1([u8::try_from(id).unwrap_or(1); 20])),
+            local_peer_id: PeerId([1_u8; 20]),
+            name: format!("t-{id}"),
+            save_path: save_path.to_owned(),
+            is_private: false,
+            paused: false,
+            metadata_known: true,
+            is_finished: true,
+            is_seeding: true,
+            num_pieces: 1,
+            num_have: 1,
+            num_flushed: 1,
+            total_size: 16_384,
+            left_bytes: 0,
+            download_rate_bps: 0,
+            upload_rate_bps: 0,
+            eta_secs: None,
+            uploaded_delta: 0,
+            downloaded_delta: 0,
+            connected_peers: 0,
+            known_peers: 0,
+            banned_peers: 0,
+            encrypted_peers: 0,
+            mse_fallback_peers: 0,
+            blocked_internal_peers: 0,
+            awaiting_file_selection: false,
+            quarantine_reason: None,
+            paused_for_exit_change: false,
+            warnings: Vec::new(),
+            seed_memory_shed: false,
+            has_unregistered_tracker: has_unregistered,
+            primary_tracker_domain: None,
+        }
+    }
+
+    #[test]
+    fn failed_untag_retains_unregistered_tagged_entry_until_update_succeeds() {
+        let mgr = AutomationManager::new(Arc::new(OsDiskSpaceProbe));
+        let mut engine = LifecycleEngine::new(LifecycleConfig {
+            enabled: true,
+            unregistered_tag: Some("unregistered".to_owned()),
+            unregistered_grace_secs: 0,
+            ..LifecycleConfig::default()
+        })
+        .unwrap_or_else(|e| panic!("lifecycle config: {e}"));
+        let probe = SimDiskSpaceProbe::new(Some(10_000_000_000));
+
+        let tid = TorrentId(77);
+        let rep1 =
+            engine.evaluate_snapshots(&[test_snap(77, "/downloads", true)], &mgr, &probe, 1_000);
+        assert_eq!(rep1.tagged_unregistered.len(), 1);
+        assert!(engine.unregistered_tagged.contains_key(&tid));
+
+        // Force update_torrent_metadata to fail on recovery (auto_tmm=true with missing category).
+        let mut failing_meta = mgr
+            .torrent_metadata(tid)
+            .unwrap_or_else(|| panic!("expected metadata for tid 77"));
+        failing_meta.auto_tmm = true;
+        failing_meta.category = Some("missing-category".to_owned());
+        mgr.restore_torrent_metadata(tid, Some(failing_meta.clone()));
+
+        let rep_fail =
+            engine.evaluate_snapshots(&[test_snap(77, "/downloads", false)], &mgr, &probe, 2_000);
+        assert!(rep_fail.untagged_recovered.is_empty());
+        assert!(!rep_fail.warnings.is_empty());
+        assert!(
+            engine.unregistered_tagged.contains_key(&tid),
+            "unregistered_tagged must stay set when untag metadata update fails"
+        );
+
+        // Once the category/auto_tmm issue clears, the retained entry allows recovery untagging.
+        failing_meta.auto_tmm = false;
+        failing_meta.category = None;
+        mgr.restore_torrent_metadata(tid, Some(failing_meta));
+        let rep_ok =
+            engine.evaluate_snapshots(&[test_snap(77, "/downloads", false)], &mgr, &probe, 3_000);
+        assert_eq!(rep_ok.untagged_recovered.len(), 1);
+        assert!(!engine.unregistered_tagged.contains_key(&tid));
+    }
 }

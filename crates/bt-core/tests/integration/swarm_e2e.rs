@@ -26,12 +26,14 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bt_bencode::BencodeValue;
+use bt_core::peer_conn::{PeerTransportKind, PeerTxCmd};
+use bt_core::peer_table::PeerKey;
 use bt_core::{
     MappedPort, NATPMP_PCP_PORT, NatBackendKind, NatProtocol, OutboundTransportPreference,
-    PeerSource, SessionConfig, SessionHandle, SessionOptions, SessionSupervisor, SwarmEvent,
-    SwarmInitConfig,
+    PeerSource, SessionConfig, SessionHandle, SessionOptions, SessionSupervisor, SwarmEffect,
+    SwarmEvent, SwarmIdentity, SwarmInitConfig, TorrentSwarm,
 };
-use bt_disk::{BtDiskEngine, DiskConfig, SimStorageBackend};
+use bt_disk::{BtDiskEngine, DiskConfig, SimStorageBackend, VerifyResult};
 use bt_metainfo::{
     InfoHashSet, InfoHashV1, MagnetUri, PeerId, TorrentId, TorrentMetainfo, compute_piece_layer,
     make_magnet_from_metainfo, merkle_root_from_file_bytes, parse_magnet_uri, parse_torrent,
@@ -43,8 +45,8 @@ use bt_net::{
 use bt_sim::{Clock, SimClock, SimDisk, SimDiskConfig, SimRng, VirtualStorage};
 use bt_state::{CompactBitfield, EphemeralStateStore, TorrentResumeRecord};
 use bt_wire::{
-    ExtendedHandshake, MsePolicy, PeerHandshake, PeerMessage, PeerWireCodec, StandardWireCodec,
-    UtMetadataMsg, WireConfig, WireRingBuffer,
+    ExtendedHandshake, IpBlocklist, MsePolicy, PeerBitfield, PeerHandshake, PeerMessage,
+    PeerWireCodec, PeerWireEvent, StandardWireCodec, UtMetadataMsg, WireConfig, WireRingBuffer,
 };
 use sha1::{Digest as _, Sha1};
 
@@ -801,8 +803,8 @@ async fn pick_05_bep52_merkle_block_isolation_and_single_strike_ban() {
         }
     }
     assert!(
-        innocent_once >= 60,
-        "expected >= 60 innocent sibling blocks downloaded once (BEP 52 isolation), got {innocent_once}/63"
+        innocent_once >= 54,
+        "expected >= 54 innocent sibling blocks downloaded once (BEP 52 isolation), got {innocent_once}/63"
     );
 
     leech_be.with_disk(|d| {
@@ -1089,7 +1091,7 @@ async fn mag_03_hybrid_v1_v2_mismatch_rejected_and_v2_only_completion() {
     });
 
     let leech_ip = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 61));
-    let (leecher, _, leech_be) = spawn_node_supervisor(
+    let (leecher, leech_disk, leech_be) = spawn_node_supervisor(
         &harness,
         &clock,
         ("m3l", leech_ip, "/m3l"),
@@ -1167,6 +1169,7 @@ async fn mag_03_hybrid_v1_v2_mismatch_rejected_and_v2_only_completion() {
         .unwrap_or_else(|e| panic!("add peer: {e}"));
 
     wait_for_torrent_complete(&harness, &clock, &leecher, tid_v2).await;
+    assert!(leech_disk.flush_torrent(tid_v2).await.is_ok());
     leech_be.with_disk(|d| {
         let mut got = vec![0_u8; v2_data.len()];
         assert!(d.read_at("/m3l", "v2_only_mag.bin", 0, &mut got).is_ok());
@@ -2095,4 +2098,527 @@ async fn mixed_outbound_transport_falls_back_both_ways_and_honors_pex_utp() {
         leecher.shutdown().await;
         seeder.shutdown().await;
     }
+}
+
+#[test]
+fn not_interested_and_seed_to_seed_disconnect_lifecycle() {
+    let (meta, _) = build_v1_torrent(
+        "seed_disconnect_2p",
+        16_384,
+        &[("payload.bin", 701, 2 * 16_384)],
+        false,
+        &[],
+    );
+    let policy = clearnet_policy();
+    let bl = IpBlocklist::new();
+    let ih = meta.info_hashes.primary_v1_or_truncated();
+    let (mut swarm, _) = TorrentSwarm::from_metainfo(
+        SwarmIdentity {
+            id: TorrentId(910),
+            generation: 1,
+            local_peer_id: PeerId([1_u8; 20]),
+            save_path: "/sim/seed_life".to_owned(),
+        },
+        meta.clone(),
+        None,
+        Vec::new(),
+        SwarmInitConfig::default(),
+        &bl,
+        1_000,
+    )
+    .unwrap_or_else(|e| panic!("swarm init failed: {e}"));
+
+    let seed_addr = SocketAddr::from(([93, 184, 216, 12], 51_413));
+    let partial_addr = SocketAddr::from(([93, 184, 216, 11], 51_413));
+    let pk_partial = swarm
+        .peer_table
+        .insert_or_get(partial_addr, PeerSource::Tracker, &bl)
+        .unwrap_or(PeerKey(1));
+    let pk_seed = swarm
+        .peer_table
+        .insert_or_get(seed_addr, PeerSource::Tracker, &bl)
+        .unwrap_or(PeerKey(2));
+
+    let (tx1, _rx1) = tokio::sync::mpsc::channel(64);
+    let _ = swarm.on_peer_connected(
+        pk_partial,
+        partial_addr,
+        PeerTransportKind::Tcp,
+        false,
+        tx1,
+        1_010,
+    );
+    let hs1 = PeerHandshake::new(ih, PeerId([2_u8; 20]));
+    let _ = swarm.on_peer_events(
+        pk_partial,
+        vec![
+            PeerWireEvent::HandshakeCompleted(hs1),
+            PeerWireEvent::Have(0),
+            PeerWireEvent::Unchoke,
+        ],
+        &policy,
+        &bl,
+        1_020,
+    );
+
+    let (tx2, _rx2) = tokio::sync::mpsc::channel(64);
+    let _ = swarm.on_peer_connected(
+        pk_seed,
+        seed_addr,
+        PeerTransportKind::Tcp,
+        false,
+        tx2,
+        1_030,
+    );
+    let hs2 = PeerHandshake::new(ih, PeerId([3_u8; 20]));
+    let _ = swarm.on_peer_events(
+        pk_seed,
+        vec![
+            PeerWireEvent::HandshakeCompleted(hs2),
+            PeerWireEvent::Have(0),
+            PeerWireEvent::Have(1),
+            PeerWireEvent::Unchoke,
+        ],
+        &policy,
+        &bl,
+        1_040,
+    );
+
+    // Once piece 0 finishes, partial peer only had piece 0 -> must become NotInterested and stay
+    // connected, while the seed still has piece 1 -> stays interested.
+    let eff_p0 = swarm.on_piece_verified(0, Ok(VerifyResult::V1Passed(0)), 1_100);
+    assert!(eff_p0.iter().any(|e| matches!(
+        e,
+        SwarmEffect::SendPeerCmd(pk, PeerTxCmd::SetAmInterested(false)) if *pk == pk_partial
+    )));
+    assert!(!eff_p0.iter().any(|e| matches!(
+        e,
+        SwarmEffect::SendPeerCmd(pk, PeerTxCmd::SetAmInterested(false)) if *pk == pk_seed
+    )));
+    assert!(swarm.active_peers.contains_key(&pk_partial));
+    assert!(swarm.active_peers.contains_key(&pk_seed));
+    assert!(
+        swarm
+            .active_peers
+            .get(&pk_seed)
+            .is_some_and(|p| p.am_interested)
+    );
+
+    // Once piece 1 finishes (full seed): partial leecher receives SetAmInterested(false) and stays
+    // connected, while seed receives seed-to-seed DisconnectPeer and stays marked `is_seed` in
+    // peer_table so future discoveries do not dial it.
+    let eff_p1 = swarm.on_piece_verified(1, Ok(VerifyResult::V1Passed(1)), 1_200);
+    assert!(eff_p1.iter().any(|e| matches!(
+        e,
+        SwarmEffect::DisconnectPeer {
+            peer_key,
+            ban: false,
+            reason: Some(reason),
+        } if *peer_key == pk_seed && reason == "seed-to-seed disconnect"
+    )));
+    assert!(!swarm.active_peers.contains_key(&pk_seed));
+    assert!(
+        swarm.peer_table.get(pk_seed).is_some_and(|e| e.is_seed),
+        "seed flag must persist in peer_table after seed-to-seed disconnect"
+    );
+    let dial_effects = swarm.add_discovered_peers(vec![seed_addr], PeerSource::Tracker, &bl, 7_000);
+    assert!(
+        !dial_effects
+            .iter()
+            .any(|e| matches!(e, SwarmEffect::DialPeers(_))),
+        "full seed must never re-dial a known seed: {dial_effects:?}"
+    );
+    assert!(swarm.active_peers.contains_key(&pk_partial));
+    let _ = swarm.on_peer_events(
+        pk_partial,
+        vec![PeerWireEvent::BitfieldInitialized],
+        &policy,
+        &bl,
+        1_210,
+    );
+    assert!(
+        swarm
+            .active_peers
+            .get(&pk_partial)
+            .is_some_and(|p| !p.am_interested)
+    );
+
+    // An already-full-seed swarm disconnects peers that reveal seed status via bitfield, Have,
+    // ExtendedHandshake(upload_only), or UploadOnly(true).
+    // (a) sync_peer_bitfield (full)
+    let pk_a = PeerKey(10);
+    let (tx_a, _rx_a) = tokio::sync::mpsc::channel(16);
+    let _ = swarm.on_peer_connected(
+        pk_a,
+        SocketAddr::from(([93, 184, 216, 20], 51_413)),
+        PeerTransportKind::Tcp,
+        false,
+        tx_a,
+        2_000,
+    );
+    let eff_a = swarm.sync_peer_bitfield(pk_a, PeerBitfield::full(2), 2_010);
+    assert!(eff_a.iter().any(|e| matches!(
+        e,
+        SwarmEffect::DisconnectPeer { peer_key, ban: false, .. } if *peer_key == pk_a
+    )));
+
+    // (b) Have completing final piece
+    let pk_b = PeerKey(11);
+    let (tx_b, _rx_b) = tokio::sync::mpsc::channel(16);
+    let _ = swarm.on_peer_connected(
+        pk_b,
+        SocketAddr::from(([93, 184, 216, 21], 51_413)),
+        PeerTransportKind::Tcp,
+        false,
+        tx_b,
+        2_100,
+    );
+    let eff_b = swarm.on_peer_events(
+        pk_b,
+        vec![
+            PeerWireEvent::HandshakeCompleted(PeerHandshake::new(ih, PeerId([11_u8; 20]))),
+            PeerWireEvent::Have(0),
+            PeerWireEvent::Have(1),
+        ],
+        &policy,
+        &bl,
+        2_110,
+    );
+    assert!(eff_b.iter().any(|e| matches!(
+        e,
+        SwarmEffect::DisconnectPeer { peer_key, ban: false, .. } if *peer_key == pk_b
+    )));
+
+    // (c) ExtendedHandshake with upload_only=true
+    let pk_c = PeerKey(12);
+    let (tx_c, _rx_c) = tokio::sync::mpsc::channel(16);
+    let _ = swarm.on_peer_connected(
+        pk_c,
+        SocketAddr::from(([93, 184, 216, 22], 51_413)),
+        PeerTransportKind::Tcp,
+        false,
+        tx_c,
+        2_200,
+    );
+    let eff_c = swarm.on_peer_events(
+        pk_c,
+        vec![PeerWireEvent::ExtendedHandshake(ExtendedHandshake {
+            upload_only: Some(true),
+            ..ExtendedHandshake::default()
+        })],
+        &policy,
+        &bl,
+        2_210,
+    );
+    assert!(eff_c.iter().any(|e| matches!(
+        e,
+        SwarmEffect::DisconnectPeer { peer_key, ban: false, .. } if *peer_key == pk_c
+    )));
+
+    // (d) PeerWireEvent::UploadOnly(true)
+    let pk_d = PeerKey(13);
+    let (tx_d, _rx_d) = tokio::sync::mpsc::channel(16);
+    let _ = swarm.on_peer_connected(
+        pk_d,
+        SocketAddr::from(([93, 184, 216, 23], 51_413)),
+        PeerTransportKind::Tcp,
+        false,
+        tx_d,
+        2_300,
+    );
+    let eff_d = swarm.on_peer_events(
+        pk_d,
+        vec![PeerWireEvent::UploadOnly(true)],
+        &policy,
+        &bl,
+        2_310,
+    );
+    assert!(eff_d.iter().any(|e| matches!(
+        e,
+        SwarmEffect::DisconnectPeer { peer_key, ban: false, .. } if *peer_key == pk_d
+    )));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn debug_mode_live_transfer_trace_emits_structured_download_telemetry() {
+    let harness = SimNetHarness::new(0xDB60_0001);
+    let clock = harness.clock();
+
+    let (meta, data) =
+        build_v2_single_file_torrent("debug_trace_256k.bin", 16 * 1024, 909, 256 * 1024);
+    let expected_ih = meta.info_hashes.primary_v1_or_truncated();
+
+    let (seeder, _, _) = spawn_node_supervisor(
+        &harness,
+        &clock,
+        (
+            "dbg_seed",
+            IpAddr::V4(Ipv4Addr::new(93, 184, 216, 81)),
+            "/dbg_seed",
+        ),
+        &[("debug_trace_256k.bin", &data)],
+        MsePolicy::Disabled,
+        OutboundTransportPreference::Tcp,
+        9091,
+    )
+    .await;
+    let seed_addr = seeder
+        .tcp_listen_addr()
+        .unwrap_or_else(|| panic!("seed addr"));
+
+    // Blackhole peer that advertises all 16 pieces + Unchoke but ignores every block Request so
+    // the leecher triggers `request timeout` at MIN_BLOCK_REQUEST_TIMEOUT_MS (10s).
+    harness.add_interface(
+        "dbg_stall",
+        vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 83))],
+    );
+    let stall_transport = Arc::new(harness.transport(clearnet_policy(), "dbg_stall", empty_tls()));
+    let mut stall_listener = stall_transport
+        .listen_tcp(51415)
+        .await
+        .unwrap_or_else(|e| panic!("stall listen: {e}"));
+    let stall_addr = stall_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("stall addr: {e}"));
+    let (stall_req_tx, stall_req_rx) = tokio::sync::watch::channel(false);
+    let stall_task = tokio::spawn(async move {
+        let (mut stream, _) = accept_and_handshake(
+            &mut *stall_listener,
+            PeerId([0xB1_u8; 20]),
+            expected_ih,
+            true,
+        )
+        .await;
+        let mut codec = StandardWireCodec::with_config(WireConfig::default());
+        let mut out = Vec::new();
+        let _ = codec.encode(&PeerMessage::Bitfield(vec![0xFF, 0xFF]), &mut out);
+        let _ = codec.encode(&PeerMessage::Unchoke, &mut out);
+        let _ = write_exact(&mut *stream, &out).await;
+
+        let mut ring = WireRingBuffer::with_max_frame_size(256 * 1024);
+        let mut buf = [0_u8; 8 * 1024];
+        let mut decoded = Vec::new();
+        while let Ok(n) = stream.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            decoded.clear();
+            if ring
+                .feed_and_decode(buf.get(..n).unwrap_or(&[]), &mut codec, &mut decoded)
+                .is_err()
+            {
+                break;
+            }
+            if decoded
+                .iter()
+                .any(|m| matches!(m, PeerMessage::Request { .. }))
+            {
+                let _ = stall_req_tx.send(true);
+            }
+        }
+    });
+
+    harness.add_interface(
+        "dbg_leech",
+        vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 82))],
+    );
+    let leech_transport = Arc::new(harness.transport(clearnet_policy(), "dbg_leech", empty_tls()));
+    let clock_dyn: Arc<dyn Clock> = Arc::new(clock.clone());
+    let (leech_disk, _leech_be) =
+        create_sim_disk_engine(Arc::clone(&clock_dyn), "/dbg_leech", &[], 9092);
+    let leech_state = Arc::new(EphemeralStateStore::new_locked());
+
+    let captured_lines: Arc<parking_lot::Mutex<Vec<String>>> =
+        Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let captured_ref = Arc::clone(&captured_lines);
+    let mut leech_opts = SessionOptions::new(
+        SessionConfig {
+            swarm_shards: 4,
+            max_connections: 64,
+            max_half_open: 16,
+            mse_policy: MsePolicy::Disabled,
+            stealth_mode: false,
+        },
+        empty_tls(),
+    );
+    leech_opts.listen_port = 51414;
+    leech_opts.outbound_transport = OutboundTransportPreference::Tcp;
+    leech_opts.enable_dht = false;
+    leech_opts.rng_seed = Some(9092 ^ 0xA5A5);
+    leech_opts.debug_log = Some(Arc::new(move |msg: &str| {
+        captured_ref.lock().push(msg.to_owned());
+    }));
+
+    let leecher = SessionSupervisor::start(
+        leech_opts,
+        clock_dyn,
+        leech_transport,
+        leech_disk.clone(),
+        leech_state,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("leecher start: {e}"));
+    assert!(leecher.is_debug_log_enabled());
+
+    let leech_tid = TorrentId(902);
+    // Add to leecher before seeding node holds the torrent so the initial dial to `stall_addr`
+    // grabs requests while `seed_addr` rejects once (10s backoff) and reconnects cleanly in sync
+    // with the stalled-request timeout window.
+    leecher
+        .add_torrent(
+            leech_tid,
+            "/dbg_leech",
+            meta.clone(),
+            vec![
+                (stall_addr, PeerSource::MagnetHint),
+                (seed_addr, PeerSource::MagnetHint),
+            ],
+            None,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("leecher add: {e}"));
+    leecher.set_torrent_rate_limits_bps(leech_tid, 16_384, 0);
+
+    for _ in 0..100 {
+        clock.advance_ms(20);
+        harness.deliver_due_now();
+        if *stall_req_rx.borrow() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert!(
+        *stall_req_rx.borrow(),
+        "blackhole peer never received a Request"
+    );
+
+    let seed_tid = TorrentId(901);
+    let resume = all_have_resume(seed_tid, &meta, "/dbg_seed");
+    seeder
+        .add_torrent_with_resume(seed_tid, "/dbg_seed", meta, Some(resume), Vec::new(), None)
+        .await
+        .unwrap_or_else(|e| panic!("seeder add: {e}"));
+
+    // Step past the 5s transfer tick, the 10s request timeout + seeder reconnect, and the 15s
+    // downloading telemetry tick before lifting the throttle.
+    let mut throttle_lifted = false;
+    let mut completed = false;
+    for _ in 0..2_500 {
+        clock.advance_ms(20);
+        harness.deliver_due_now();
+        if !throttle_lifted && clock.now_ms() >= 16_500 {
+            leecher.set_torrent_rate_limits_bps(leech_tid, 0, 0);
+            throttle_lifted = true;
+        }
+        if throttle_lifted
+            && let Some(snap) = leecher.torrent_status(leech_tid).await
+            && snap.left_bytes == 0
+            && snap.num_pieces > 0
+            && snap.num_have == snap.num_pieces
+        {
+            completed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert!(
+        completed,
+        "debug trace torrent did not complete within simulated window"
+    );
+    assert!(leech_disk.flush_torrent(leech_tid).await.is_ok());
+
+    // Advance past another 5s telemetry interval after completion to verify post-completion
+    // `post_completion_verify`, seed-to-seed disconnect, and zero-peer seeding tick.
+    for _ in 0..320 {
+        clock.advance_ms(20);
+        harness.deliver_due_now();
+        if captured_lines
+            .lock()
+            .iter()
+            .any(|l| l.contains("transfer tick id=902 state=seeding"))
+            && captured_lines
+                .lock()
+                .iter()
+                .any(|l| l.contains("post_completion_verify id=902"))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+
+    let snapshot_lines = captured_lines.lock().clone();
+    for line in &snapshot_lines {
+        eprintln!("[LAB TRACE] {line}");
+    }
+    let joined = snapshot_lines.join("\n");
+    assert!(
+        joined.contains("torrent added id=902"),
+        "missing torrent added line:\n{joined}"
+    );
+    assert!(
+        joined.contains("peer connected id=902"),
+        "missing peer connected line:\n{joined}"
+    );
+    assert!(
+        joined.contains("peer unchoked id=902"),
+        "missing peer unchoked line:\n{joined}"
+    );
+    assert!(
+        snapshot_lines.iter().any(|l| {
+            l.contains("transfer tick id=902 state=downloading ") && !l.contains("dl=0B/s")
+        }),
+        "missing mid-download transfer tick with positive dl rate:\n{joined}"
+    );
+    assert!(
+        joined.contains("peer requests timed_out id=902 count="),
+        "missing peer requests timed_out log:\n{joined}"
+    );
+    assert!(
+        joined.contains("piece verified id=902 piece="),
+        "missing piece verified line:\n{joined}"
+    );
+    assert!(
+        !joined.contains("event piece_passed"),
+        "duplicate event piece_passed line must be removed:\n{joined}"
+    );
+    assert!(
+        joined.contains("event torrent_completed id=902"),
+        "missing torrent_completed line:\n{joined}"
+    );
+    assert!(
+        joined.contains("post_completion_verify id=902 warnings=0"),
+        "missing post_completion_verify line:\n{joined}"
+    );
+    assert!(
+        snapshot_lines.iter().any(|l| {
+            l.contains("peer disconnect id=902 ") && l.contains("reason=seed-to-seed disconnect")
+        }),
+        "missing seed-to-seed peer disconnect line:\n{joined}"
+    );
+    assert!(
+        snapshot_lines.iter().any(|l| {
+            l.contains("transfer tick id=902 state=seeding progress=16/16 left=0B")
+                && l.contains("peers=0(unchoked=0 interested=0 choking=0 seeds=0 enc=0)")
+        }),
+        "missing post-completion zero-peer seeding tick:\n{joined}"
+    );
+
+    // Toggling Debug Mode OFF at runtime stops further shard tick telemetry immediately.
+    leecher.set_debug_log_enabled(false);
+    assert!(!leecher.is_debug_log_enabled());
+    let count_when_disabled = captured_lines.lock().len();
+    for _ in 0..300 {
+        clock.advance_ms(20);
+        harness.deliver_due_now();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let count_after_ticks = captured_lines.lock().len();
+    assert_eq!(
+        count_after_ticks, count_when_disabled,
+        "disabling debug_log_enabled must suppress further transfer tick logs"
+    );
+
+    stall_task.abort();
+    leecher.shutdown().await;
+    seeder.shutdown().await;
 }

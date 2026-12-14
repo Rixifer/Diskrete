@@ -577,3 +577,186 @@ async fn schedule_toggle_without_week_minute_uses_the_daemons_current_minute() {
 
     rig.stop().await;
 }
+
+/// M16: An expired/stale `HttpOnly` cookie on `/api/v1/auth/login`, `/pair`, or
+/// `/api/v2/auth/login` must never burn `failed_secret_limiter` or trigger `429`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m16_stale_cookie_on_login_and_pair_never_burns_failed_secret_limiter() {
+    use bt_api::{LanHttpsConfig, PasswordRecord};
+
+    let tmp = TempIpcDir::new("m16");
+    let clock = Arc::new(SimClock::new());
+    let harness = SimNetHarness::new(0x0016_0001);
+    let lan_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 74));
+    harness.add_interface("lan0", vec![lan_ip]);
+    harness.add_interface("cli0", vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 75))]);
+
+    let transport = Arc::new(harness.transport(
+        CompartmentPolicy::Clearnet {
+            dns_policy: DnsPolicy::InterfaceDnsOnly,
+        },
+        "lan0",
+        empty_tls(),
+    ));
+    let disk = Arc::new(BtDiskEngine::with_backend(
+        DiskConfig {
+            probe_io_uring: false,
+            io_threads: 1,
+            hash_threads: 1,
+            ..DiskConfig::default()
+        },
+        Arc::new(SimStorageBackend::new(SimDisk::new(
+            SimDiskConfig::default(),
+            0x0016_0002,
+        ))),
+        Arc::clone(&clock) as Arc<dyn Clock>,
+    ));
+    let state = Arc::new(
+        EphemeralStateStore::new().unwrap_or_else(|e| panic!("state store init failed: {e}")),
+    );
+    let mut opts = SessionOptions::new(SessionConfig::default(), empty_tls());
+    opts.enable_tcp_listener = false;
+    opts.enable_utp = false;
+    opts.enable_dht = false;
+    let session = SessionSupervisor::start(
+        opts,
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        transport,
+        disk,
+        Arc::clone(&state) as Arc<dyn StateStore>,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("session start failed: {e}"));
+
+    let auth = Arc::new(AuthStore::new(
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        RateLimitConfig::default(),
+    ));
+    let pw =
+        PasswordRecord::hash_off_thread("CorrectHorseBatteryStaple!9".to_owned(), RbacScope::Admin)
+            .await
+            .unwrap_or_else(|e| panic!("hash password failed: {e}"));
+    auth.set_password_record(pw);
+    let qbt_pw =
+        PasswordRecord::hash_off_thread("QbtArrPass!9".to_owned(), RbacScope::ArrAutomation)
+            .await
+            .unwrap_or_else(|e| panic!("hash qbt password failed: {e}"));
+    auth.set_qbt_password_record("arrbot", qbt_pw)
+        .unwrap_or_else(|e| panic!("set qbt password failed: {e}"));
+
+    let lan_addr = std::net::SocketAddr::new(lan_ip, 8474);
+    let listener = harness
+        .transport(
+            CompartmentPolicy::Clearnet {
+                dns_policy: DnsPolicy::InterfaceDnsOnly,
+            },
+            "lan0",
+            empty_tls(),
+        )
+        .listen_tcp_explicit(lan_addr)
+        .unwrap_or_else(|e| panic!("listen failed: {e}"));
+
+    let server = ControlPlaneServer::start(
+        session.clone(),
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        Arc::clone(&auth),
+        ControlServerConfig {
+            local_ipc: tmp.ipc_endpoint(),
+            security: SecurityConfig {
+                enable_qbt_compat: true,
+                ..SecurityConfig::default()
+            },
+            lan_https: Some(LanHttpsConfig {
+                bind_ip: lan_ip,
+                bind_port: 8474,
+                mdns_hostname: None,
+                compartment_policy: CompartmentPolicy::Clearnet {
+                    dns_policy: DnsPolicy::InterfaceDnsOnly,
+                },
+                os_interfaces: Some(Vec::new()),
+                tls_identity: None,
+            }),
+            lan_listener_override: Some(listener),
+            snapshot_tick_ms: 100,
+        },
+    )
+    .await
+    .unwrap_or_else(|e| panic!("server start failed: {e}"));
+
+    let tls_cfg = server
+        .tls_identity()
+        .unwrap_or_else(|| panic!("missing tls identity"))
+        .client_pinned_tls()
+        .unwrap_or_else(|e| panic!("pinned tls failed: {e}"));
+    let cli_t = Arc::new(harness.transport(
+        CompartmentPolicy::Clearnet {
+            dns_policy: DnsPolicy::InterfaceDnsOnly,
+        },
+        "cli0",
+        empty_tls(),
+    ));
+    let remote = ControlClient::for_lan_https(cli_t, lan_addr, "192.168.1.74", tls_cfg);
+
+    // Send >32 (FAILED_SECRET_RATE_LIMIT_BURST) requests with stale/expired HttpOnly cookies
+    // to /pair, /api/v1/health, /api/v1/auth/login, and /api/v2/auth/login.
+    // If stale cookies burned `failed_secret_limiter`, later requests would fail with 429.
+    for i in 0..36 {
+        let pair_get = remote
+            .raw_request(
+                "GET",
+                "/pair",
+                &[("Cookie", "bt_session=expired_stale_cookie_value")],
+                None,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("GET /pair iter {i} failed: {e}"));
+        assert_eq!(pair_get.status, 200);
+
+        let health_get = remote
+            .raw_request(
+                "GET",
+                "/api/v1/health",
+                &[("Cookie", "bt_session=expired_stale_cookie_value")],
+                None,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("GET /api/v1/health iter {i} failed: {e}"));
+        assert_eq!(health_get.status, 200);
+    }
+
+    for i in 0..4 {
+        let login_ok = remote
+            .raw_request(
+                "POST",
+                "/api/v1/auth/login",
+                &[("Cookie", "bt_session=expired_stale_cookie_value")],
+                Some(br#"{"password":"CorrectHorseBatteryStaple!9"}"#),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("POST /login iter {i} failed: {e}"));
+        assert_eq!(
+            login_ok.status, 200,
+            "stale cookie on /api/v1/auth/login must not trigger 429 (iter {i})"
+        );
+
+        let qbt_login_ok = remote
+            .raw_request(
+                "POST",
+                "/api/v2/auth/login",
+                &[
+                    ("Cookie", "SID=expired_stale_qbt_sid"),
+                    ("Content-Type", "application/x-www-form-urlencoded"),
+                ],
+                Some(b"username=arrbot&password=QbtArrPass!9"),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("POST /api/v2/auth/login iter {i} failed: {e}"));
+        assert_eq!(
+            qbt_login_ok.status, 200,
+            "stale SID cookie on /api/v2/auth/login must not trigger 429 (iter {i})"
+        );
+    }
+
+    server.shutdown().await;
+    session.shutdown().await;
+}

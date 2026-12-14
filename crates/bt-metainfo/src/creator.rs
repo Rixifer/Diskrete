@@ -2,13 +2,14 @@
 //! supporting `private=1`, `info["source"]`, automatic piece-size tuning,
 //! exclusion globs, symlink refusal, and an isolated low-priority hash pool.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{File, Metadata};
 use std::io::Read as _;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::time::Duration;
 
 use bt_bencode::BencodeValue;
 use sha1::{Digest as _, Sha1};
@@ -19,7 +20,10 @@ use crate::merkle::{
     merkle_root_from_piece_layer, sha256,
 };
 use crate::path::MAX_PATH_DEPTH;
-use crate::torrent::{MAX_PIECES, parse_torrent, sanitize_http_url, sanitize_tracker_url};
+use crate::torrent::{
+    MAX_PIECES, creator_decode_limits, parse_torrent_with_limits, sanitize_http_url,
+    sanitize_tracker_url,
+};
 use crate::{MetainfoError, TorrentMetainfo, TorrentVersion, make_magnet_from_metainfo};
 
 /// Minimum allowed piece length (16 KiB, matching BEP 52 leaf block size).
@@ -346,7 +350,8 @@ pub fn create_torrent_from_path_with_hooks(
         hashed,
     )?;
 
-    let metainfo = parse_torrent(&torrent_bytes)?;
+    let metainfo =
+        parse_torrent_with_limits(&torrent_bytes, creator_decode_limits(torrent_bytes.len()))?;
     let magnet_uri = if metainfo.is_private {
         None
     } else {
@@ -603,6 +608,190 @@ struct DiscoveredFile {
     disk_path: PathBuf,
     rel_components: Vec<Vec<u8>>,
     length: u64,
+    #[cfg(unix)]
+    dev_ino: (u64, u64),
+}
+
+fn discovered_file_from_meta(
+    disk_path: PathBuf,
+    rel_components: Vec<Vec<u8>>,
+    meta: &Metadata,
+) -> DiscoveredFile {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        DiscoveredFile {
+            disk_path,
+            rel_components,
+            length: meta.len(),
+            dev_ino: (meta.dev(), meta.ino()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        DiscoveredFile {
+            disk_path,
+            rel_components,
+            length: meta.len(),
+        }
+    }
+}
+
+#[cfg(unix)]
+const UNIX_NOFOLLOW_NONBLOCK_FLAGS: i32 = {
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "riscv64",
+            target_arch = "loongarch64",
+            target_arch = "s390x"
+        )
+    ))]
+    {
+        0o400_000 | 0o4_000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
+    ))]
+    {
+        0o100_000 | 0o4_000
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd"
+    ))]
+    {
+        0x0100 | 0x0004
+    }
+    #[cfg(not(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "riscv64",
+                target_arch = "loongarch64",
+                target_arch = "s390x",
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64"
+            )
+        ),
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd"
+    )))]
+    {
+        0
+    }
+};
+
+#[cfg(unix)]
+fn is_symlink_loop_err(err: &std::io::Error, path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    const ELOOP_ERRNO: Option<i32> = Some(40);
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd"
+    ))]
+    const ELOOP_ERRNO: Option<i32> = Some(62);
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd"
+    )))]
+    const ELOOP_ERRNO: Option<i32> = None;
+
+    if ELOOP_ERRNO.is_some() && err.raw_os_error() == ELOOP_ERRNO {
+        return true;
+    }
+    std::fs::symlink_metadata(path).is_ok_and(|meta| is_symlink_or_reparse_point(&meta))
+}
+
+fn open_discovered_regular_file(f: &DiscoveredFile) -> Result<File, CreateTorrentError> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        if UNIX_NOFOLLOW_NONBLOCK_FLAGS != 0 {
+            opts.custom_flags(UNIX_NOFOLLOW_NONBLOCK_FLAGS);
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+
+    let file = match opts.open(&f.disk_path) {
+        Ok(file) => file,
+        Err(err) => {
+            #[cfg(unix)]
+            if is_symlink_loop_err(&err, &f.disk_path) {
+                return Err(CreateTorrentError::UnsupportedFileType(
+                    f.disk_path.to_string_lossy().into_owned(),
+                ));
+            }
+            return Err(CreateTorrentError::Io(err));
+        }
+    };
+
+    let meta = file.metadata()?;
+    if is_symlink_or_reparse_point(&meta) || !meta.is_file() {
+        return Err(CreateTorrentError::UnsupportedFileType(
+            f.disk_path.to_string_lossy().into_owned(),
+        ));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (meta.dev(), meta.ino()) != f.dev_ino {
+            return Err(CreateTorrentError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "source file identity changed after discovery at '{}'",
+                    f.disk_path.display()
+                ),
+            )));
+        }
+    }
+
+    if meta.len() != f.length {
+        return Err(CreateTorrentError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "source file length changed after discovery at '{}'",
+                f.disk_path.display()
+            ),
+        )));
+    }
+
+    Ok(file)
 }
 
 struct DiscoveredTree {
@@ -613,19 +802,16 @@ struct DiscoveredTree {
     skipped_symlinks: usize,
 }
 
+#[cfg(windows)]
 fn is_symlink_or_reparse_point(meta: &Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
-    }
-    false
+    use std::os::windows::fs::MetadataExt as _;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+#[cfg(not(windows))]
+fn is_symlink_or_reparse_point(meta: &Metadata) -> bool {
+    meta.file_type().is_symlink()
 }
 
 fn check_regular_or_dir(meta: &Metadata, path: &Path) -> Result<bool, CreateTorrentError> {
@@ -678,11 +864,11 @@ fn discover_source_tree(
         }
         return Ok((
             DiscoveredTree {
-                files: vec![DiscoveredFile {
-                    disk_path: source_path.to_path_buf(),
-                    rel_components: vec![effective_name.as_bytes().to_vec()],
-                    length: len,
-                }],
+                files: vec![discovered_file_from_meta(
+                    source_path.to_path_buf(),
+                    vec![effective_name.as_bytes().to_vec()],
+                    &root_meta,
+                )],
                 total_size: len,
                 excluded_count: 0,
                 excluded_sample: Vec::new(),
@@ -786,11 +972,11 @@ fn discover_source_tree(
                         "total torrent size exceeds i64::MAX".to_owned(),
                     ));
                 }
-                files.push(DiscoveredFile {
-                    disk_path: entry_path,
-                    rel_components: next_components,
-                    length: len,
-                });
+                files.push(discovered_file_from_meta(
+                    entry_path,
+                    next_components,
+                    &meta,
+                ));
             }
         }
     }
@@ -866,6 +1052,214 @@ struct HashedPayload {
     piece_layers: BTreeMap<[u8; 32], Vec<[u8; 32]>>,
 }
 
+const QUEUE_WAIT_POLL: Duration = Duration::from_millis(25);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueuePushError {
+    Cancelled,
+    Aborted,
+    Poisoned,
+}
+
+#[derive(Debug)]
+enum QueuePop<T> {
+    Job(T),
+    Done,
+    Aborted,
+}
+
+enum QueueStreamError {
+    Torrent(CreateTorrentError),
+    WorkerAborted,
+}
+
+impl From<std::io::Error> for QueueStreamError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Torrent(CreateTorrentError::Io(err))
+    }
+}
+
+impl From<CreateTorrentError> for QueueStreamError {
+    fn from(err: CreateTorrentError) -> Self {
+        Self::Torrent(err)
+    }
+}
+
+impl From<QueuePushError> for QueueStreamError {
+    fn from(err: QueuePushError) -> Self {
+        match err {
+            QueuePushError::Cancelled => Self::Torrent(CreateTorrentError::Cancelled),
+            QueuePushError::Aborted => Self::WorkerAborted,
+            QueuePushError::Poisoned => Self::Torrent(CreateTorrentError::InvalidOption(
+                "hash job queue mutex poisoned".to_owned(),
+            )),
+        }
+    }
+}
+
+struct JobQueueState<T> {
+    items: VecDeque<T>,
+    capacity: usize,
+    producer_done: bool,
+    aborted: bool,
+    active_workers: usize,
+}
+
+struct BoundedJobQueue<T> {
+    inner: Arc<(Mutex<JobQueueState<T>>, Condvar)>,
+}
+
+impl<T> Clone for BoundedJobQueue<T> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+struct WorkerGuard<T> {
+    queue: BoundedJobQueue<T>,
+    exited_cleanly: bool,
+}
+
+impl<T> WorkerGuard<T> {
+    fn mark_clean(&mut self) {
+        self.exited_cleanly = true;
+    }
+}
+
+impl<T> Drop for WorkerGuard<T> {
+    fn drop(&mut self) {
+        self.queue.on_worker_exit(self.exited_cleanly);
+    }
+}
+
+impl<T> BoundedJobQueue<T> {
+    fn new(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        Self {
+            inner: Arc::new((
+                Mutex::new(JobQueueState {
+                    items: VecDeque::with_capacity(cap),
+                    capacity: cap,
+                    producer_done: false,
+                    aborted: false,
+                    active_workers: 0,
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+
+    fn enter_worker(&self) -> WorkerGuard<T> {
+        let (lock, _) = &*self.inner;
+        if let Ok(mut guard) = lock.lock() {
+            guard.active_workers = guard.active_workers.saturating_add(1);
+        }
+        WorkerGuard {
+            queue: self.clone(),
+            exited_cleanly: false,
+        }
+    }
+
+    fn on_worker_exit(&self, exited_cleanly: bool) {
+        let (lock, cvar) = &*self.inner;
+        if let Ok(mut guard) = lock.lock() {
+            guard.active_workers = guard.active_workers.saturating_sub(1);
+            if !exited_cleanly || (!guard.producer_done && guard.active_workers == 0) {
+                guard.aborted = true;
+                guard.items.clear();
+            }
+            cvar.notify_all();
+        } else {
+            cvar.notify_all();
+        }
+    }
+
+    fn push(&self, job: T, cancel: Option<&AtomicBool>) -> Result<(), QueuePushError> {
+        let (lock, cvar) = &*self.inner;
+        let mut guard = lock.lock().map_err(|_| QueuePushError::Poisoned)?;
+        loop {
+            if is_cancelled(cancel) {
+                guard.aborted = true;
+                guard.items.clear();
+                cvar.notify_all();
+                return Err(QueuePushError::Cancelled);
+            }
+            if guard.aborted || guard.active_workers == 0 {
+                guard.aborted = true;
+                guard.items.clear();
+                cvar.notify_all();
+                return Err(QueuePushError::Aborted);
+            }
+            if guard.items.len() < guard.capacity {
+                guard.items.push_back(job);
+                cvar.notify_all();
+                return Ok(());
+            }
+            let (next_guard, _) = cvar
+                .wait_timeout(guard, QUEUE_WAIT_POLL)
+                .map_err(|_| QueuePushError::Poisoned)?;
+            guard = next_guard;
+        }
+    }
+
+    fn pop(&self, cancel: Option<&AtomicBool>) -> QueuePop<T> {
+        let (lock, cvar) = &*self.inner;
+        let Ok(mut guard) = lock.lock() else {
+            return QueuePop::Aborted;
+        };
+        loop {
+            if is_cancelled(cancel) {
+                guard.aborted = true;
+                guard.items.clear();
+                cvar.notify_all();
+                return QueuePop::Aborted;
+            }
+            if guard.aborted {
+                return QueuePop::Aborted;
+            }
+            if let Some(job) = guard.items.pop_front() {
+                cvar.notify_all();
+                return QueuePop::Job(job);
+            }
+            if guard.producer_done {
+                return QueuePop::Done;
+            }
+            let Ok((next_guard, _)) = cvar.wait_timeout(guard, QUEUE_WAIT_POLL) else {
+                return QueuePop::Aborted;
+            };
+            guard = next_guard;
+        }
+    }
+
+    fn finish_producer(&self) {
+        let (lock, cvar) = &*self.inner;
+        if let Ok(mut guard) = lock.lock() {
+            guard.producer_done = true;
+            cvar.notify_all();
+        } else {
+            cvar.notify_all();
+        }
+    }
+
+    fn abort(&self) {
+        let (lock, cvar) = &*self.inner;
+        if let Ok(mut guard) = lock.lock() {
+            guard.aborted = true;
+            guard.items.clear();
+            cvar.notify_all();
+        } else {
+            cvar.notify_all();
+        }
+    }
+
+    fn is_aborted(&self) -> bool {
+        let (lock, _) = &*self.inner;
+        lock.lock().is_ok_and(|g| g.aborted)
+    }
+}
+
 struct V1Job {
     piece_idx: usize,
     data: Vec<u8>,
@@ -884,50 +1278,51 @@ fn hash_v1_layout(
         return hash_v1_inline(files, pl_usize, yield_between_pieces, cancel, progress);
     }
 
-    let (tx, rx) = mpsc::sync_channel::<V1Job>(workers.saturating_mul(2));
-    let rx = Mutex::new(rx);
+    let queue = BoundedJobQueue::<V1Job>::new(workers.saturating_mul(2));
     let (res_tx, res_rx) = mpsc::channel::<(usize, [u8; 20])>();
     let first_err: Mutex<Option<CreateTorrentError>> = Mutex::new(None);
 
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers);
+        let mut spawn_failed = false;
         for worker_idx in 0..workers {
-            let rx_ref = &rx;
+            let queue_w = queue.clone();
+            let mut worker_guard = queue_w.enter_worker();
             let res_tx_w = res_tx.clone();
-            let err_ref = &first_err;
             let handle = std::thread::Builder::new()
                 .name(format!("bt-create-hash-{worker_idx}"))
                 .spawn_scoped(scope, move || {
                     let mut done_here = 0_usize;
                     loop {
-                        if is_cancelled(cancel) {
-                            break;
-                        }
-                        let next_job = {
-                            let Ok(guard) = rx_ref.lock() else {
+                        match queue_w.pop(cancel) {
+                            QueuePop::Job(job) => {
+                                let len = u64::try_from(job.data.len()).unwrap_or(0);
+                                let digest: [u8; 20] = Sha1::digest(&job.data).into();
+                                if res_tx_w.send((job.piece_idx, digest)).is_err() {
+                                    break;
+                                }
+                                progress.record_piece(len);
+                                done_here = done_here.saturating_add(1);
+                                if yield_between_pieces
+                                    && done_here.rem_euclid(YIELD_EVERY_N_PIECES) == 0
+                                {
+                                    std::thread::yield_now();
+                                }
+                            }
+                            QueuePop::Done => {
+                                worker_guard.mark_clean();
                                 break;
-                            };
-                            guard.recv().ok()
-                        };
-                        let Some(job) = next_job else {
-                            break;
-                        };
-                        let len = u64::try_from(job.data.len()).unwrap_or(0);
-                        let digest: [u8; 20] = Sha1::digest(&job.data).into();
-                        if res_tx_w.send((job.piece_idx, digest)).is_err() {
-                            break;
-                        }
-                        progress.record_piece(len);
-                        done_here = done_here.saturating_add(1);
-                        if yield_between_pieces && done_here.rem_euclid(YIELD_EVERY_N_PIECES) == 0 {
-                            std::thread::yield_now();
+                            }
+                            QueuePop::Aborted => {
+                                break;
+                            }
                         }
                     }
-                    let _ = err_ref;
                 });
             match handle {
                 Ok(h) => handles.push(h),
                 Err(e) => {
+                    spawn_failed = true;
                     record_err(&first_err, CreateTorrentError::Io(e));
                     break;
                 }
@@ -935,10 +1330,20 @@ fn hash_v1_layout(
         }
         drop(res_tx);
 
-        if let Err(e) = stream_v1_chunks(files, pl_usize, cancel, &tx) {
-            record_err(&first_err, e);
+        if handles.is_empty() || spawn_failed {
+            queue.abort();
+        } else {
+            match stream_v1_chunks(files, pl_usize, cancel, &queue) {
+                Ok(()) => queue.finish_producer(),
+                Err(QueueStreamError::Torrent(e)) => {
+                    queue.abort();
+                    record_err(&first_err, e);
+                }
+                Err(QueueStreamError::WorkerAborted) => {
+                    queue.abort();
+                }
+            }
         }
-        drop(tx);
 
         for h in handles {
             if h.join().is_err() {
@@ -958,6 +1363,11 @@ fn hash_v1_layout(
     if is_cancelled(cancel) {
         return Err(CreateTorrentError::Cancelled);
     }
+    if queue.is_aborted() {
+        return Err(CreateTorrentError::InvalidOption(
+            "hash worker exited unexpectedly before completion".to_owned(),
+        ));
+    }
 
     let mut pairs: Vec<(usize, [u8; 20])> = res_rx.into_iter().collect();
     pairs.sort_by_key(|(idx, _)| *idx);
@@ -974,8 +1384,8 @@ fn stream_v1_chunks(
     files: &[DiscoveredFile],
     pl_usize: usize,
     cancel: Option<&AtomicBool>,
-    tx: &mpsc::SyncSender<V1Job>,
-) -> Result<(), CreateTorrentError> {
+    queue: &BoundedJobQueue<V1Job>,
+) -> Result<(), QueueStreamError> {
     let mut piece_idx = 0_usize;
     let mut cur = Vec::with_capacity(pl_usize);
 
@@ -983,11 +1393,11 @@ fn stream_v1_chunks(
         if f.length == 0 {
             continue;
         }
-        let mut file = File::open(&f.disk_path)?;
+        let mut file = open_discovered_regular_file(f)?;
         let mut remaining_file = f.length;
         while remaining_file > 0 {
             if is_cancelled(cancel) {
-                return Err(CreateTorrentError::Cancelled);
+                return Err(QueueStreamError::Torrent(CreateTorrentError::Cancelled));
             }
             let space = pl_usize.saturating_sub(cur.len());
             let want = usize::try_from(remaining_file.min(u64::try_from(space).unwrap_or(0)))
@@ -995,8 +1405,8 @@ fn stream_v1_chunks(
             let old_len = cur.len();
             cur.resize(old_len.saturating_add(want), 0);
             let Some(slice) = cur.get_mut(old_len..) else {
-                return Err(CreateTorrentError::InvalidOption(
-                    "buffer slice overflow".to_owned(),
+                return Err(QueueStreamError::Torrent(
+                    CreateTorrentError::InvalidOption("buffer slice overflow".to_owned()),
                 ));
             };
             file.read_exact(slice)?;
@@ -1004,22 +1414,26 @@ fn stream_v1_chunks(
 
             if cur.len() == pl_usize {
                 let full_piece = std::mem::replace(&mut cur, Vec::with_capacity(pl_usize));
-                tx.send(V1Job {
-                    piece_idx,
-                    data: full_piece,
-                })
-                .map_err(|_| CreateTorrentError::Cancelled)?;
+                queue.push(
+                    V1Job {
+                        piece_idx,
+                        data: full_piece,
+                    },
+                    cancel,
+                )?;
                 piece_idx = piece_idx.saturating_add(1);
             }
         }
     }
 
     if !cur.is_empty() {
-        tx.send(V1Job {
-            piece_idx,
-            data: cur,
-        })
-        .map_err(|_| CreateTorrentError::Cancelled)?;
+        queue.push(
+            V1Job {
+                piece_idx,
+                data: cur,
+            },
+            cancel,
+        )?;
     }
     Ok(())
 }
@@ -1040,7 +1454,7 @@ fn hash_v1_inline(
         if f.length == 0 {
             continue;
         }
-        let mut file = File::open(&f.disk_path)?;
+        let mut file = open_discovered_regular_file(f)?;
         let mut remaining_file = f.length;
         while remaining_file > 0 {
             if is_cancelled(cancel) {
@@ -1113,6 +1527,220 @@ struct V2PieceResult {
     v1_hash: Option<[u8; 20]>,
 }
 
+struct V2ResultState {
+    items: Vec<V2PieceResult>,
+    aborted: bool,
+}
+
+struct V2ResultSink {
+    inner: Arc<(Mutex<V2ResultState>, Condvar)>,
+}
+
+impl Clone for V2ResultSink {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl V2ResultSink {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new((
+                Mutex::new(V2ResultState {
+                    items: Vec::new(),
+                    aborted: false,
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+
+    fn push(&self, item: V2PieceResult) -> bool {
+        let (lock, cvar) = &*self.inner;
+        let Ok(mut guard) = lock.lock() else {
+            return false;
+        };
+        if guard.aborted {
+            return false;
+        }
+        guard.items.push(item);
+        cvar.notify_all();
+        true
+    }
+
+    fn abort(&self) {
+        let (lock, cvar) = &*self.inner;
+        if let Ok(mut guard) = lock.lock() {
+            guard.aborted = true;
+            guard.items.clear();
+            cvar.notify_all();
+        } else {
+            cvar.notify_all();
+        }
+    }
+
+    fn take_exact(
+        &self,
+        expected: usize,
+        cancel: Option<&AtomicBool>,
+        queue: &BoundedJobQueue<V2PieceJob>,
+    ) -> Result<Vec<V2PieceResult>, QueueStreamError> {
+        let (lock, cvar) = &*self.inner;
+        let mut guard = lock.lock().map_err(|_| {
+            QueueStreamError::Torrent(CreateTorrentError::InvalidOption(
+                "v2 result sink mutex poisoned".to_owned(),
+            ))
+        })?;
+        loop {
+            if is_cancelled(cancel) {
+                guard.aborted = true;
+                guard.items.clear();
+                return Err(QueueStreamError::Torrent(CreateTorrentError::Cancelled));
+            }
+            if guard.aborted || queue.is_aborted() {
+                guard.aborted = true;
+                guard.items.clear();
+                return Err(QueueStreamError::WorkerAborted);
+            }
+            if guard.items.len() >= expected {
+                let mut batch = std::mem::take(&mut guard.items);
+                batch.sort_by_key(|r| r.piece_idx);
+                return Ok(batch);
+            }
+            let (next_guard, _) = cvar.wait_timeout(guard, QUEUE_WAIT_POLL).map_err(|_| {
+                QueueStreamError::Torrent(CreateTorrentError::InvalidOption(
+                    "v2 result sink mutex poisoned".to_owned(),
+                ))
+            })?;
+            guard = next_guard;
+        }
+    }
+}
+
+struct V2WorkerExitGuard {
+    results: V2ResultSink,
+    exited_cleanly: bool,
+}
+
+impl V2WorkerExitGuard {
+    fn mark_clean(&mut self) {
+        self.exited_cleanly = true;
+    }
+}
+
+impl Drop for V2WorkerExitGuard {
+    fn drop(&mut self) {
+        if !self.exited_cleanly {
+            self.results.abort();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_v2_worker<'scope, 'env>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    worker_idx: usize,
+    queue: &BoundedJobQueue<V2PieceJob>,
+    results: &V2ResultSink,
+    blocks_per_piece: usize,
+    want_v1: bool,
+    yield_between_pieces: bool,
+    cancel: Option<&'env AtomicBool>,
+    progress: &'env HashProgressState<'env>,
+    first_err: &'env Mutex<Option<CreateTorrentError>>,
+) -> Result<std::thread::ScopedJoinHandle<'scope, ()>, std::io::Error> {
+    let queue_w = queue.clone();
+    let results_w = results.clone();
+    let mut res_exit_guard = V2WorkerExitGuard {
+        results: results.clone(),
+        exited_cleanly: false,
+    };
+    let mut worker_guard = queue_w.enter_worker();
+    std::thread::Builder::new()
+        .name(format!("bt-create-v2-{worker_idx}"))
+        .spawn_scoped(scope, move || {
+            let mut done_here = 0_usize;
+            loop {
+                match queue_w.pop(cancel) {
+                    QueuePop::Job(job) => {
+                        let Some(v2_node) = v2_piece_layer_node(&job.data, blocks_per_piece) else {
+                            record_err(
+                                first_err,
+                                CreateTorrentError::InvalidOption(
+                                    "failed to hash v2 piece node".to_owned(),
+                                ),
+                            );
+                            break;
+                        };
+                        let v1_hash =
+                            want_v1.then(|| sha1_piece_with_zero_pad(&job.data, job.v1_zero_pad));
+                        let len = u64::try_from(job.data.len()).unwrap_or(0);
+                        if !results_w.push(V2PieceResult {
+                            piece_idx: job.piece_idx,
+                            v2_node,
+                            v1_hash,
+                        }) {
+                            break;
+                        }
+                        progress.record_piece(len);
+                        done_here = done_here.saturating_add(1);
+                        if yield_between_pieces && done_here.rem_euclid(YIELD_EVERY_N_PIECES) == 0 {
+                            std::thread::yield_now();
+                        }
+                    }
+                    QueuePop::Done => {
+                        worker_guard.mark_clean();
+                        res_exit_guard.mark_clean();
+                        break;
+                    }
+                    QueuePop::Aborted => {
+                        break;
+                    }
+                }
+            }
+        })
+}
+
+fn stream_v2_file_chunks(
+    f: &DiscoveredFile,
+    pl_usize: usize,
+    want_v1: bool,
+    is_last_non_empty: bool,
+    cancel: Option<&AtomicBool>,
+    queue: &BoundedJobQueue<V2PieceJob>,
+) -> Result<(), QueueStreamError> {
+    let mut file = open_discovered_regular_file(f)?;
+    let mut remaining = f.length;
+    let mut piece_idx = 0_usize;
+    while remaining > 0 {
+        if is_cancelled(cancel) {
+            return Err(QueueStreamError::Torrent(CreateTorrentError::Cancelled));
+        }
+        let want = usize::try_from(remaining.min(u64::try_from(pl_usize).unwrap_or(u64::MAX)))
+            .unwrap_or(pl_usize);
+        let mut data = vec![0_u8; want];
+        file.read_exact(&mut data)?;
+        remaining = remaining.saturating_sub(u64::try_from(want).unwrap_or(0));
+        let v1_zero_pad = if want_v1 && remaining == 0 && !is_last_non_empty {
+            pl_usize.saturating_sub(want)
+        } else {
+            0
+        };
+        queue.push(
+            V2PieceJob {
+                piece_idx,
+                data,
+                v1_zero_pad,
+            },
+            cancel,
+        )?;
+        piece_idx = piece_idx.saturating_add(1);
+    }
+    Ok(())
+}
+
 fn hash_v2_or_hybrid_layout(
     version: TorrentVersion,
     files: &[DiscoveredFile],
@@ -1121,6 +1749,29 @@ fn hash_v2_or_hybrid_layout(
     yield_between_pieces: bool,
     cancel: Option<&AtomicBool>,
     progress: &HashProgressState<'_>,
+) -> Result<HashedPayload, CreateTorrentError> {
+    hash_v2_or_hybrid_layout_tracked(
+        version,
+        files,
+        piece_length,
+        workers,
+        yield_between_pieces,
+        cancel,
+        progress,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hash_v2_or_hybrid_layout_tracked(
+    version: TorrentVersion,
+    files: &[DiscoveredFile],
+    piece_length: u32,
+    workers: usize,
+    yield_between_pieces: bool,
+    cancel: Option<&AtomicBool>,
+    progress: &HashProgressState<'_>,
+    spawned_threads_out: Option<&mut usize>,
 ) -> Result<HashedPayload, CreateTorrentError> {
     let pl_u64 = u64::from(piece_length);
     let pl_usize = usize::try_from(piece_length).unwrap_or(MIN_PIECE_LENGTH as usize);
@@ -1133,81 +1784,229 @@ fn hash_v2_or_hybrid_layout(
     let mut v2_file_roots = Vec::with_capacity(files.len());
     let mut piece_layers: BTreeMap<[u8; 32], Vec<[u8; 32]>> = BTreeMap::new();
 
-    for (idx, f) in files.iter().enumerate() {
-        if is_cancelled(cancel) {
-            return Err(CreateTorrentError::Cancelled);
+    let total_multi_pieces: usize =
+        files
+            .iter()
+            .filter(|f| f.length > pl_u64)
+            .fold(0_usize, |acc, f| {
+                let pieces = usize::try_from(f.length.div_ceil(pl_u64)).unwrap_or(usize::MAX);
+                acc.saturating_add(pieces)
+            });
+
+    if workers <= 1 || total_multi_pieces == 0 {
+        if let Some(out) = spawned_threads_out {
+            *out = 0;
         }
-        if f.length == 0 {
-            v2_file_roots.push(None);
-            continue;
-        }
+        for (idx, f) in files.iter().enumerate() {
+            if is_cancelled(cancel) {
+                return Err(CreateTorrentError::Cancelled);
+            }
+            if f.length == 0 {
+                v2_file_roots.push(None);
+                continue;
+            }
 
-        let is_last_non_empty = last_non_empty_idx == Some(idx);
+            let is_last_non_empty = last_non_empty_idx == Some(idx);
 
-        if f.length <= pl_u64 {
-            let len_usize = usize::try_from(f.length).map_err(|_| {
-                CreateTorrentError::InvalidOption("single-piece file length overflow".to_owned())
-            })?;
-            let mut buf = vec![0_u8; len_usize];
-            let mut file = File::open(&f.disk_path)?;
-            file.read_exact(&mut buf)?;
+            if f.length <= pl_u64 {
+                let root = hash_v2_single_piece_file(
+                    f,
+                    pl_usize,
+                    want_v1,
+                    is_last_non_empty,
+                    yield_between_pieces,
+                    progress,
+                    &mut v1_pieces,
+                )?;
+                v2_file_roots.push(Some(root));
+                continue;
+            }
 
-            let root = merkle_root_from_file_bytes(&buf).ok_or_else(|| {
-                CreateTorrentError::InvalidOption("failed to compute file merkle root".to_owned())
-            })?;
+            let num_file_pieces = usize::try_from(f.length.div_ceil(pl_u64)).unwrap_or(usize::MAX);
+            let layer_hashes = hash_multi_piece_file_inline(
+                f,
+                pl_usize,
+                blocks_per_piece_usize,
+                want_v1,
+                is_last_non_empty,
+                num_file_pieces,
+                yield_between_pieces,
+                cancel,
+                progress,
+                &mut v1_pieces,
+            )?;
+
+            let root = merkle_root_from_piece_layer(&layer_hashes, blocks_per_piece_u32)
+                .ok_or_else(|| {
+                    CreateTorrentError::InvalidOption(
+                        "failed to compute piece layer root".to_owned(),
+                    )
+                })?;
+            piece_layers.insert(root, layer_hashes);
             v2_file_roots.push(Some(root));
-
-            if want_v1 {
-                let pad = if !is_last_non_empty {
-                    pl_usize.saturating_sub(len_usize)
-                } else {
-                    0
-                };
-                v1_pieces.push(sha1_piece_with_zero_pad(&buf, pad));
-            }
-            progress.record_piece(f.length);
-            if yield_between_pieces {
-                std::thread::yield_now();
-            }
-            continue;
         }
 
-        let num_file_pieces = usize::try_from(f.length.div_ceil(pl_u64)).unwrap_or(usize::MAX);
-        let layer_hashes = if workers <= 1 {
-            hash_multi_piece_file_inline(
-                f,
-                pl_usize,
-                blocks_per_piece_usize,
-                want_v1,
-                is_last_non_empty,
-                num_file_pieces,
-                yield_between_pieces,
-                cancel,
-                progress,
-                &mut v1_pieces,
-            )?
-        } else {
-            hash_multi_piece_file_parallel(
-                f,
-                pl_usize,
-                blocks_per_piece_usize,
-                want_v1,
-                is_last_non_empty,
-                num_file_pieces,
-                workers,
-                yield_between_pieces,
-                cancel,
-                progress,
-                &mut v1_pieces,
-            )?
-        };
+        return Ok(HashedPayload {
+            v1_pieces,
+            v2_file_roots,
+            piece_layers,
+        });
+    }
 
-        let root =
-            merkle_root_from_piece_layer(&layer_hashes, blocks_per_piece_u32).ok_or_else(|| {
-                CreateTorrentError::InvalidOption("failed to compute piece layer root".to_owned())
-            })?;
-        piece_layers.insert(root, layer_hashes);
-        v2_file_roots.push(Some(root));
+    let eff_workers = workers.min(total_multi_pieces).max(1);
+    let queue = BoundedJobQueue::<V2PieceJob>::new(eff_workers.saturating_mul(2));
+    let results = V2ResultSink::new();
+    let first_err: Mutex<Option<CreateTorrentError>> = Mutex::new(None);
+    let mut spawned_count = 0_usize;
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(eff_workers);
+        let mut spawn_failed = false;
+        for worker_idx in 0..eff_workers {
+            match spawn_v2_worker(
+                scope,
+                worker_idx,
+                &queue,
+                &results,
+                blocks_per_piece_usize,
+                want_v1,
+                yield_between_pieces,
+                cancel,
+                progress,
+                &first_err,
+            ) {
+                Ok(h) => handles.push(h),
+                Err(e) => {
+                    spawn_failed = true;
+                    record_err(&first_err, CreateTorrentError::Io(e));
+                    break;
+                }
+            }
+        }
+        spawned_count = handles.len();
+
+        if handles.is_empty() || spawn_failed {
+            queue.abort();
+            results.abort();
+        } else {
+            let mut loop_aborted = false;
+            for (idx, f) in files.iter().enumerate() {
+                if is_cancelled(cancel) {
+                    record_err(&first_err, CreateTorrentError::Cancelled);
+                    loop_aborted = true;
+                    break;
+                }
+                if f.length == 0 {
+                    v2_file_roots.push(None);
+                    continue;
+                }
+
+                let is_last_non_empty = last_non_empty_idx == Some(idx);
+
+                if f.length <= pl_u64 {
+                    match hash_v2_single_piece_file(
+                        f,
+                        pl_usize,
+                        want_v1,
+                        is_last_non_empty,
+                        yield_between_pieces,
+                        progress,
+                        &mut v1_pieces,
+                    ) {
+                        Ok(root) => {
+                            v2_file_roots.push(Some(root));
+                            continue;
+                        }
+                        Err(e) => {
+                            record_err(&first_err, e);
+                            loop_aborted = true;
+                            break;
+                        }
+                    }
+                }
+
+                let num_file_pieces =
+                    usize::try_from(f.length.div_ceil(pl_u64)).unwrap_or(usize::MAX);
+                if let Err(err) =
+                    stream_v2_file_chunks(f, pl_usize, want_v1, is_last_non_empty, cancel, &queue)
+                {
+                    if let QueueStreamError::Torrent(e) = err {
+                        record_err(&first_err, e);
+                    }
+                    loop_aborted = true;
+                    break;
+                }
+
+                let batch = match results.take_exact(num_file_pieces, cancel, &queue) {
+                    Ok(b) => b,
+                    Err(QueueStreamError::Torrent(e)) => {
+                        record_err(&first_err, e);
+                        loop_aborted = true;
+                        break;
+                    }
+                    Err(QueueStreamError::WorkerAborted) => {
+                        loop_aborted = true;
+                        break;
+                    }
+                };
+
+                let mut layer_hashes = Vec::with_capacity(batch.len());
+                for r in batch {
+                    layer_hashes.push(r.v2_node);
+                    if let Some(h1) = r.v1_hash {
+                        v1_pieces.push(h1);
+                    }
+                }
+
+                let Some(root) = merkle_root_from_piece_layer(&layer_hashes, blocks_per_piece_u32)
+                else {
+                    record_err(
+                        &first_err,
+                        CreateTorrentError::InvalidOption(
+                            "failed to compute piece layer root".to_owned(),
+                        ),
+                    );
+                    loop_aborted = true;
+                    break;
+                };
+                piece_layers.insert(root, layer_hashes);
+                v2_file_roots.push(Some(root));
+            }
+
+            if loop_aborted {
+                queue.abort();
+                results.abort();
+            } else {
+                queue.finish_producer();
+            }
+        }
+
+        for h in handles {
+            if h.join().is_err() {
+                record_err(
+                    &first_err,
+                    CreateTorrentError::InvalidOption("hash worker thread panicked".to_owned()),
+                );
+            }
+        }
+    });
+
+    if let Some(out) = spawned_threads_out {
+        *out = spawned_count;
+    }
+
+    if let Ok(mut guard) = first_err.lock()
+        && let Some(err) = guard.take()
+    {
+        return Err(err);
+    }
+    if is_cancelled(cancel) {
+        return Err(CreateTorrentError::Cancelled);
+    }
+    if queue.is_aborted() {
+        return Err(CreateTorrentError::InvalidOption(
+            "hash worker exited unexpectedly before completion".to_owned(),
+        ));
     }
 
     Ok(HashedPayload {
@@ -1215,6 +2014,41 @@ fn hash_v2_or_hybrid_layout(
         v2_file_roots,
         piece_layers,
     })
+}
+
+fn hash_v2_single_piece_file(
+    f: &DiscoveredFile,
+    pl_usize: usize,
+    want_v1: bool,
+    is_last_non_empty: bool,
+    yield_between_pieces: bool,
+    progress: &HashProgressState<'_>,
+    v1_pieces: &mut Vec<[u8; 20]>,
+) -> Result<[u8; 32], CreateTorrentError> {
+    let len_usize = usize::try_from(f.length).map_err(|_| {
+        CreateTorrentError::InvalidOption("single-piece file length overflow".to_owned())
+    })?;
+    let mut buf = vec![0_u8; len_usize];
+    let mut file = open_discovered_regular_file(f)?;
+    file.read_exact(&mut buf)?;
+
+    let root = merkle_root_from_file_bytes(&buf).ok_or_else(|| {
+        CreateTorrentError::InvalidOption("failed to compute file merkle root".to_owned())
+    })?;
+
+    if want_v1 {
+        let pad = if !is_last_non_empty {
+            pl_usize.saturating_sub(len_usize)
+        } else {
+            0
+        };
+        v1_pieces.push(sha1_piece_with_zero_pad(&buf, pad));
+    }
+    progress.record_piece(f.length);
+    if yield_between_pieces {
+        std::thread::yield_now();
+    }
+    Ok(root)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1230,7 +2064,7 @@ fn hash_multi_piece_file_inline(
     progress: &HashProgressState<'_>,
     v1_out: &mut Vec<[u8; 20]>,
 ) -> Result<Vec<[u8; 32]>, CreateTorrentError> {
-    let mut file = File::open(&f.disk_path)?;
+    let mut file = open_discovered_regular_file(f)?;
     let mut remaining = f.length;
     let mut piece_idx = 0_usize;
     let mut layer = Vec::with_capacity(num_file_pieces);
@@ -1271,6 +2105,7 @@ fn hash_multi_piece_file_inline(
     Ok(layer)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn hash_multi_piece_file_parallel(
     f: &DiscoveredFile,
@@ -1286,106 +2121,67 @@ fn hash_multi_piece_file_parallel(
     v1_out: &mut Vec<[u8; 20]>,
 ) -> Result<Vec<[u8; 32]>, CreateTorrentError> {
     let eff_workers = workers.min(num_file_pieces).max(1);
-    let (tx, rx) = mpsc::sync_channel::<V2PieceJob>(eff_workers.saturating_mul(2));
-    let rx = Mutex::new(rx);
-    let (res_tx, res_rx) = mpsc::channel::<V2PieceResult>();
+    let queue = BoundedJobQueue::<V2PieceJob>::new(eff_workers.saturating_mul(2));
+    let results = V2ResultSink::new();
     let first_err: Mutex<Option<CreateTorrentError>> = Mutex::new(None);
+    let mut batch_res: Option<Vec<V2PieceResult>> = None;
 
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(eff_workers);
+        let mut spawn_failed = false;
         for worker_idx in 0..eff_workers {
-            let rx_ref = &rx;
-            let res_tx_w = res_tx.clone();
-            let err_ref = &first_err;
-            let handle = std::thread::Builder::new()
-                .name(format!("bt-create-v2-{worker_idx}"))
-                .spawn_scoped(scope, move || {
-                    let mut done_here = 0_usize;
-                    loop {
-                        if is_cancelled(cancel) {
-                            break;
-                        }
-                        let next_job = {
-                            let Ok(guard) = rx_ref.lock() else {
-                                break;
-                            };
-                            guard.recv().ok()
-                        };
-                        let Some(job) = next_job else {
-                            break;
-                        };
-                        let Some(v2_node) = v2_piece_layer_node(&job.data, blocks_per_piece) else {
-                            record_err(
-                                err_ref,
-                                CreateTorrentError::InvalidOption(
-                                    "failed to hash v2 piece node".to_owned(),
-                                ),
-                            );
-                            break;
-                        };
-                        let v1_hash =
-                            want_v1.then(|| sha1_piece_with_zero_pad(&job.data, job.v1_zero_pad));
-                        let len = u64::try_from(job.data.len()).unwrap_or(0);
-                        if res_tx_w
-                            .send(V2PieceResult {
-                                piece_idx: job.piece_idx,
-                                v2_node,
-                                v1_hash,
-                            })
-                            .is_err()
-                        {
-                            break;
-                        }
-                        progress.record_piece(len);
-                        done_here = done_here.saturating_add(1);
-                        if yield_between_pieces && done_here.rem_euclid(YIELD_EVERY_N_PIECES) == 0 {
-                            std::thread::yield_now();
-                        }
-                    }
-                });
-            match handle {
+            match spawn_v2_worker(
+                scope,
+                worker_idx,
+                &queue,
+                &results,
+                blocks_per_piece,
+                want_v1,
+                yield_between_pieces,
+                cancel,
+                progress,
+                &first_err,
+            ) {
                 Ok(h) => handles.push(h),
                 Err(e) => {
+                    spawn_failed = true;
                     record_err(&first_err, CreateTorrentError::Io(e));
                     break;
                 }
             }
         }
-        drop(res_tx);
 
-        let stream_res: Result<(), CreateTorrentError> = (|| {
-            let mut file = File::open(&f.disk_path)?;
-            let mut remaining = f.length;
-            let mut piece_idx = 0_usize;
-            while remaining > 0 {
-                if is_cancelled(cancel) {
-                    return Err(CreateTorrentError::Cancelled);
+        if handles.is_empty() || spawn_failed {
+            queue.abort();
+            results.abort();
+        } else {
+            match stream_v2_file_chunks(f, pl_usize, want_v1, is_last_non_empty, cancel, &queue) {
+                Ok(()) => match results.take_exact(num_file_pieces, cancel, &queue) {
+                    Ok(b) => {
+                        batch_res = Some(b);
+                        queue.finish_producer();
+                    }
+                    Err(QueueStreamError::Torrent(e)) => {
+                        queue.abort();
+                        results.abort();
+                        record_err(&first_err, e);
+                    }
+                    Err(QueueStreamError::WorkerAborted) => {
+                        queue.abort();
+                        results.abort();
+                    }
+                },
+                Err(QueueStreamError::Torrent(e)) => {
+                    queue.abort();
+                    results.abort();
+                    record_err(&first_err, e);
                 }
-                let want =
-                    usize::try_from(remaining.min(u64::try_from(pl_usize).unwrap_or(u64::MAX)))
-                        .unwrap_or(pl_usize);
-                let mut data = vec![0_u8; want];
-                file.read_exact(&mut data)?;
-                remaining = remaining.saturating_sub(u64::try_from(want).unwrap_or(0));
-                let v1_zero_pad = if want_v1 && remaining == 0 && !is_last_non_empty {
-                    pl_usize.saturating_sub(want)
-                } else {
-                    0
-                };
-                tx.send(V2PieceJob {
-                    piece_idx,
-                    data,
-                    v1_zero_pad,
-                })
-                .map_err(|_| CreateTorrentError::Cancelled)?;
-                piece_idx = piece_idx.saturating_add(1);
+                Err(QueueStreamError::WorkerAborted) => {
+                    queue.abort();
+                    results.abort();
+                }
             }
-            Ok(())
-        })();
-        if let Err(e) = stream_res {
-            record_err(&first_err, e);
         }
-        drop(tx);
 
         for h in handles {
             if h.join().is_err() {
@@ -1405,9 +2201,13 @@ fn hash_multi_piece_file_parallel(
     if is_cancelled(cancel) {
         return Err(CreateTorrentError::Cancelled);
     }
+    if queue.is_aborted() {
+        return Err(CreateTorrentError::InvalidOption(
+            "hash worker exited unexpectedly before completion".to_owned(),
+        ));
+    }
 
-    let mut results: Vec<V2PieceResult> = res_rx.into_iter().collect();
-    results.sort_by_key(|r| r.piece_idx);
+    let results = batch_res.unwrap_or_default();
     let mut layer = Vec::with_capacity(results.len());
     for r in results {
         layer.push(r.v2_node);
@@ -1834,5 +2634,510 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(root);
         let _ = std::fs::remove_dir_all(empty_dir);
+    }
+
+    fn run_with_timeout<T: Send + 'static>(
+        timeout: Duration,
+        ctx: &str,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        let res = must(rx.recv_timeout(timeout), ctx);
+        let _ = handle.join();
+        res
+    }
+
+    #[test]
+    fn mid_stream_cancellation_while_queue_is_full_completes_bounded() {
+        let root = make_temp_dir("c4-cancel-full");
+        let file_path = root.join("payload.bin");
+        let piece_len = MIN_PIECE_LENGTH as usize;
+        let total_bytes = piece_len.saturating_mul(32);
+        must(
+            std::fs::write(&file_path, pattern_bytes(total_bytes, 11)),
+            "write payload",
+        );
+
+        for &ver in &[TorrentVersion::V1, TorrentVersion::Hybrid] {
+            let path_owned = file_path.clone();
+            let outcome = run_with_timeout(
+                Duration::from_secs(5),
+                "mid-stream cancel should not deadlock on full queue",
+                move || {
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    let cancel_cb = Arc::clone(&cancel);
+                    let cb = move |_prog: CreateTorrentProgress| {
+                        // Hold workers briefly on the first callback so the producer fills the
+                        // bounded queue (workers * 2 = 4) and blocks on push before cancel flips.
+                        std::thread::sleep(Duration::from_millis(60));
+                        cancel_cb.store(true, Ordering::Relaxed);
+                    };
+                    let opts = CreateTorrentOptions {
+                        version: ver,
+                        piece_length: Some(MIN_PIECE_LENGTH),
+                        hash_threads: Some(2),
+                        yield_between_pieces: false,
+                        ..CreateTorrentOptions::default()
+                    };
+                    create_torrent_from_path_with_hooks(
+                        &path_owned,
+                        &opts,
+                        Some(&cancel),
+                        Some(&cb),
+                    )
+                },
+            );
+            assert!(
+                matches!(outcome, Err(CreateTorrentError::Cancelled)),
+                "expected Cancelled for {ver:?}, got {outcome:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn v2_worker_error_while_queue_is_full_aborts_without_deadlock() {
+        let root = make_temp_dir("c4-v2-err");
+        let file_path = root.join("payload.bin");
+        let pl_usize = MIN_PIECE_LENGTH as usize;
+        let num_pieces = 32_usize;
+        let total_bytes = pl_usize.saturating_mul(num_pieces);
+        must(
+            std::fs::write(&file_path, pattern_bytes(total_bytes, 23)),
+            "write payload",
+        );
+
+        let outcome = run_with_timeout(
+            Duration::from_secs(5),
+            "v2 worker error should abort full queue without deadlock",
+            move || {
+                let meta = must(std::fs::symlink_metadata(&file_path), "stat payload");
+                let df = discovered_file_from_meta(file_path, vec![b"payload.bin".to_vec()], &meta);
+                let progress = HashProgressState {
+                    pieces_hashed: AtomicU64::new(0),
+                    bytes_hashed: AtomicU64::new(0),
+                    total_pieces: u64::try_from(num_pieces).unwrap_or(0),
+                    total_bytes: df.length,
+                    cb: None,
+                };
+                let mut v1_out = Vec::new();
+                // blocks_per_piece = 0 forces v2_piece_layer_node to return None,
+                // triggering early worker error exit while the producer pushes 32 pieces into a cap-4 queue.
+                hash_multi_piece_file_parallel(
+                    &df,
+                    pl_usize,
+                    0,
+                    true,
+                    true,
+                    num_pieces,
+                    2,
+                    false,
+                    None,
+                    &progress,
+                    &mut v1_out,
+                )
+            },
+        );
+        assert!(
+            matches!(
+                outcome,
+                Err(CreateTorrentError::InvalidOption(ref msg))
+                    if msg.contains("failed to hash v2 piece node")
+            ),
+            "expected v2 piece node error, got {outcome:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn zero_workers_and_early_exit_workers_abort_full_queue_without_deadlock() {
+        let root = make_temp_dir("c4-early-exit");
+        let file_path = root.join("payload.bin");
+        let pl_usize = MIN_PIECE_LENGTH as usize;
+        let total_bytes = pl_usize.saturating_mul(32);
+        must(
+            std::fs::write(&file_path, pattern_bytes(total_bytes, 37)),
+            "write payload",
+        );
+        let meta = must(std::fs::symlink_metadata(&file_path), "stat payload");
+        let df = discovered_file_from_meta(file_path, vec![b"payload.bin".to_vec()], &meta);
+
+        // Case 1: Zero workers registered (simulates handles.is_empty()).
+        let df_zero = df.clone();
+        let zero_res = run_with_timeout(
+            Duration::from_secs(5),
+            "zero-worker queue push must abort immediately",
+            move || {
+                let queue = BoundedJobQueue::<V1Job>::new(2);
+                stream_v1_chunks(&[df_zero], pl_usize, None, &queue)
+            },
+        );
+        assert!(matches!(zero_res, Err(QueueStreamError::WorkerAborted)));
+
+        // Case 2: Workers exit early without finishing (simulates early error/cancel exit).
+        let df_early = df.clone();
+        let early_res = run_with_timeout(
+            Duration::from_secs(5),
+            "early-exiting workers must wake full-queue producer",
+            move || {
+                let queue = BoundedJobQueue::<V1Job>::new(2);
+                let mut guards = Vec::new();
+                for _ in 0..2 {
+                    let q_w = queue.clone();
+                    let g = q_w.enter_worker();
+                    guards.push(std::thread::spawn(move || {
+                        let _guard = g;
+                        let _ = q_w.pop(None);
+                        // Exit without calling mark_clean().
+                    }));
+                }
+                let res = stream_v1_chunks(&[df_early], pl_usize, None, &queue);
+                for h in guards {
+                    let _ = h.join();
+                }
+                res
+            },
+        );
+        assert!(matches!(early_res, Err(QueueStreamError::WorkerAborted)));
+
+        // Case 3: Worker panics while producer streams into bounded queue.
+        let panic_res = run_with_timeout(
+            Duration::from_secs(5),
+            "panicking worker must wake full-queue producer",
+            move || {
+                let queue = BoundedJobQueue::<V1Job>::new(2);
+                let q_w = queue.clone();
+                let g = q_w.enter_worker();
+                let h = std::thread::spawn(move || {
+                    let _guard = g;
+                    let _ = q_w.pop(None);
+                    panic!("simulated worker panic");
+                });
+                let res = stream_v1_chunks(&[df], pl_usize, None, &queue);
+                assert!(h.join().is_err());
+                res
+            },
+        );
+        assert!(matches!(panic_res, Err(QueueStreamError::WorkerAborted)));
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn created_torrent_strips_passkeyed_trackers_and_web_seeds_from_magnet() {
+        let root = make_temp_dir("m17-magnet");
+        let file_path = root.join("release.bin");
+        must(
+            std::fs::write(&file_path, pattern_bytes(16_384, 5)),
+            "write release",
+        );
+
+        let opts = CreateTorrentOptions {
+            version: TorrentVersion::V1,
+            piece_length: Some(MIN_PIECE_LENGTH),
+            is_private: false,
+            tracker_tiers: vec![vec![
+                "https://priv.example/announce?passkey=CREATOR_PASSKEY_SECRET".to_owned(),
+                "udp://pub.example:6969/announce".to_owned(),
+            ]],
+            web_seeds: vec![
+                "https://cdn.example/public/release.bin".to_owned(),
+                "https://cdn.example/priv/release.bin?token=CREATOR_WS_TOKEN".to_owned(),
+                "https://cdn.example/priv2/release.bin?auth=CREATOR_WS_AUTH".to_owned(),
+            ],
+            ..CreateTorrentOptions::default()
+        };
+
+        let created = must(
+            create_torrent_from_path(&file_path, &opts),
+            "create torrent",
+        );
+        let magnet_uri = match created.magnet_uri {
+            Some(uri) => uri,
+            None => panic!("public torrent must yield magnet URI"),
+        };
+        assert!(
+            !magnet_uri.contains("CREATOR_PASSKEY_SECRET"),
+            "leaked tracker passkey in magnet: {magnet_uri}"
+        );
+        assert!(
+            !magnet_uri.contains("CREATOR_WS_TOKEN"),
+            "leaked web-seed token in magnet: {magnet_uri}"
+        );
+        assert!(
+            !magnet_uri.contains("CREATOR_WS_AUTH"),
+            "leaked web-seed auth in magnet: {magnet_uri}"
+        );
+        assert!(magnet_uri.contains("pub.example"));
+        assert!(magnet_uri.contains("public%2Frelease.bin"));
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn decode_limits_match_deep_v2_file_tree_and_large_created_torrent() {
+        // 1. Deep v2 file tree (depth 70 <= MAX_PATH_DEPTH=100, > default DecodeLimits::max_depth=64).
+        let root = make_temp_dir("m20-deep-v2");
+        let mut dir = root.clone();
+        for _ in 0..69 {
+            dir.push("d");
+        }
+        must(std::fs::create_dir_all(&dir), "mkdir depth 70");
+        let leaf = dir.join("leaf.bin");
+        must(std::fs::write(&leaf, b"deep-v2-payload"), "write leaf");
+
+        let opts = CreateTorrentOptions {
+            version: TorrentVersion::V2,
+            piece_length: Some(MIN_PIECE_LENGTH),
+            source: Some("DEEP_TAG".to_owned()),
+            created_by: None,
+            ..CreateTorrentOptions::default()
+        };
+        let created = must(
+            create_torrent_from_path(&root, &opts),
+            "create deep v2 torrent",
+        );
+        assert_eq!(created.metainfo.source().as_deref(), Some("DEEP_TAG"));
+        assert_eq!(created.file_count, 1);
+
+        // 2. Large >32 MiB created torrent parses cleanly with creator_decode_limits.
+        let num_pieces = 1_700_000_usize;
+        let total_len = u64::try_from(num_pieces)
+            .unwrap_or(0)
+            .saturating_mul(u64::from(MIN_PIECE_LENGTH));
+        let validated = must(
+            ValidatedOptions::from_raw(&CreateTorrentOptions {
+                version: TorrentVersion::V1,
+                piece_length: Some(MIN_PIECE_LENGTH),
+                source: Some("LARGE_TAG".to_owned()),
+                created_by: None,
+                ..CreateTorrentOptions::default()
+            }),
+            "validate opts",
+        );
+        let files = vec![DiscoveredFile {
+            disk_path: leaf,
+            rel_components: vec![b"huge.bin".to_vec()],
+            length: total_len,
+            #[cfg(unix)]
+            dev_ino: (0, 0),
+        }];
+        let hashed = HashedPayload {
+            v1_pieces: vec![[0x22_u8; 20]; num_pieces],
+            v2_file_roots: Vec::new(),
+            piece_layers: BTreeMap::new(),
+        };
+        let big_bytes = must(
+            build_bencoded_torrent(
+                &validated,
+                true,
+                b"huge.bin",
+                MIN_PIECE_LENGTH,
+                &files,
+                hashed,
+            ),
+            "build huge torrent",
+        );
+        assert!(big_bytes.len() > bt_bencode::DecodeLimits::default().max_bytes);
+        let parsed = must(
+            parse_torrent_with_limits(&big_bytes, creator_decode_limits(big_bytes.len())),
+            "parse huge created torrent",
+        );
+        assert_eq!(parsed.source().as_deref(), Some("LARGE_TAG"));
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn toctou_symlink_and_file_replacement_rejected_on_open() {
+        let root = make_temp_dir("m20-toctou");
+        let target_path = root.join("target.bin");
+        let outside_path = root.join("outside_secret.txt");
+        must(
+            std::fs::write(&target_path, pattern_bytes(16_384, 7)),
+            "write target",
+        );
+        must(
+            std::fs::write(&outside_path, vec![b'X'; 16_384]),
+            "write outside",
+        );
+
+        let orig_meta = must(std::fs::symlink_metadata(&target_path), "stat target");
+        let discovered = discovered_file_from_meta(
+            target_path.clone(),
+            vec![b"target.bin".to_vec()],
+            &orig_meta,
+        );
+
+        // 1. Replacing discovered file with a different-length file fails.
+        must(
+            std::fs::write(&target_path, pattern_bytes(8_192, 9)),
+            "overwrite shorter",
+        );
+        assert!(open_discovered_regular_file(&discovered).is_err());
+
+        // 2. Replacing discovered file with a different-inode file of identical length fails on Unix.
+        #[cfg(unix)]
+        {
+            let replacement_path = root.join("target.new_inode.bin");
+            must(
+                std::fs::write(&replacement_path, pattern_bytes(16_384, 13)),
+                "write new inode",
+            );
+            must(
+                std::fs::rename(&replacement_path, &target_path),
+                "rename over target",
+            );
+            assert!(open_discovered_regular_file(&discovered).is_err());
+        }
+
+        // 3. Replacing discovered file with a directory fails.
+        must(std::fs::remove_file(&target_path), "rm target for dir");
+        must(std::fs::create_dir(&target_path), "mkdir in place");
+        assert!(open_discovered_regular_file(&discovered).is_err());
+        must(std::fs::remove_dir(&target_path), "rmdir");
+
+        // 4. Replacing discovered file with a symlink fails via O_NOFOLLOW / FILE_FLAG_OPEN_REPARSE_POINT.
+        #[cfg(unix)]
+        {
+            must(
+                std::os::unix::fs::symlink(&outside_path, &target_path),
+                "symlink target",
+            );
+            assert!(matches!(
+                open_discovered_regular_file(&discovered),
+                Err(CreateTorrentError::UnsupportedFileType(_))
+            ));
+            let _ = std::fs::remove_file(&target_path);
+        }
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_file(&outside_path, &target_path).is_ok() {
+                assert!(matches!(
+                    open_discovered_regular_file(&discovered),
+                    Err(CreateTorrentError::UnsupportedFileType(_))
+                ));
+                let _ = std::fs::remove_file(&target_path);
+            }
+        }
+
+        // 5. End-to-end mid-stream TOCTOU swap between file `a.bin` and `b.bin`.
+        let swap_dir = root.join("swap");
+        must(std::fs::create_dir_all(&swap_dir), "mkdir swap");
+        let a_path = swap_dir.join("a.bin");
+        let b_path = swap_dir.join("b.bin");
+        must(std::fs::write(&a_path, pattern_bytes(16_384, 1)), "write a");
+        must(std::fs::write(&b_path, pattern_bytes(16_384, 2)), "write b");
+
+        let swapped = AtomicBool::new(false);
+        let b_for_cb = b_path.clone();
+        let out_for_cb = outside_path.clone();
+        let cb = move |_prog: CreateTorrentProgress| {
+            if !swapped.swap(true, Ordering::SeqCst) {
+                let _ = std::fs::remove_file(&b_for_cb);
+                #[cfg(unix)]
+                {
+                    let _ = std::os::unix::fs::symlink(&out_for_cb, &b_for_cb);
+                }
+                #[cfg(windows)]
+                {
+                    if std::os::windows::fs::symlink_file(&out_for_cb, &b_for_cb).is_err() {
+                        // Fall back to length change when unprivileged symlink creation is disabled.
+                        let _ = std::fs::write(&b_for_cb, b"short");
+                    }
+                }
+            }
+        };
+        let opts = CreateTorrentOptions {
+            version: TorrentVersion::V2,
+            piece_length: Some(MIN_PIECE_LENGTH),
+            hash_threads: Some(1),
+            ..CreateTorrentOptions::default()
+        };
+        let res = create_torrent_from_path_with_hooks(&swap_dir, &opts, None, Some(&cb));
+        assert!(res.is_err(), "mid-stream file swap must be rejected");
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn v2_and_hybrid_reuse_single_persistent_worker_pool_across_multi_piece_files() {
+        let root = make_temp_dir("l5-persistent-pool");
+        let mut files = Vec::new();
+        for idx in 0_u8..5 {
+            let p = root.join(format!("multi_{idx}.bin"));
+            // 3 pieces each (40 KiB > 16 KiB piece_length) plus 1 single-piece file.
+            let len = if idx == 2 { 4_096 } else { 40_000 };
+            must(
+                std::fs::write(&p, pattern_bytes(len, idx.saturating_add(1))),
+                "write multi",
+            );
+            let meta = must(std::fs::symlink_metadata(&p), "stat multi");
+            files.push(discovered_file_from_meta(
+                p,
+                vec![format!("multi_{idx}.bin").into_bytes()],
+                &meta,
+            ));
+        }
+
+        let total_bytes: u64 = files.iter().map(|f| f.length).sum();
+        for &ver in &[TorrentVersion::V2, TorrentVersion::Hybrid] {
+            let progress_inline = HashProgressState {
+                pieces_hashed: AtomicU64::new(0),
+                bytes_hashed: AtomicU64::new(0),
+                total_pieces: 13,
+                total_bytes,
+                cb: None,
+            };
+            let mut inline_spawns = usize::MAX;
+            let inline = must(
+                hash_v2_or_hybrid_layout_tracked(
+                    ver,
+                    &files,
+                    MIN_PIECE_LENGTH,
+                    1,
+                    false,
+                    None,
+                    &progress_inline,
+                    Some(&mut inline_spawns),
+                ),
+                "inline hash",
+            );
+            assert_eq!(inline_spawns, 0);
+
+            let progress_par = HashProgressState {
+                pieces_hashed: AtomicU64::new(0),
+                bytes_hashed: AtomicU64::new(0),
+                total_pieces: 13,
+                total_bytes,
+                cb: None,
+            };
+            let mut par_spawns = 0_usize;
+            let parallel = must(
+                hash_v2_or_hybrid_layout_tracked(
+                    ver,
+                    &files,
+                    MIN_PIECE_LENGTH,
+                    3,
+                    false,
+                    None,
+                    &progress_par,
+                    Some(&mut par_spawns),
+                ),
+                "parallel hash",
+            );
+            // 4 multi-piece files must share ONE pool of 3 threads (not 4 * 3 = 12).
+            assert_eq!(par_spawns, 3);
+            assert_eq!(parallel.v1_pieces, inline.v1_pieces);
+            assert_eq!(parallel.v2_file_roots, inline.v2_file_roots);
+            assert_eq!(parallel.piece_layers, inline.piece_layers);
+        }
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }

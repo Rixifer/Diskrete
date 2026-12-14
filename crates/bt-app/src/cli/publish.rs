@@ -415,6 +415,10 @@ pub async fn execute_publish_cli(
         .flatten()
         .map(|u| bt_metainfo::redact_tracker_url_passkey(u))
         .collect();
+    let safe_magnet_uri = created
+        .magnet_uri
+        .as_deref()
+        .map(strip_passkeyed_magnet_params);
 
     let report = PublishCliReport {
         out_file: out_path.display().to_string(),
@@ -432,7 +436,7 @@ pub async fn execute_publish_cli(
         excluded_count: created.excluded_count,
         skipped_symlinks: created.skipped_symlinks,
         trackers: redacted_trackers,
-        magnet_uri: created.magnet_uri,
+        magnet_uri: safe_magnet_uri,
         warnings: created.warnings,
         seeded_torrent_id,
     };
@@ -474,6 +478,27 @@ pub async fn execute_publish_cli(
     })
 }
 
+fn strip_passkeyed_magnet_params(uri: &str) -> String {
+    match bt_metainfo::parse_magnet_uri(uri) {
+        Ok(parsed) => bt_metainfo::make_magnet_uri(&parsed),
+        Err(_) => uri.to_owned(),
+    }
+}
+
+#[cfg(any(windows, test))]
+fn normalize_windows_verbatim_path_str(raw: &str) -> PathBuf {
+    if let Some(prefix) = raw.get(..8)
+        && prefix.eq_ignore_ascii_case(r"\\?\UNC\")
+        && let Some(unc_tail) = raw.get(8..)
+    {
+        return PathBuf::from(format!(r"\\{unc_tail}"));
+    }
+    if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        return PathBuf::from(stripped);
+    }
+    PathBuf::from(raw)
+}
+
 fn normalize_publish_seed_path(raw: &std::path::Path) -> Result<PathBuf, AppError> {
     let canon = std::fs::canonicalize(raw).map_err(|e| {
         AppError::InvalidArgs(format!(
@@ -484,9 +509,39 @@ fn normalize_publish_seed_path(raw: &std::path::Path) -> Result<PathBuf, AppErro
     #[cfg(windows)]
     {
         let s = canon.to_string_lossy();
-        if let Some(stripped) = s.strip_prefix(r"\\?\") {
-            return Ok(PathBuf::from(stripped));
-        }
+        Ok(normalize_windows_verbatim_path_str(&s))
     }
+    #[cfg(not(windows))]
     Ok(canon)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{normalize_windows_verbatim_path_str, strip_passkeyed_magnet_params};
+
+    #[test]
+    fn windows_verbatim_unc_prefix_normalizes_without_corruption() {
+        assert_eq!(
+            normalize_windows_verbatim_path_str(r"\\?\UNC\fileserver\share\dir\file.bin"),
+            std::path::PathBuf::from(r"\\fileserver\share\dir\file.bin")
+        );
+        assert_eq!(
+            normalize_windows_verbatim_path_str(r"\\?\unc\fileserver\share\dir"),
+            std::path::PathBuf::from(r"\\fileserver\share\dir")
+        );
+        assert_eq!(
+            normalize_windows_verbatim_path_str(r"\\?\C:\Users\demo\file.bin"),
+            std::path::PathBuf::from(r"C:\Users\demo\file.bin")
+        );
+    }
+
+    #[test]
+    fn publish_magnet_helper_strips_passkeyed_tr_and_ws() {
+        let dirty = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&tr=https%3A%2F%2Fpriv.example%2Fannounce%3Fpasskey%3Dsupersecret123&tr=https%3A%2F%2Fpub.example%2Fannounce&ws=https%3A%2F%2Fcdn.example%2Ffile.bin%3Ftoken%3Dleak999&ws=https%3A%2F%2Fmirror.example%2Ffile.bin";
+        let cleaned = strip_passkeyed_magnet_params(dirty);
+        assert!(!cleaned.contains("supersecret123"), "cleaned={cleaned}");
+        assert!(!cleaned.contains("leak999"), "cleaned={cleaned}");
+        assert!(cleaned.contains("pub.example"), "cleaned={cleaned}");
+        assert!(cleaned.contains("mirror.example"), "cleaned={cleaned}");
+    }
 }

@@ -297,6 +297,29 @@ impl PartialPiece {
         self.finished_count = fin;
     }
 
+    fn set_block_state(&mut self, block_idx: usize, new_state: BlockState) {
+        let Some(blk) = self.blocks.get_mut(block_idx) else {
+            return;
+        };
+        let old_state = blk.state;
+        if old_state == new_state {
+            return;
+        }
+        match old_state {
+            BlockState::None => self.none_count = self.none_count.saturating_sub(1),
+            BlockState::Requested => self.requested_count = self.requested_count.saturating_sub(1),
+            BlockState::Writing => self.writing_count = self.writing_count.saturating_sub(1),
+            BlockState::Finished => self.finished_count = self.finished_count.saturating_sub(1),
+        }
+        match new_state {
+            BlockState::None => self.none_count = self.none_count.saturating_add(1),
+            BlockState::Requested => self.requested_count = self.requested_count.saturating_add(1),
+            BlockState::Writing => self.writing_count = self.writing_count.saturating_add(1),
+            BlockState::Finished => self.finished_count = self.finished_count.saturating_add(1),
+        }
+        blk.state = new_state;
+    }
+
     fn recompute_counts(&mut self) {
         let mut none = 0_u32;
         let mut req = 0_u32;
@@ -409,6 +432,8 @@ pub struct PiecePicker {
     active_extents: VecDeque<u64>,
     /// Availability-sorted priority buckets `[prio 1..=7]`, lazily rebuilt when `buckets_dirty`.
     buckets: [Vec<u32>; 8],
+    /// Count of stale (non-`Empty`, locked, or priority-changed) entries per bucket for geometric compaction.
+    bucket_stale: [usize; 8],
     /// Reverse index mapping `piece -> index inside buckets[prio]` (`u32::MAX` when absent).
     piece_bucket_pos: Vec<u32>,
     buckets_dirty: bool,
@@ -468,6 +493,7 @@ impl PiecePicker {
             header_pieces: HashSet::new(),
             active_extents: VecDeque::new(),
             buckets: Default::default(),
+            bucket_stale: [0; 8],
             piece_bucket_pos: Vec::new(),
             buckets_dirty: true,
             num_have: 0,
@@ -533,6 +559,7 @@ impl PiecePicker {
             header_pieces: HashSet::new(),
             active_extents: VecDeque::new(),
             buckets: Default::default(),
+            bucket_stale: [0; 8],
             piece_bucket_pos: Vec::new(),
             buckets_dirty: false,
             num_have: num_pieces,
@@ -773,6 +800,26 @@ impl PiecePicker {
     #[must_use]
     pub const fn is_seeding(&self) -> bool {
         self.num_flushed == self.num_pieces && self.partials.is_empty()
+    }
+
+    /// Returns the number of active partial pieces currently allocated in memory.
+    #[must_use]
+    pub const fn num_partials(&self) -> usize {
+        self.partials.len()
+    }
+
+    /// Returns the configured partial-piece buffer ceiling in bytes.
+    #[must_use]
+    pub const fn max_partial_bytes(&self) -> u64 {
+        self.config.max_partial_bytes
+    }
+
+    /// Returns the estimated total byte footprint of active partial pieces.
+    #[must_use]
+    pub fn partial_bytes(&self) -> u64 {
+        u64::try_from(self.partials.len())
+            .unwrap_or(0)
+            .saturating_mul(u64::from(self.piece_length))
     }
 
     /// Returns the sequential sweep-up cursor (lowest unacquired wanted piece, or `num_pieces`).
@@ -1250,10 +1297,12 @@ impl PiecePicker {
 
         if is_full_pad {
             self.retire_partial_for_piece(piece);
+            let mut retired_prio = 0_usize;
             if let Some(slot) = self.slots.get_mut(piece as usize) {
                 let was_have = slot.have_piece();
                 let was_flushed = slot.is_flushed();
                 let prio = slot.priority();
+                retired_prio = prio as usize;
                 slot.set_state(SlotState::Flushed);
                 if !was_have {
                     self.num_have = self.num_have.saturating_add(1);
@@ -1268,8 +1317,8 @@ impl PiecePicker {
                     self.num_flushed = self.num_flushed.saturating_add(1);
                 }
             }
-            self.buckets_dirty = true;
-            self.recompute_cursors();
+            self.retire_from_bucket_lazy(piece, retired_prio);
+            self.update_cursors_after_not_needed(piece);
             self.maybe_shed_seed_memory();
             return Ok(());
         }
@@ -1333,9 +1382,42 @@ impl PiecePicker {
             _ => {}
         }
 
-        self.buckets_dirty = true;
-        self.recompute_cursors();
+        if old_prio > 0 {
+            self.retire_from_bucket_lazy(piece, old_prio as usize);
+        }
+        if clamped > 0 {
+            self.ensure_piece_in_bucket(piece);
+        }
+        if !have {
+            if old_prio > 0 && clamped == 0 {
+                self.update_cursors_after_not_needed(piece);
+            } else if old_prio == 0 && clamped > 0 {
+                self.update_cursors_after_needed(piece);
+            }
+        }
         Ok(())
+    }
+
+    /// Bulk-sets priorities from a slice (`priorities[piece]`, clamped to `0..=7`), updating
+    /// all counters, buckets, and cursors in a single pass instead of per-piece rebuilds.
+    pub fn set_piece_priorities_bulk(&mut self, priorities: &[u8]) {
+        if self.num_pieces == 0 {
+            return;
+        }
+        self.wake_from_seed_mode();
+        let mut any_changed = false;
+        for (slot, &raw_prio) in self.slots.iter_mut().zip(priorities.iter()) {
+            let clamped = raw_prio.min(7);
+            if slot.priority() != clamped {
+                slot.set_priority(clamped);
+                any_changed = true;
+            }
+        }
+        if any_changed {
+            self.recompute_counters_from_slots();
+            self.buckets_dirty = true;
+            self.recompute_cursors();
+        }
     }
 
     /// Bulk-sets every piece's priority (`0..=7`), keeping all counters consistent across
@@ -1403,8 +1485,10 @@ impl PiecePicker {
                 if let Some(p_idx) = slot.partial_idx()
                     && let Some(partial) = self.partials.get_mut(p_idx)
                 {
-                    for (b_idx, blk) in partial.blocks.iter_mut().enumerate() {
-                        if blk.state == BlockState::Requested {
+                    for b_idx in 0..partial.blocks.len() {
+                        let was_requested = if let Some(blk) = partial.blocks.get_mut(b_idx)
+                            && blk.state == BlockState::Requested
+                        {
                             let block_u32 = u32::try_from(b_idx).unwrap_or(0);
                             for &peer_id in &blk.requesters {
                                 cancels.push((
@@ -1416,11 +1500,15 @@ impl PiecePicker {
                                 ));
                             }
                             blk.requesters.clear();
-                            blk.state = BlockState::None;
                             blk.requested_at_ms = 0;
+                            true
+                        } else {
+                            false
+                        };
+                        if was_requested {
+                            partial.set_block_state(b_idx, BlockState::None);
                         }
                     }
-                    partial.recompute_counts();
                     if partial.writing_count == 0
                         && partial.finished_count == 0
                         && partial.requested_count == 0
@@ -1430,6 +1518,7 @@ impl PiecePicker {
                         if let Some(s) = self.slots.get_mut(p as usize) {
                             s.set_state(SlotState::Empty);
                         }
+                        self.ensure_piece_in_bucket(p);
                     }
                 }
             }
@@ -1488,8 +1577,8 @@ impl PiecePicker {
             self.num_flushed = self.num_flushed.saturating_add(1);
         }
 
-        self.buckets_dirty = true;
-        self.recompute_cursors();
+        self.retire_from_bucket_lazy(piece, prio as usize);
+        self.update_cursors_after_not_needed(piece);
         self.maybe_shed_seed_memory();
         Ok(())
     }
@@ -1537,9 +1626,8 @@ impl PiecePicker {
         blk.requesters.clear();
         blk.contributor = Some(contributor_peer_id);
         if !matches!(blk.state, BlockState::Finished | BlockState::Writing) {
-            blk.state = BlockState::Writing;
+            partial.set_block_state(block as usize, BlockState::Writing);
         }
-        partial.recompute_counts();
         Ok(cancels)
     }
 
@@ -1605,8 +1693,7 @@ impl PiecePicker {
             if contributor_peer_id.is_some() {
                 blk.contributor = contributor_peer_id;
             }
-            blk.state = BlockState::Finished;
-            partial.recompute_counts();
+            partial.set_block_state(block as usize, BlockState::Finished);
             should_flush_now = slot.state() == SlotState::PassedHashNotFlushed
                 && partial.writing_count == 0
                 && partial.none_count == 0
@@ -1631,6 +1718,7 @@ impl PiecePicker {
         }
         self.wake_from_seed_mode();
         self.retire_partial_for_piece(piece);
+        let mut became_needed = false;
         if let Some(slot) = self.slots.get_mut(piece as usize) {
             let was_have = slot.have_piece();
             let was_flushed = slot.is_flushed();
@@ -1648,6 +1736,7 @@ impl PiecePicker {
                 if prio > 0 {
                     self.num_have_wanted = self.num_have_wanted.saturating_sub(1);
                     self.num_want_remaining = self.num_want_remaining.saturating_add(1);
+                    became_needed = true;
                 } else {
                     self.num_filtered = self.num_filtered.saturating_add(1);
                 }
@@ -1656,8 +1745,10 @@ impl PiecePicker {
                 self.num_flushed = self.num_flushed.saturating_sub(1);
             }
         }
-        self.buckets_dirty = true;
-        self.recompute_cursors();
+        self.ensure_piece_in_bucket(piece);
+        if became_needed {
+            self.update_cursors_after_needed(piece);
+        }
         Ok(())
     }
 
@@ -1687,11 +1778,11 @@ impl PiecePicker {
 
         if let Some(p_idx) = self.slots.get(piece as usize).and_then(|s| s.partial_idx())
             && let Some(partial) = self.partials.get_mut(p_idx)
-            && let Some(blk) = partial.blocks.get_mut(block as usize)
         {
-            blk.state = BlockState::None;
-            blk.requesters.clear();
-            partial.recompute_counts();
+            if let Some(blk) = partial.blocks.get_mut(block as usize) {
+                blk.requesters.clear();
+            }
+            partial.set_block_state(block as usize, BlockState::None);
         }
 
         if let Some(s) = self.slots.get_mut(piece as usize) {
@@ -1703,6 +1794,7 @@ impl PiecePicker {
             if prio > 0 {
                 self.num_have_wanted = self.num_have_wanted.saturating_sub(1);
                 self.num_want_remaining = self.num_want_remaining.saturating_add(1);
+                self.update_cursors_after_needed(piece);
             } else {
                 self.num_filtered = self.num_filtered.saturating_add(1);
             }
@@ -1710,8 +1802,7 @@ impl PiecePicker {
         if was_flushed {
             self.num_flushed = self.num_flushed.saturating_sub(1);
         }
-        self.buckets_dirty = true;
-        self.recompute_cursors();
+        self.retire_from_bucket_lazy(piece, prio as usize);
         Ok(())
     }
 
@@ -1726,10 +1817,12 @@ impl PiecePicker {
         }
         if reset_all_blocks {
             self.we_dont_have(piece)?;
-        } else if let Some(s) = self.slots.get_mut(piece as usize) {
-            s.set_locked(false);
+        } else {
+            if let Some(s) = self.slots.get_mut(piece as usize) {
+                s.set_locked(false);
+            }
+            self.ensure_piece_in_bucket(piece);
         }
-        self.buckets_dirty = true;
         Ok(())
     }
 
@@ -1776,13 +1869,12 @@ impl PiecePicker {
                 if let Some(blk) = partial.blocks.get_mut(b as usize)
                     && !blk.is_pad
                 {
-                    blk.state = BlockState::None;
                     blk.requesters.clear();
                     blk.contributor = None;
                     blk.requested_at_ms = 0;
+                    partial.set_block_state(b as usize, BlockState::None);
                 }
             }
-            partial.recompute_counts();
         }
 
         if let Some(s) = self.slots.get_mut(piece as usize) {
@@ -1794,6 +1886,7 @@ impl PiecePicker {
             if prio > 0 {
                 self.num_have_wanted = self.num_have_wanted.saturating_sub(1);
                 self.num_want_remaining = self.num_want_remaining.saturating_add(1);
+                self.update_cursors_after_needed(piece);
             } else {
                 self.num_filtered = self.num_filtered.saturating_add(1);
             }
@@ -1801,8 +1894,7 @@ impl PiecePicker {
         if was_flushed {
             self.num_flushed = self.num_flushed.saturating_sub(1);
         }
-        self.buckets_dirty = true;
-        self.recompute_cursors();
+        self.retire_from_bucket_lazy(piece, prio as usize);
         Ok(())
     }
 
@@ -1824,10 +1916,9 @@ impl PiecePicker {
         {
             blk.requesters.retain(|p| *p != peer_id);
             if blk.requesters.is_empty() {
-                blk.state = BlockState::None;
                 blk.requested_at_ms = 0;
+                partial.set_block_state(block as usize, BlockState::None);
             }
-            partial.recompute_counts();
             if partial.writing_count == 0
                 && partial.finished_count == 0
                 && partial.requested_count == 0
@@ -1841,6 +1932,7 @@ impl PiecePicker {
             if let Some(s) = self.slots.get_mut(piece as usize) {
                 s.set_state(SlotState::Empty);
             }
+            self.ensure_piece_in_bucket(piece);
         }
     }
 
@@ -1851,15 +1943,15 @@ impl PiecePicker {
         }
         let mut to_retire = Vec::new();
         for partial in &mut self.partials {
-            let mut changed = false;
+            let mut freed = 0_u32;
             for blk in &mut partial.blocks {
                 if blk.state == BlockState::Requested && blk.requesters.contains(&peer_id) {
                     blk.requesters.retain(|p| *p != peer_id);
                     if blk.requesters.is_empty() {
                         blk.state = BlockState::None;
                         blk.requested_at_ms = 0;
+                        freed = freed.saturating_add(1);
                     }
-                    changed = true;
                 }
             }
             if partial.parole_peer == Some(peer_id)
@@ -1868,8 +1960,9 @@ impl PiecePicker {
             {
                 partial.parole_peer = None;
             }
-            if changed {
-                partial.recompute_counts();
+            if freed > 0 {
+                partial.requested_count = partial.requested_count.saturating_sub(freed);
+                partial.none_count = partial.none_count.saturating_add(freed);
                 if partial.writing_count == 0
                     && partial.finished_count == 0
                     && partial.requested_count == 0
@@ -1887,6 +1980,7 @@ impl PiecePicker {
             if let Some(s) = self.slots.get_mut(piece as usize) {
                 s.set_state(SlotState::Empty);
             }
+            self.ensure_piece_in_bucket(piece);
         }
     }
 
@@ -2150,12 +2244,13 @@ impl PiecePicker {
                     blk.state = BlockState::Requested;
                     blk.requesters.push(ctx.peer_id);
                     blk.requested_at_ms = ctx.now_ms;
+                    partial.none_count = partial.none_count.saturating_sub(1);
+                    partial.requested_count = partial.requested_count.saturating_add(1);
                     if let Ok(b_u32) = u32::try_from(b_idx) {
                         picked_indices.push(b_u32);
                     }
                 }
             }
-            partial.recompute_counts();
         }
 
         for b in picked_indices {
@@ -2513,7 +2608,134 @@ impl PiecePicker {
                 }
             }
         }
+        self.bucket_stale = [0; 8];
         self.buckets_dirty = false;
+    }
+
+    fn retire_from_bucket_lazy(&mut self, piece: u32, prio: usize) {
+        if self.buckets_dirty || prio == 0 {
+            return;
+        }
+        let Some(pos_slot) = self.piece_bucket_pos.get_mut(piece as usize) else {
+            return;
+        };
+        if *pos_slot == u32::MAX {
+            return;
+        }
+        *pos_slot = u32::MAX;
+        if let Some(stale) = self.bucket_stale.get_mut(prio) {
+            *stale = stale.saturating_add(1);
+            let bucket_len = self.buckets.get(prio).map_or(0, Vec::len);
+            if bucket_len >= 64 && stale.saturating_mul(2) >= bucket_len {
+                self.compact_bucket(prio);
+            }
+        }
+    }
+
+    fn compact_bucket(&mut self, prio: usize) {
+        let Some(bucket_ref) = self.buckets.get_mut(prio) else {
+            return;
+        };
+        let mut bucket = std::mem::take(bucket_ref);
+        let slots = &self.slots;
+        let piece_bucket_pos = &mut self.piece_bucket_pos;
+        bucket.retain(|&p| {
+            let keep = slots.get(p as usize).is_some_and(|s| {
+                s.state() == SlotState::Empty && !s.is_locked() && usize::from(s.priority()) == prio
+            });
+            if !keep && let Some(pos_slot) = piece_bucket_pos.get_mut(p as usize) {
+                *pos_slot = u32::MAX;
+            }
+            keep
+        });
+        for (pos, &p) in bucket.iter().enumerate() {
+            if let (Some(pos_slot), Ok(pos_u32)) =
+                (piece_bucket_pos.get_mut(p as usize), u32::try_from(pos))
+            {
+                *pos_slot = pos_u32;
+            }
+        }
+        if let Some(dst) = self.buckets.get_mut(prio) {
+            *dst = bucket;
+        }
+        if let Some(stale) = self.bucket_stale.get_mut(prio) {
+            *stale = 0;
+        }
+    }
+
+    fn ensure_piece_in_bucket(&mut self, piece: u32) {
+        if self.buckets_dirty || self.seed_mode {
+            return;
+        }
+        let Some(slot) = self.slots.get(piece as usize).copied() else {
+            return;
+        };
+        let prio = slot.priority() as usize;
+        if prio == 0 || slot.state() != SlotState::Empty || slot.is_locked() {
+            return;
+        }
+        if self.piece_bucket_pos.get(piece as usize).copied() != Some(u32::MAX) {
+            return;
+        }
+        let cnt = slot.peer_count();
+        let slots = &self.slots;
+        let Some(bucket) = self.buckets.get_mut(prio) else {
+            return;
+        };
+        let insert_pos =
+            bucket.partition_point(|&q| slots.get(q as usize).map_or(0, |s| s.peer_count()) <= cnt);
+        bucket.insert(insert_pos, piece);
+        for pos in insert_pos..bucket.len() {
+            if let (Some(&p), Ok(pos_u32)) = (bucket.get(pos), u32::try_from(pos))
+                && let Some(dst) = self.piece_bucket_pos.get_mut(p as usize)
+            {
+                *dst = pos_u32;
+            }
+        }
+    }
+
+    fn update_cursors_after_not_needed(&mut self, piece: u32) {
+        if self.seed_mode {
+            return;
+        }
+        if piece == self.cursor {
+            let mut next = piece.saturating_add(1);
+            while let Some(slot) = self.slots.get(next as usize) {
+                if !slot.have_piece() && slot.priority() > 0 {
+                    break;
+                }
+                next = next.saturating_add(1);
+            }
+            self.cursor = next.min(self.num_pieces);
+        }
+        if piece.saturating_add(1) == self.reverse_cursor {
+            let mut rev = piece;
+            while rev > 0 {
+                let idx = rev.saturating_sub(1);
+                if self
+                    .slots
+                    .get(idx as usize)
+                    .is_some_and(|s| !s.have_piece() && s.priority() > 0)
+                {
+                    break;
+                }
+                rev = idx;
+            }
+            self.reverse_cursor = rev;
+        }
+    }
+
+    fn update_cursors_after_needed(&mut self, piece: u32) {
+        if self.seed_mode {
+            return;
+        }
+        if piece < self.cursor {
+            self.cursor = piece;
+        }
+        let next = piece.saturating_add(1);
+        if next > self.reverse_cursor {
+            self.reverse_cursor = next;
+        }
     }
 
     fn record_extent_for_piece(&mut self, piece: u32) {
@@ -2620,6 +2842,7 @@ impl PiecePicker {
                 }
             }
         }
+        self.bucket_stale = [0; 8];
         self.buckets_dirty = false;
         self.num_have = self.num_pieces;
         self.num_flushed = self.num_pieces;
@@ -2868,5 +3091,91 @@ impl PiecePicker {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod h3_tests {
+    use super::*;
+    use bt_sim::SimRng;
+
+    #[test]
+    fn incremental_buckets_and_cursors_stay_clean_across_completions_and_priority_edits() {
+        let piece_len = 64 * 1024;
+        let num_pieces = 128_u32;
+        let total = u64::from(piece_len).saturating_mul(u64::from(num_pieces));
+        let mut picker = PiecePicker::new(total, piece_len, PickerConfig::default())
+            .unwrap_or_else(|e| panic!("picker init failed: {e}"));
+        let mut rng = SimRng::from_seed(0x4833);
+        picker.inc_refcount_all();
+
+        let has_all = |_: u32| true;
+        let ctx = PickPeerContext {
+            peer_id: 1,
+            has_piece: &has_all,
+            on_parole: false,
+            prefer_contiguous_blocks: 0,
+            align_expanded_pieces: false,
+            is_reverse: false,
+            allow_endgame: false,
+            now_ms: 1_000,
+            preempt_window_ms: 0,
+            peer_ewma_block_ms: None,
+            suggested_pieces: &[],
+        };
+        let first_pick = picker.pick_pieces(&ctx, 4, &mut rng);
+        assert_eq!(first_pick.len(), 4);
+        assert!(!picker.buckets_dirty);
+
+        // Complete 80 pieces in sequence; buckets must stay clean (compacted lazily, never dirty).
+        for p in 0_u32..80 {
+            picker
+                .piece_passed(p)
+                .unwrap_or_else(|e| panic!("piece_passed({p}): {e}"));
+            assert!(
+                !picker.buckets_dirty,
+                "piece_passed({p}) must not force buckets_dirty full rebuild"
+            );
+        }
+        picker
+            .check_invariant()
+            .unwrap_or_else(|e| panic!("invariant failed after piece_passed: {e}"));
+        assert_eq!(picker.cursor(), 80);
+
+        // Single priority edits preserve incremental buckets and cursors.
+        picker
+            .set_piece_priority(80, 0)
+            .unwrap_or_else(|e| panic!("set_piece_priority(80, 0): {e}"));
+        assert!(!picker.buckets_dirty);
+        assert_eq!(picker.cursor(), 81);
+        picker
+            .set_piece_priority(80, 6)
+            .unwrap_or_else(|e| panic!("set_piece_priority(80, 6): {e}"));
+        assert!(!picker.buckets_dirty);
+        assert_eq!(picker.cursor(), 80);
+        picker
+            .check_invariant()
+            .unwrap_or_else(|e| panic!("invariant failed after priority toggle: {e}"));
+
+        // O(1) PartialPiece counts across write/finish/abort transitions.
+        let p2 = picker.pick_pieces(&ctx, 4, &mut rng);
+        assert_eq!(p2.len(), 4);
+        let blk = p2.first().copied().unwrap_or_else(|| panic!("no block"));
+        let _ = picker.mark_as_writing(blk.piece, blk.block, 1);
+        let _ = picker.mark_as_finished(blk.piece, blk.block, Some(1));
+        picker
+            .check_invariant()
+            .unwrap_or_else(|e| panic!("invariant failed after mark_as_writing/finished: {e}"));
+
+        // Bulk priority setter updates all pieces cleanly in one pass.
+        let mut bulk = vec![4_u8; num_pieces as usize];
+        if let Some(slot) = bulk.get_mut(80) {
+            *slot = 0;
+        }
+        picker.set_piece_priorities_bulk(&bulk);
+        assert_eq!(picker.cursor(), 81);
+        picker
+            .check_invariant()
+            .unwrap_or_else(|e| panic!("invariant failed after bulk priority update: {e}"));
     }
 }

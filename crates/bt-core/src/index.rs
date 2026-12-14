@@ -31,7 +31,7 @@ pub struct TorrentIndexEntry {
 
 /// Multi-index lookup table supporting $O(1)$ lookup by `TorrentId`, v1 `InfoHashV1`,
 /// v2 `InfoHashV2`, truncated v2 `InfoHashV1`, and MSE `SHA1("req2" || SKEY)`.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct TorrentIndex {
     next_generation: u64,
     by_id: HashMap<TorrentId, TorrentIndexEntry>,
@@ -39,6 +39,12 @@ pub struct TorrentIndex {
     by_v2: HashMap<InfoHashV2, TorrentId>,
     by_v2_trunc: HashMap<InfoHashV1, TorrentId>,
     by_mse_req2: HashMap<[u8; 20], TorrentId>,
+}
+
+impl Default for TorrentIndex {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl TorrentIndex {
@@ -209,11 +215,14 @@ impl TorrentIndex {
             .filter(|entry| entry.inbound_accept_enabled)
     }
 
-    /// $O(1)$ lookup by MSE `SHA1("req2" || SKEY)` hash.
+    /// $O(1)$ lookup by MSE `SHA1("req2" || SKEY)` hash for active torrents accepting inbound
+    /// handshakes (paused torrents return `None`).
     #[must_use]
     pub fn get_by_mse_req2(&self, req2: &[u8; 20]) -> Option<&TorrentIndexEntry> {
         let id = self.by_mse_req2.get(req2)?;
-        self.by_id.get(id)
+        self.by_id
+            .get(id)
+            .filter(|entry| entry.inbound_accept_enabled)
     }
 
     /// $O(1)$ lookup returning the handshake [`InfoHashV1`] (`v1` or truncated `v2`)
@@ -258,5 +267,36 @@ impl TorrentIndex {
     /// Iterates over all active entries.
     pub fn entries(&self) -> impl Iterator<Item = &TorrentIndexEntry> {
         self.by_id.values()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bt_metainfo::{InfoHashSet, InfoHashV1, TorrentId};
+    use bt_wire::mse_req2_hash;
+
+    use super::TorrentIndex;
+
+    #[test]
+    fn default_starts_generation_at_one_and_mse_req2_filters_paused_torrents() {
+        let mut idx = TorrentIndex::default();
+        let v1 = InfoHashV1([0x42_u8; 20]);
+        let hashes = InfoHashSet::V1(v1);
+        let entry = idx
+            .insert(TorrentId(1), hashes, 4)
+            .unwrap_or_else(|e| panic!("insert failed: {e}"));
+        assert_eq!(
+            entry.generation, 1,
+            "TorrentIndex::default() must start generation at 1"
+        );
+
+        let req2 = mse_req2_hash(&v1);
+        assert!(idx.get_by_mse_req2(&req2).is_some());
+
+        idx.set_inbound_accept_enabled(TorrentId(1), false);
+        assert!(
+            idx.get_by_mse_req2(&req2).is_none(),
+            "get_by_mse_req2 must ignore torrents with inbound_accept_enabled = false"
+        );
     }
 }

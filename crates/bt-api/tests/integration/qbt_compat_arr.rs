@@ -1159,3 +1159,472 @@ async fn qbt_compat_full_arr_workflow_passkey_redaction_and_zero_privilege_escap
     session.shutdown().await;
     let _ = std::fs::remove_dir_all(tmp_dir);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m5_m6_m18_qbt_categories_persistence_rollback_and_multi_add_atomicity() {
+    use bt_state::StateStore as _;
+
+    struct ToggleQbtFailMetaStore {
+        inner: EphemeralStateStore,
+        fail_save_meta: std::sync::atomic::AtomicBool,
+    }
+
+    impl bt_state::StateStore for ToggleQbtFailMetaStore {
+        fn is_ephemeral(&self) -> bool {
+            self.inner.is_ephemeral()
+        }
+        fn save_torrent(
+            &self,
+            record: &bt_state::TorrentResumeRecord,
+        ) -> bt_sim::BoxFuture<'_, Result<(), bt_state::StateError>> {
+            self.inner.save_torrent(record)
+        }
+        fn load_all_torrents(
+            &self,
+        ) -> bt_sim::BoxFuture<'_, Result<Vec<bt_state::TorrentResumeRecord>, bt_state::StateError>>
+        {
+            self.inner.load_all_torrents()
+        }
+        fn remove_torrent(
+            &self,
+            id: bt_metainfo::TorrentId,
+        ) -> bt_sim::BoxFuture<'_, Result<(), bt_state::StateError>> {
+            self.inner.remove_torrent(id)
+        }
+        fn checkpoint_flush(&self) -> bt_sim::BoxFuture<'_, Result<(), bt_state::StateError>> {
+            self.inner.checkpoint_flush()
+        }
+        fn store_secret<'a>(
+            &'a self,
+            key: &'a str,
+            secret: &'a [u8],
+        ) -> bt_sim::BoxFuture<'a, Result<(), bt_state::StateError>> {
+            self.inner.store_secret(key, secret)
+        }
+        fn load_secret<'a>(
+            &'a self,
+            key: &'a str,
+        ) -> bt_sim::BoxFuture<'a, Result<Option<Vec<u8>>, bt_state::StateError>> {
+            self.inner.load_secret(key)
+        }
+        fn save_meta<'a>(
+            &'a self,
+            key: &'a str,
+            value: &'a [u8],
+        ) -> bt_sim::BoxFuture<'a, Result<(), bt_state::StateError>> {
+            if self
+                .fail_save_meta
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Box::pin(async {
+                    Err(bt_state::StateError::DbError(
+                        "injected qbt save_meta failure".to_owned(),
+                    ))
+                });
+            }
+            self.inner.save_meta(key, value)
+        }
+        fn load_meta<'a>(
+            &'a self,
+            key: &'a str,
+        ) -> bt_sim::BoxFuture<'a, Result<Option<Vec<u8>>, bt_state::StateError>> {
+            self.inner.load_meta(key)
+        }
+    }
+
+    let clock = Arc::new(SimClock::new());
+    let harness = SimNetHarness::new(0x0518_0001);
+    let iface_ip = IpAddr::V4(Ipv4Addr::new(10, 88, 0, 2));
+    harness.add_interface("wg0", vec![iface_ip]);
+    let transport = Arc::new(harness.transport(
+        CompartmentPolicy::VpnInterface {
+            if_name: "wg0".to_owned(),
+            address_family: bt_net::AddressFamilyPolicy::Ipv4Only,
+            strict_kill_switch: true,
+            suppress_v6_if_v4_only: true,
+            dns_policy: DnsPolicy::ProxyRemoteOnly,
+        },
+        "wg0",
+        empty_tls(),
+    ));
+    let mut sim_disk = SimDisk::new(SimDiskConfig::default(), 0x0518_0002);
+    sim_disk.set_mounted("/approved", true);
+    let disk = Arc::new(BtDiskEngine::with_backend(
+        DiskConfig {
+            probe_io_uring: false,
+            io_threads: 1,
+            hash_threads: 1,
+            ..DiskConfig::default()
+        },
+        Arc::new(SimStorageBackend::new(sim_disk)),
+        Arc::clone(&clock) as Arc<dyn Clock>,
+    ));
+    let state = Arc::new(ToggleQbtFailMetaStore {
+        inner: EphemeralStateStore::new_locked(),
+        fail_save_meta: std::sync::atomic::AtomicBool::new(false),
+    });
+    let mut opts = SessionOptions::new(SessionConfig::default(), empty_tls());
+    opts.enable_tcp_listener = false;
+    opts.enable_utp = false;
+    opts.enable_dht = false;
+    let session = must(
+        SessionSupervisor::start(
+            opts,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            transport,
+            disk,
+            Arc::clone(&state) as Arc<dyn bt_core::StateStore>,
+        )
+        .await,
+        "session start",
+    );
+
+    let (tmp_dir, ipc) = make_temp_ipc("qbt_m5_m6_m18");
+    let auth = Arc::new(AuthStore::new(
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        RateLimitConfig::default(),
+    ));
+    let server = must(
+        ControlPlaneServer::start(
+            session.clone(),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            auth,
+            ControlServerConfig {
+                local_ipc: ipc.clone(),
+                security: SecurityConfig {
+                    enable_qbt_compat: true,
+                    approved_save_roots: vec![PathBuf::from("/approved")],
+                    ..SecurityConfig::default()
+                },
+                lan_https: None,
+                lan_listener_override: None,
+                snapshot_tick_ms: 50,
+            },
+        )
+        .await,
+        "server start",
+    );
+    let client = ControlClient::for_local_ipc(ipc);
+
+    // 1. M5: createCategory + editCategory persist "automation_categories".
+    assert_eq!(
+        must(
+            client
+                .raw_request(
+                    "POST",
+                    "/api/v2/torrents/createCategory",
+                    &[("Content-Type", "application/x-www-form-urlencoded")],
+                    Some(b"category=radarr&savePath=%2Fapproved%2Fradarr"),
+                )
+                .await,
+            "createCategory"
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        must(
+            client
+                .raw_request(
+                    "POST",
+                    "/api/v2/torrents/editCategory",
+                    &[("Content-Type", "application/x-www-form-urlencoded")],
+                    Some(b"category=radarr&savePath=%2Fapproved%2Fradarr2"),
+                )
+                .await,
+            "editCategory"
+        )
+        .status,
+        200
+    );
+    let cats: Vec<bt_core::CategoryConfig> = must(
+        serde_json::from_slice(&must(
+            must(state.load_meta("automation_categories").await, "load cats").ok_or("missing cats"),
+            "cats bytes",
+        )),
+        "parse cats",
+    );
+    assert_eq!(cats.len(), 1);
+    assert_eq!(
+        cats.first().map(|c| c.save_path.as_str()),
+        Some("/approved/radarr2")
+    );
+
+    // 2. M6: Failing save_meta returns 500 and rolls back create/edit/removeCategories in memory.
+    state
+        .fail_save_meta
+        .store(true, std::sync::atomic::Ordering::Release);
+    assert_eq!(
+        must(
+            client
+                .raw_request(
+                    "POST",
+                    "/api/v2/torrents/createCategory",
+                    &[("Content-Type", "application/x-www-form-urlencoded")],
+                    Some(b"category=sonarr&savePath=%2Fapproved%2Fsonarr"),
+                )
+                .await,
+            "fail createCategory"
+        )
+        .status,
+        500
+    );
+    assert_eq!(server.runtime().automation().list_categories().len(), 1);
+
+    assert_eq!(
+        must(
+            client
+                .raw_request(
+                    "POST",
+                    "/api/v2/torrents/editCategory",
+                    &[("Content-Type", "application/x-www-form-urlencoded")],
+                    Some(b"category=radarr&savePath=%2Fapproved%2Fradarr_bad"),
+                )
+                .await,
+            "fail editCategory"
+        )
+        .status,
+        500
+    );
+    assert_eq!(
+        server
+            .runtime()
+            .automation()
+            .list_categories()
+            .first()
+            .map(|c| c.save_path.as_str()),
+        Some("/approved/radarr2")
+    );
+
+    assert_eq!(
+        must(
+            client
+                .raw_request(
+                    "POST",
+                    "/api/v2/torrents/removeCategories",
+                    &[("Content-Type", "application/x-www-form-urlencoded")],
+                    Some(b"categories=radarr"),
+                )
+                .await,
+            "fail removeCategories"
+        )
+        .status,
+        500
+    );
+    assert_eq!(server.runtime().automation().list_categories().len(), 1);
+
+    // 3. M18: Partial failure in /api/v2/torrents/add (1 valid torrent + 1 invalid torrent)
+    //    must reject cleanly and leave ZERO orphaned torrents in session!
+    state
+        .fail_save_meta
+        .store(false, std::sync::atomic::Ordering::Release);
+    let (valid_torrent, _) =
+        build_v1_torrent_with_tracker("ValidPack.mkv", 0x77, "https://trk.example/announce");
+    let boundary = "----qbtM18Boundary";
+    let mut mp_body = Vec::new();
+    mp_body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"savepath\"\r\n\r\n/approved\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"paused\"\r\n\r\ntrue\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"torrents\"; filename=\"a.torrent\"\r\nContent-Type: application/x-bittorrent\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    mp_body.extend_from_slice(&valid_torrent);
+    mp_body.extend_from_slice(
+        format!(
+            "\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"torrents\"; filename=\"bad.torrent\"\r\nContent-Type: application/x-bittorrent\r\n\r\nnot-a-valid-bencode-torrent\r\n--{boundary}--\r\n"
+        )
+        .as_bytes(),
+    );
+    let ct_hdr = format!("multipart/form-data; boundary={boundary}");
+    let add_resp = must(
+        client
+            .raw_request(
+                "POST",
+                "/api/v2/torrents/add",
+                &[("Content-Type", ct_hdr.as_str())],
+                Some(&mp_body),
+            )
+            .await,
+        "partial multi-add",
+    );
+    assert_eq!(add_resp.status, 400);
+    assert!(
+        session.list_torrents().await.is_empty(),
+        "failed multi-add must leave zero orphaned torrents in session"
+    );
+
+    server.shutdown().await;
+    session.shutdown().await;
+    let _ = std::fs::remove_dir_all(tmp_dir);
+}
+
+#[tokio::test]
+async fn l8_qbt_info_pure_v2_magnet_uri_and_bulk_tracker_lookup() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use bt_metainfo::{
+        CreateTorrentOptions, TorrentVersion, create_torrent_from_path, parse_magnet_uri,
+    };
+
+    let (tmp_dir, ipc) = make_temp_ipc("l8-v2-info");
+    let src_dir = tmp_dir.join("src");
+    must(std::fs::create_dir_all(&src_dir), "mkdir src");
+    must(
+        std::fs::write(src_dir.join("pure-v2.bin"), vec![0x5A_u8; 32_768]),
+        "write pure-v2",
+    );
+    must(
+        std::fs::write(src_dir.join("hybrid.bin"), vec![0x6B_u8; 32_768]),
+        "write hybrid",
+    );
+
+    let v2_created = must(
+        create_torrent_from_path(
+            &src_dir.join("pure-v2.bin"),
+            &CreateTorrentOptions {
+                version: TorrentVersion::V2,
+                piece_length: Some(16_384),
+                tracker_tiers: vec![vec![
+                    "https://priv.example/announce?passkey=secretv2key999".to_owned(),
+                ]],
+                hash_threads: Some(1),
+                ..CreateTorrentOptions::default()
+            },
+        ),
+        "create v2 torrent",
+    );
+    let hy_created = must(
+        create_torrent_from_path(
+            &src_dir.join("hybrid.bin"),
+            &CreateTorrentOptions {
+                version: TorrentVersion::Hybrid,
+                piece_length: Some(16_384),
+                tracker_tiers: vec![vec!["https://hy.example/announce".to_owned()]],
+                hash_threads: Some(1),
+                ..CreateTorrentOptions::default()
+            },
+        ),
+        "create hybrid torrent",
+    );
+    let (v1_bytes, _) =
+        build_v1_torrent_with_tracker("pure-v1.bin", 0x7C, "https://v1.example/announce");
+
+    let clock = Arc::new(SimClock::new());
+    let harness = SimNetHarness::new(0x0008_0001);
+    let ip = IpAddr::V4(Ipv4Addr::new(10, 99, 0, 88));
+    let session = spawn_sim_session(&harness, &clock, "wg0", ip, 0x0008_0002).await;
+    let auth = Arc::new(AuthStore::new(
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        RateLimitConfig::default(),
+    ));
+
+    let server = must(
+        ControlPlaneServer::start(
+            session.clone(),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            auth,
+            ControlServerConfig {
+                local_ipc: ipc.clone(),
+                security: SecurityConfig {
+                    enable_qbt_compat: true,
+                    approved_save_roots: vec![PathBuf::from("/approved")],
+                    ..SecurityConfig::default()
+                },
+                lan_https: None,
+                lan_listener_override: None,
+                snapshot_tick_ms: 50,
+            },
+        )
+        .await,
+        "server start",
+    );
+
+    let client = ControlClient::for_local_ipc(ipc);
+    for (idx, bytes) in [
+        (1_u64, v2_created.torrent_bytes),
+        (2_u64, hy_created.torrent_bytes),
+        (3_u64, v1_bytes),
+    ] {
+        let req = AddTorrentRequest {
+            id: Some(idx),
+            torrent_base64: Some(STANDARD.encode(&bytes)),
+            save_path: "/approved".to_owned(),
+            paused: Some(true),
+            ..AddTorrentRequest::default()
+        };
+        let _ = must(client.add_torrent(&req).await, "add torrent");
+    }
+
+    let info_resp = must(
+        client
+            .raw_request("GET", "/api/v2/torrents/info", &[], None)
+            .await,
+        "GET /api/v2/torrents/info",
+    );
+    assert_eq!(info_resp.status, 200);
+    let list: Vec<serde_json::Value> = must(info_resp.json(), "parse info list");
+    assert_eq!(list.len(), 3);
+
+    let v2_entry = list
+        .iter()
+        .find(|e| e.get("name").and_then(serde_json::Value::as_str) == Some("pure-v2.bin"))
+        .unwrap_or_else(|| panic!("missing pure-v2.bin in {list:?}"));
+    let v2_magnet = v2_entry
+        .get("magnet_uri")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    assert!(
+        v2_magnet.starts_with("magnet:?xt=urn:btmh:1220") && !v2_magnet.contains("urn:btih:"),
+        "pure-v2 magnet_uri must emit urn:btmh:1220 without urn:btih:, got: {v2_magnet}"
+    );
+    assert!(
+        parse_magnet_uri(v2_magnet).is_ok(),
+        "pure-v2 magnet_uri must parse cleanly: {v2_magnet}"
+    );
+    assert_eq!(
+        v2_entry
+            .get("trackers_count")
+            .and_then(serde_json::Value::as_u64),
+        Some(1)
+    );
+    let v2_trk = v2_entry
+        .get("tracker")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    assert!(
+        !v2_trk.contains("secretv2key999"),
+        "tracker URL in /info must redact passkey: {v2_trk}"
+    );
+
+    let hy_entry = list
+        .iter()
+        .find(|e| e.get("name").and_then(serde_json::Value::as_str) == Some("hybrid.bin"))
+        .unwrap_or_else(|| panic!("missing hybrid.bin"));
+    let hy_magnet = hy_entry
+        .get("magnet_uri")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    assert!(
+        hy_magnet.contains("urn:btih:") && hy_magnet.contains("urn:btmh:1220"),
+        "hybrid magnet_uri must include both v1 and v2 xts: {hy_magnet}"
+    );
+
+    let v1_entry = list
+        .iter()
+        .find(|e| e.get("name").and_then(serde_json::Value::as_str) == Some("pure-v1.bin"))
+        .unwrap_or_else(|| panic!("missing pure-v1.bin"));
+    let v1_magnet = v1_entry
+        .get("magnet_uri")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    assert!(
+        v1_magnet.starts_with("magnet:?xt=urn:btih:") && !v1_magnet.contains("urn:btmh:"),
+        "pure-v1 magnet_uri must only emit urn:btih:, got: {v1_magnet}"
+    );
+
+    server.shutdown().await;
+    session.shutdown().await;
+    let _ = std::fs::remove_dir_all(tmp_dir);
+}

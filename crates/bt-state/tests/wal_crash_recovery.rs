@@ -358,3 +358,169 @@ async fn aborted_process_wal_crash_recovery_preserves_all_state() {
         assert_eq!(reopened.load_secret(k).await, Ok(Some(expected_val)));
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn racing_save_torrent_vs_remove_torrent_never_resurrects_deleted_torrent() {
+    let Ok(dir) = TempTestDir::new("race_remove") else {
+        panic!("temp dir");
+    };
+    let db_path = dir.path().join("state.db");
+    let save_dir = dir.path().join("downloads");
+    if let Err(e) = std::fs::create_dir_all(&save_dir) {
+        panic!("create save_dir: {e}");
+    }
+    let save_str = save_dir.to_string_lossy().into_owned();
+
+    let store = std::sync::Arc::new(
+        SqliteStateStore::open(StateStoreConfig::new(&db_path))
+            .unwrap_or_else(|e| panic!("open store: {e}")),
+    );
+
+    for round in 0..25_u64 {
+        let target_id = TorrentId(10_000_u64.saturating_add(round));
+        let sibling_id = TorrentId(20_000_u64.saturating_add(round));
+        let target_rec = prng_record(
+            round.saturating_add(1),
+            target_id,
+            InfoHashSet::V1(prng_v1(round.saturating_add(1))),
+            save_str.clone(),
+            64,
+            SparseMerkleState::Empty,
+        );
+        let sibling_rec = prng_record(
+            round.saturating_add(500),
+            sibling_id,
+            InfoHashSet::V1(prng_v1(round.saturating_add(500))),
+            save_str.clone(),
+            64,
+            SparseMerkleState::Empty,
+        );
+
+        assert_eq!(store.add_torrent(&target_rec).await, Ok(()));
+
+        let mut stale_save = target_rec.clone();
+        stale_save.downloaded_delta = stale_save.downloaded_delta.saturating_add(999);
+        assert_eq!(store.queue_save(&stale_save), Ok(()));
+        let batch = vec![stale_save.clone(), sibling_rec.clone()];
+
+        // Race remove_torrent(target_id) concurrently with save_torrent, save_torrents_batch,
+        // and queue_save across both poll orders.
+        if (round & 1) == 0 {
+            let s1 = std::sync::Arc::clone(&store);
+            let s2 = std::sync::Arc::clone(&store);
+            let s3 = std::sync::Arc::clone(&store);
+            let save_clone = stale_save.clone();
+            let batch_clone = batch.clone();
+            let (r_rem, r_save, r_batch) = tokio::join!(
+                s1.remove_torrent(target_id),
+                s2.save_torrent(&save_clone),
+                s3.save_torrents_batch(&batch_clone),
+            );
+            assert_eq!(r_rem, Ok(()));
+            assert_eq!(r_save, Ok(()));
+            assert_eq!(r_batch, Ok(()));
+        } else {
+            let s1 = std::sync::Arc::clone(&store);
+            let s2 = std::sync::Arc::clone(&store);
+            let s3 = std::sync::Arc::clone(&store);
+            let save_clone = stale_save.clone();
+            let batch_clone = batch.clone();
+            let (r_save, r_batch, r_rem) = tokio::join!(
+                s2.save_torrent(&save_clone),
+                s3.save_torrents_batch(&batch_clone),
+                s1.remove_torrent(target_id),
+            );
+            assert_eq!(r_save, Ok(()));
+            assert_eq!(r_batch, Ok(()));
+            assert_eq!(r_rem, Ok(()));
+        }
+
+        assert_eq!(store.flush_pending().await, Ok(0));
+        let loaded = store
+            .load_all_torrents()
+            .await
+            .unwrap_or_else(|e| panic!("load_all round {round}: {e}"));
+        assert!(
+            loaded.iter().all(|r| r.id != target_id),
+            "deleted torrent {target_id:?} resurrected in round {round}"
+        );
+        assert!(
+            loaded.iter().any(|r| r.id == sibling_id),
+            "sibling torrent {sibling_id:?} missing after batch race in round {round}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn save_torrents_batch_persists_all_records_in_single_tx() {
+    let Ok(dir) = TempTestDir::new("batch_tx") else {
+        panic!("temp dir");
+    };
+    let db_path = dir.path().join("state.db");
+    let save_dir = dir.path().join("downloads");
+    if let Err(e) = std::fs::create_dir_all(&save_dir) {
+        panic!("create save_dir: {e}");
+    }
+    let save_str = save_dir.to_string_lossy().into_owned();
+
+    let store = SqliteStateStore::open(StateStoreConfig::new(&db_path))
+        .unwrap_or_else(|e| panic!("open store: {e}"));
+
+    // Empty batch is a no-op with zero SQLite commits.
+    let before_empty = store.stats().total_commits;
+    assert_eq!(store.save_torrents_batch(&[]).await, Ok(()));
+    assert_eq!(store.stats().total_commits, before_empty);
+
+    let mut batch = Vec::new();
+    for idx in 1..=10_u64 {
+        let hashes = match idx % 3 {
+            0 => InfoHashSet::V1(prng_v1(idx.saturating_add(7000))),
+            1 => InfoHashSet::V2(prng_v2(idx.saturating_add(7100))),
+            _ => InfoHashSet::Hybrid {
+                v1: prng_v1(idx.saturating_add(7200)),
+                v2: prng_v2(idx.saturating_add(7300)),
+            },
+        };
+        let merkle_state = match idx % 4 {
+            0 => SparseMerkleState::Empty,
+            1 => SparseMerkleState::PieceLayer,
+            2 => SparseMerkleState::FullTree,
+            _ => SparseMerkleState::CompactBlockLayer,
+        };
+        batch.push(prng_record(
+            idx.saturating_add(7000),
+            TorrentId(idx),
+            hashes,
+            save_str.clone(),
+            128,
+            merkle_state,
+        ));
+    }
+
+    let commits_before = store.stats().total_commits;
+    assert_eq!(store.save_torrents_batch(&batch).await, Ok(()));
+    let commits_after = store.stats().total_commits;
+    assert_eq!(
+        commits_after,
+        commits_before.saturating_add(1),
+        "save_torrents_batch must persist all records in a single SQLite transaction"
+    );
+
+    // Invalid record in batch must fail validation before touching DB.
+    let mut bad_batch = batch.clone();
+    if let Some(last) = bad_batch.last_mut() {
+        last.id = TorrentId(999);
+        last.save_path = "../escape".to_owned();
+    }
+    assert!(store.save_torrents_batch(&bad_batch).await.is_err());
+    assert_eq!(store.stats().total_commits, commits_after);
+
+    drop(store);
+    let reopened = SqliteStateStore::open(StateStoreConfig::new(&db_path))
+        .unwrap_or_else(|e| panic!("reopen store: {e}"));
+    let loaded = reopened
+        .load_all_torrents()
+        .await
+        .unwrap_or_else(|e| panic!("load_all_torrents: {e}"));
+    assert_eq!(loaded, batch);
+}

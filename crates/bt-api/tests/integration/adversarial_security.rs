@@ -1706,3 +1706,158 @@ async fn h2_slowloris_header_body_keepalive_and_tls_timeouts() {
     server.shutdown().await;
     session.shutdown().await;
 }
+
+/// L23: When a WebSocket connection detects `!auth.is_token_active` at the top of its event loop
+/// (e.g., clock-based TTL expiration triggered before `rev_rx` fires), it must emit a WS `Close(1008)`
+/// frame directly rather than silently returning via `write_all_and_flush_bounded`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn l23_ws_expired_token_on_loop_top_emits_close_1008_frame() {
+    let tmp = TempSecDir::new("l23_ws");
+    let clock = Arc::new(SimClock::new());
+    let harness = SimNetHarness::new(0x0023_0001);
+    let lan_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 97));
+    let session = spawn_session(&harness, &clock, "lan0", lan_ip, "/approved").await;
+    let auth = Arc::new(AuthStore::new(
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        RateLimitConfig::default(),
+    ));
+    let cred = auth
+        .mint_credential(RbacScope::ReadOnly, false, Some(5_000))
+        .unwrap_or_else(|e| panic!("mint token failed: {e}"));
+
+    let ep = tmp.ipc_endpoint("l23_ws");
+    let server = ControlPlaneServer::start(
+        session.clone(),
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        auth,
+        ControlServerConfig {
+            local_ipc: ep.clone(),
+            security: SecurityConfig {
+                require_local_ipc_auth: true,
+                ..SecurityConfig::default()
+            },
+            lan_https: None,
+            lan_listener_override: None,
+            snapshot_tick_ms: 500,
+        },
+    )
+    .await
+    .unwrap_or_else(|e| panic!("server start failed: {e}"));
+
+    let mut s = LocalIpcStream::connect(&ep)
+        .await
+        .unwrap_or_else(|e| panic!("ipc connect failed: {e}"));
+    let upgrade = format!(
+        "GET /api/v1/ws HTTP/1.1\r\n\
+         Host: localhost\r\n\
+         Authorization: Bearer {}\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Version: 13\r\n\r\n",
+        cred.raw_token
+    );
+    s.write_all_bytes(upgrade.as_bytes())
+        .await
+        .unwrap_or_else(|e| panic!("write upgrade failed: {e}"));
+    let _ = s.flush_stream().await;
+
+    // Drain 101 Switching Protocols + initial sync packet.
+    let mut ws_buf = Vec::new();
+    let mut tmp_buf = [0_u8; 4096];
+    let mut saw_initial_text = false;
+    let init_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while tokio::time::Instant::now() < init_deadline {
+        if let Some(hdr_end) = ws_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(ws_buf.get(..hdr_end).unwrap_or(&[]));
+            assert!(head.starts_with("HTTP/1.1 101"), "expected 101, got {head}");
+            ws_buf.drain(..hdr_end.saturating_add(4));
+        }
+        while let Ok(Some((frame, used))) = try_decode_ws_frame(&ws_buf, false) {
+            ws_buf.drain(..used);
+            if frame.opcode == WsOpcode::Text {
+                saw_initial_text = true;
+            }
+        }
+        if saw_initial_text {
+            break;
+        }
+        let n = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            s.read_bytes(&mut tmp_buf),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for initial WS frame"))
+        .unwrap_or_else(|e| panic!("read initial frame failed: {e}"));
+        assert!(n > 0, "unexpected EOF before initial WS frame");
+        if let Some(sl) = tmp_buf.get(..n) {
+            ws_buf.extend_from_slice(sl);
+        }
+    }
+    assert!(saw_initial_text);
+
+    // Expire the token via SimClock without calling revoke_token() so `rev_rx` does not fire;
+    // sending a masked Pong wakes `read_bytes` and sends the server back to loop-top line 479.
+    clock.advance_ms(6_000);
+    let client_pong = encode_ws_frame(WsOpcode::Pong, b"wake", Some([0x11, 0x22, 0x33, 0x44]));
+    s.write_all_bytes(&client_pong)
+        .await
+        .unwrap_or_else(|e| panic!("write client pong failed: {e}"));
+    let _ = s.flush_stream().await;
+
+    let mut saw_close_code: Option<u16> = None;
+    let mut saw_eof = false;
+    let close_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while tokio::time::Instant::now() < close_deadline {
+        while let Ok(Some((frame, used))) = try_decode_ws_frame(&ws_buf, false) {
+            ws_buf.drain(..used);
+            if frame.opcode == WsOpcode::Close {
+                saw_close_code = frame
+                    .payload
+                    .get(..2)
+                    .and_then(|b| <[u8; 2]>::try_from(b).ok())
+                    .map(u16::from_be_bytes);
+            }
+        }
+        match tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            s.read_bytes(&mut tmp_buf),
+        )
+        .await
+        {
+            Ok(Ok(0)) | Ok(Err(_)) => {
+                saw_eof = true;
+                break;
+            }
+            Ok(Ok(n)) => {
+                if let Some(sl) = tmp_buf.get(..n) {
+                    ws_buf.extend_from_slice(sl);
+                }
+            }
+            Err(_) => {
+                if saw_close_code.is_some() {
+                    break;
+                }
+            }
+        }
+    }
+    while let Ok(Some((frame, used))) = try_decode_ws_frame(&ws_buf, false) {
+        ws_buf.drain(..used);
+        if frame.opcode == WsOpcode::Close {
+            saw_close_code = frame
+                .payload
+                .get(..2)
+                .and_then(|b| <[u8; 2]>::try_from(b).ok())
+                .map(u16::from_be_bytes);
+        }
+    }
+    assert_eq!(
+        saw_close_code,
+        Some(1008),
+        "expired token at WS loop top must emit Close(1008) instead of dropping silently"
+    );
+    assert!(saw_eof || saw_close_code == Some(1008));
+
+    server.shutdown().await;
+    session.shutdown().await;
+}

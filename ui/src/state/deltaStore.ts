@@ -109,6 +109,7 @@ function areTorrentViewsEqual(a: TorrentView, b: TorrentView): boolean {
     (a.mse_fallback_peers ?? 0) === (b.mse_fallback_peers ?? 0) &&
     (a.blocked_internal_peers ?? 0) === (b.blocked_internal_peers ?? 0) &&
     (a.awaiting_file_selection ?? false) === (b.awaiting_file_selection ?? false) &&
+    (a.paused_for_exit_change ?? false) === (b.paused_for_exit_change ?? false) &&
     (a.quarantine_reason ?? null) === (b.quarantine_reason ?? null) &&
     (a.has_unregistered_tracker ?? false) === (b.has_unregistered_tracker ?? false) &&
     (a.primary_tracker_domain ?? null) === (b.primary_tracker_domain ?? null) &&
@@ -242,6 +243,13 @@ function applyTorrentPatch(existing: TorrentView, patch: TorrentPatch): TorrentV
     next.awaiting_file_selection = patch.awaiting_file_selection;
     changed = true;
   }
+  if (
+    patch.paused_for_exit_change !== undefined &&
+    patch.paused_for_exit_change !== (existing.paused_for_exit_change ?? false)
+  ) {
+    next.paused_for_exit_change = patch.paused_for_exit_change;
+    changed = true;
+  }
   if (patch.quarantine_cleared) {
     if (existing.quarantine_reason) {
       next.quarantine_reason = null;
@@ -307,6 +315,32 @@ export function applyDeltaPacket(state: DeltaSyncState, packet: DeltaSyncPacket)
   const removedIds = packet.removed ?? [];
 
   if (packet.full_update) {
+    if (
+      state.hasInitialSnapshot &&
+      (packet.chunk_total ?? 1) <= 1 &&
+      incomingTorrents.length === state.byId.size
+    ) {
+      let allMatch = true;
+      const seenIds = new Set<number>();
+      for (const item of incomingTorrents) {
+        const prev = state.byId.get(item.id);
+        if (!prev || seenIds.has(item.id) || !areTorrentViewsEqual(prev, item)) {
+          allMatch = false;
+          break;
+        }
+        seenIds.add(item.id);
+      }
+      if (allMatch && seenIds.size === state.byId.size) {
+        return {
+          rid: packet.rid,
+          byId: state.byId,
+          orderedIds: state.orderedIds,
+          stats: packet.server_stats,
+          hasInitialSnapshot: true,
+          resume,
+        };
+      }
+    }
     const nextById = new Map<number, TorrentView>();
     const nextIds: number[] = [];
     for (const item of incomingTorrents) {

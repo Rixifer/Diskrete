@@ -26,7 +26,7 @@ pub struct V2FileMerkleInfo {
 pub struct BuiltTorrentLayout {
     pub storage: TorrentStorageLayout,
     pub pad_bytes_per_piece: Vec<u32>,
-    pub v2_files_by_root: HashMap<[u8; 32], V2FileMerkleInfo>,
+    pub v2_files_by_root: HashMap<[u8; 32], Vec<V2FileMerkleInfo>>,
     pub piece_to_v2_file: HashMap<
         u32,
         (
@@ -36,6 +36,14 @@ pub struct BuiltTorrentLayout {
             bool, /* single_piece_file */
         ),
     >,
+}
+
+impl BuiltTorrentLayout {
+    /// Returns all BEP 52 file Merkle descriptors sharing `pieces_root`.
+    #[must_use]
+    pub fn v2_files_for_root(&self, root: &[u8; 32]) -> &[V2FileMerkleInfo] {
+        self.v2_files_by_root.get(root).map_or(&[], Vec::as_slice)
+    }
 }
 
 /// Converts a validated [`TorrentMetainfo`] into a [`TorrentStorageLayout`] and BEP 47/52
@@ -155,15 +163,15 @@ pub fn build_torrent_layout_with_remaps(
                 let layer_opt = f.pieces_root.and_then(|r| metainfo.piece_layers.get(&r));
 
                 if let Some(root) = f.pieces_root {
-                    v2_files_by_root.insert(
-                        root,
-                        V2FileMerkleInfo {
+                    v2_files_by_root
+                        .entry(root)
+                        .or_insert_with(Vec::new)
+                        .push(V2FileMerkleInfo {
                             pieces_root: root,
                             file_length: f.length,
                             first_global_piece: global_piece,
                             num_file_pieces,
-                        },
-                    );
+                        });
                 }
 
                 for fp in 0..num_file_pieces {
@@ -233,8 +241,7 @@ pub fn build_torrent_layout_with_remaps(
                     file_first_piece.insert(idx, first_p);
                     if let Some(root) = f.pieces_root {
                         let num_fp = u32::try_from(f.length.div_ceil(piece_len_u64)).unwrap_or(0);
-                        v2_files_by_root.insert(
-                            root,
+                        v2_files_by_root.entry(root).or_insert_with(Vec::new).push(
                             V2FileMerkleInfo {
                                 pieces_root: root,
                                 file_length: f.length,
@@ -393,6 +400,9 @@ pub fn verify_bep52_hashes_proof<'a>(
     }
 
     let span_pow2 = (len_usize as u64).next_power_of_two();
+    if span_pow2 > nodes_at_base_pow2 {
+        return Err("BEP 52 hash length exceeds Merkle layer width".to_owned());
+    }
     let span_height = u8::try_from(span_pow2.trailing_zeros()).unwrap_or(0);
     if !idx_u64.is_multiple_of(span_pow2) {
         return Err("BEP 52 hash index must be aligned to span power of two".to_owned());
@@ -424,10 +434,10 @@ pub fn verify_bep52_hashes_proof<'a>(
 
     // Walk sibling proofs up to `tree_height`.
     let needed_steps = tree_height.saturating_sub(cur_layer);
-    if usize::from(proof_layers) < usize::from(needed_steps)
-        && uncles.len() < usize::from(needed_steps)
+    if usize::from(proof_layers) > usize::from(needed_steps)
+        || uncles.len() != usize::from(proof_layers)
     {
-        // Check if implicit zero padding covers right-hand siblings where no uncle exists.
+        return Err("BEP 52 Merkle proof_layers does not match uncle count".to_owned());
     }
 
     let mut uncle_iter = uncles.iter();
@@ -454,6 +464,9 @@ pub fn verify_bep52_hashes_proof<'a>(
         };
         cur_idx >>= 1;
         cur_layer = cur_layer.saturating_add(1);
+    }
+    if uncle_iter.next().is_some() {
+        return Err("unexpected trailing BEP 52 Merkle proof uncles".to_owned());
     }
 
     if &cur_hash != expected_pieces_root {
@@ -836,4 +849,42 @@ pub fn compute_container_header_pieces(
     }
 
     pieces.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use bt_disk::BLOCK_SIZE;
+    use bt_metainfo::{merkle_zero_hash, sha256_pair};
+    use sha2::{Digest as _, Sha256};
+
+    use super::verify_bep52_hashes_proof;
+
+    #[test]
+    fn verify_bep52_hashes_proof_rejects_oversized_span_trailing_uncles_and_proof_layer_mismatch() {
+        // 2-block file (32 KiB) -> tree_leaves_pow2 = 2, tree_height = 1.
+        let file_len = u64::try_from(BLOCK_SIZE.saturating_mul(2)).unwrap_or(32_768);
+        let h0: [u8; 32] = Sha256::digest([0x11_u8; 16_384]).into();
+        let h1: [u8; 32] = Sha256::digest([0x22_u8; 16_384]).into();
+        let root = sha256_pair(&h0, &h1);
+
+        // Valid baseline: length=2, proof_layers=0.
+        assert_eq!(
+            verify_bep52_hashes_proof(&root, file_len, 0, 0, 2, 0, &[h0, h1]),
+            Ok(&[h0, h1][..])
+        );
+
+        // 1) span_pow2 > nodes_at_base_pow2 when index == 0 must be rejected.
+        let z0 = merkle_zero_hash(0);
+        let oversized = [h0, h1, z0, z0];
+        assert!(verify_bep52_hashes_proof(&root, file_len, 0, 0, 4, 0, &oversized).is_err());
+
+        // 2) Trailing unused uncle with proof_layers=0 must be rejected.
+        let with_trailing = [h0, h1, z0];
+        assert!(verify_bep52_hashes_proof(&root, file_len, 0, 0, 2, 0, &with_trailing).is_err());
+
+        // 3) proof_layers != uncles.len() (or exceeding needed_steps) must be rejected.
+        assert!(verify_bep52_hashes_proof(&root, file_len, 0, 0, 1, 0, &[h0, h1]).is_err());
+        assert!(verify_bep52_hashes_proof(&root, file_len, 0, 0, 2, 1, &with_trailing).is_err());
+        assert!(verify_bep52_hashes_proof(&root, file_len, 0, 0, 1, 1, &[h0]).is_err());
+    }
 }

@@ -19,6 +19,61 @@ use crate::error::ControlError;
 use crate::stream_io::StreamIo;
 use crate::{ApiError, RbacScope};
 
+#[derive(serde::Serialize)]
+struct PersistedRssConfig<'a> {
+    feeds: &'a [bt_core::RssFeedConfig],
+    rules: &'a [bt_core::RssRule],
+}
+
+pub(crate) async fn persist_meta_json<T: serde::Serialize + ?Sized>(
+    runtime: &ApiRuntime,
+    key: &str,
+    value: &T,
+) -> Result<(), ControlError> {
+    let bytes = serde_json::to_vec(value)
+        .map_err(|e| ControlError::Internal(format!("meta encode failed for '{key}': {e}")))?;
+    runtime
+        .session
+        .state()
+        .save_meta(key, &bytes)
+        .await
+        .map_err(ControlError::State)
+}
+
+pub(crate) async fn persist_categories(runtime: &ApiRuntime) -> Result<(), ControlError> {
+    let cats = runtime.automation.list_categories();
+    persist_meta_json(runtime, "automation_categories", &cats).await
+}
+
+async fn persist_watch_folders(runtime: &ApiRuntime) -> Result<(), ControlError> {
+    let rules = runtime.automation.list_watch_rules();
+    persist_meta_json(runtime, "automation_watch_folders", &rules).await
+}
+
+async fn persist_rss(runtime: &ApiRuntime) -> Result<(), ControlError> {
+    let feeds = runtime.automation.list_rss_feeds();
+    let rules = runtime.automation.list_rss_rules();
+    persist_meta_json(
+        runtime,
+        "automation_rss",
+        &PersistedRssConfig {
+            feeds: &feeds,
+            rules: &rules,
+        },
+    )
+    .await
+}
+
+async fn persist_hooks(runtime: &ApiRuntime) -> Result<(), ControlError> {
+    let hooks = runtime.automation.list_hooks();
+    persist_meta_json(runtime, "automation_hooks", &hooks).await
+}
+
+async fn persist_webhooks(runtime: &ApiRuntime) -> Result<(), ControlError> {
+    let webhooks = runtime.automation.list_webhooks();
+    persist_meta_json(runtime, "automation_webhooks", &webhooks).await
+}
+
 pub(super) async fn dispatch_automation_route<S: StreamIo>(
     stream: &mut S,
     req: &ParsedHttpRequest,
@@ -67,7 +122,13 @@ pub(super) async fn dispatch_automation_route<S: StreamIo>(
                         rels.extend(runtime.automation.replace_categories(cats)?);
                     }
                     if let Some(one) = upsert {
-                        rels.extend(runtime.automation.upsert_category(one)?);
+                        match runtime.automation.upsert_category(one) {
+                            Ok(up_rels) => rels.extend(up_rels),
+                            Err(err) => {
+                                let _ = runtime.automation.replace_categories(prev_categories);
+                                return Err(err.into());
+                            }
+                        }
                     }
                     rels
                 }
@@ -93,6 +154,10 @@ pub(super) async fn dispatch_automation_route<S: StreamIo>(
                     };
                     verified_relocations.push((tid, snap.save_path, confined_target));
                 }
+            }
+            if let Err(err) = persist_categories(runtime).await {
+                let _ = runtime.automation.replace_categories(prev_categories);
+                return Err(err);
             }
             let mut relocated_ids = Vec::new();
             for (tid, old_save_path, target_save) in verified_relocations {
@@ -144,7 +209,12 @@ pub(super) async fn dispatch_automation_route<S: StreamIo>(
                         runtime.validate_save_path(&rule.default_save_path, auth.scope)?;
                 }
             }
+            let prev_rules = runtime.automation.list_watch_rules();
             runtime.automation.set_watch_rules(rules)?;
+            if let Err(err) = persist_watch_folders(runtime).await {
+                let _ = runtime.automation.set_watch_rules(prev_rules);
+                return Err(err);
+            }
             let payload = serde_json::json!({
                 "rules": runtime.automation.list_watch_rules(),
             });
@@ -181,9 +251,15 @@ pub(super) async fn dispatch_automation_route<S: StreamIo>(
                     }
                 }
             }
+            let prev_feeds = runtime.automation.list_rss_feeds();
+            let prev_rules = runtime.automation.list_rss_rules();
             runtime
                 .automation
                 .set_rss_config(parsed.feeds, parsed.rules)?;
+            if let Err(err) = persist_rss(runtime).await {
+                let _ = runtime.automation.set_rss_config(prev_feeds, prev_rules);
+                return Err(err);
+            }
             let payload = serde_json::json!({
                 "feeds": runtime.automation.list_rss_feeds(),
                 "rules": runtime.automation.list_rss_rules(),
@@ -201,6 +277,7 @@ pub(super) async fn dispatch_automation_route<S: StreamIo>(
         ("PUT", "/api/v1/automation/schedule") => {
             check_rbac_scope(auth.scope, ApiAction::ManageAutomation, del_files_allowed)?;
             let parsed: SchedulePutPayload = parse_json_body(&req.body)?;
+            let prev_sched = runtime.automation.scheduler();
             match parsed {
                 SchedulePutPayload::Full(sched) => {
                     runtime.automation.set_scheduler(*sched);
@@ -230,8 +307,10 @@ pub(super) async fn dispatch_automation_route<S: StreamIo>(
                     if let Some(al) = alt_limits {
                         sched.alt_limits = al;
                     }
-                    if let Some(grid) = hour_grid_utc {
-                        sched.set_hour_grid_utc(&grid)?;
+                    if let Some(grid) = hour_grid_utc
+                        && let Err(err) = sched.set_hour_grid_utc(&grid)
+                    {
+                        return Err(err.into());
                     }
                     if toggle_manual_override == Some(true) {
                         // Without an explicit minute the toggle is relative to "now" as the
@@ -243,7 +322,10 @@ pub(super) async fn dispatch_automation_route<S: StreamIo>(
                     runtime.automation.set_scheduler(sched);
                 }
             }
-            persist_scheduler(runtime).await;
+            if let Err(err) = persist_scheduler(runtime).await {
+                runtime.automation.set_scheduler(prev_sched);
+                return Err(err);
+            }
             let updated = build_schedule_response(runtime.automation.scheduler());
             write_json_response(stream, 200, &updated, &[], false).await?;
             Ok(ConnectionAction::KeepAlive)
@@ -263,7 +345,12 @@ pub(super) async fn dispatch_automation_route<S: StreamIo>(
                 HooksPutPayload::List(h) => h,
                 HooksPutPayload::Wrapped { hooks } => hooks,
             };
+            let prev_hooks = runtime.automation.list_hooks();
             runtime.automation.set_hooks(hooks)?;
+            if let Err(err) = persist_hooks(runtime).await {
+                let _ = runtime.automation.set_hooks(prev_hooks);
+                return Err(err);
+            }
             let payload = serde_json::json!({
                 "hooks": runtime.automation.list_hooks(),
             });
@@ -285,7 +372,12 @@ pub(super) async fn dispatch_automation_route<S: StreamIo>(
                 WebhooksPutPayload::List(w) => w,
                 WebhooksPutPayload::Wrapped { webhooks } => webhooks,
             };
+            let prev_webhooks = runtime.automation.list_webhooks();
             runtime.automation.set_webhooks(webhooks)?;
+            if let Err(err) = persist_webhooks(runtime).await {
+                let _ = runtime.automation.set_webhooks(prev_webhooks);
+                return Err(err);
+            }
             let payload = serde_json::json!({
                 "webhooks": runtime.automation.list_webhooks(),
             });
@@ -346,10 +438,36 @@ pub(super) async fn handle_put_admin_hooks<S: StreamIo>(
     } else {
         parse_json_body(&req.body)?
     };
+    let patch_had_hooks = patch.hooks.is_some() || patch.external_hook_program.is_some();
+    let patch_had_watches = patch.watch_folders.is_some();
     let patch_had_alt = patch.alt_speed_schedule_enabled.is_some();
-    apply_admin_hooks_update(runtime, patch)?;
-    if patch_had_alt {
-        persist_scheduler(runtime).await;
+    let prev_hooks = runtime.automation.list_hooks();
+    let prev_rules = runtime.automation.list_watch_rules();
+    let prev_sched = runtime.automation.scheduler();
+    if let Err(err) = apply_admin_hooks_update(runtime, patch) {
+        let _ = runtime.automation.set_hooks(prev_hooks);
+        let _ = runtime.automation.set_watch_rules(prev_rules);
+        runtime.automation.set_scheduler(prev_sched);
+        return Err(err);
+    }
+    let persist_res: Result<(), ControlError> = async {
+        if patch_had_hooks {
+            persist_hooks(runtime).await?;
+        }
+        if patch_had_watches {
+            persist_watch_folders(runtime).await?;
+        }
+        if patch_had_alt {
+            persist_scheduler(runtime).await?;
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(err) = persist_res {
+        let _ = runtime.automation.set_hooks(prev_hooks);
+        let _ = runtime.automation.set_watch_rules(prev_rules);
+        runtime.automation.set_scheduler(prev_sched);
+        return Err(err);
     }
     let hook_count = runtime.automation.list_hooks().len();
     let payload = serde_json::json!({
@@ -445,12 +563,7 @@ fn build_schedule_response(scheduler: AltSpeedScheduler) -> ScheduleResponse {
     }
 }
 
-pub(super) async fn persist_scheduler(runtime: &ApiRuntime) {
-    if let Ok(sched_bytes) = serde_json::to_vec(&runtime.automation.scheduler()) {
-        let _ = runtime
-            .session
-            .state()
-            .save_meta("automation_schedule", &sched_bytes)
-            .await;
-    }
+pub(super) async fn persist_scheduler(runtime: &ApiRuntime) -> Result<(), ControlError> {
+    let sched = runtime.automation.scheduler();
+    persist_meta_json(runtime, "automation_schedule", &sched).await
 }

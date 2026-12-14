@@ -2,7 +2,7 @@
 //! uTP, `BtDiskEngine`, `StateStore`, `CompartmentTrackerClient`, `DhtEngine`,
 //! `WebSeedClient`, `QueueManager`, and Clearnet-only NAT/LSD.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
@@ -58,9 +58,16 @@ pub type MetadataCallback = Arc<dyn Fn(&SessionHandle, TorrentId, &TorrentMetain
 /// Optional redacted-sink debug logging hook invoked at runtime milestones/failures.
 pub type DebugLogHook = Arc<dyn Fn(&str) + Send + Sync>;
 
-pub(crate) fn emit_debug(hook: Option<&DebugLogHook>, msg: impl AsRef<str>) {
-    if let Some(cb) = hook {
-        cb(msg.as_ref());
+pub(crate) fn emit_debug_gated(
+    hook: Option<&DebugLogHook>,
+    enabled: &AtomicBool,
+    f: impl FnOnce() -> String,
+) {
+    if enabled.load(Ordering::Relaxed)
+        && let Some(cb) = hook
+    {
+        let msg = f();
+        cb(&msg);
     }
 }
 
@@ -297,6 +304,7 @@ struct SupervisorInner {
     event_tx: broadcast::Sender<SwarmEvent>,
     metadata_cb: Mutex<Option<MetadataCallback>>,
     debug_log: Option<DebugLogHook>,
+    debug_log_enabled: Arc<AtomicBool>,
     change_seq: Arc<AtomicU64>,
     parser_backend: Arc<dyn ParserBackend>,
     active_public_epoch: Arc<AtomicU64>,
@@ -486,12 +494,24 @@ impl SessionSupervisor {
         .with_allow_magnet_webseeds(options.allow_magnet_webseeds);
         let vpn_nat_active =
             options.vpn_nat_pmp_enabled && matches!(policy, CompartmentPolicy::VpnInterface { .. });
+        let nat_active = options.nat_enabled || vpn_nat_active;
+        let initial_local_client_ip = if nat_active
+            && (options.local_client_ip.is_loopback() || options.local_client_ip.is_unspecified())
+        {
+            crate::nat_lsd::resolve_local_client_ip_for_transport(
+                &transport,
+                options.local_client_ip,
+            )
+            .await
+        } else {
+            options.local_client_ip
+        };
         let nat_mapper = NatMapper::new(
             Arc::clone(&transport),
-            options.nat_enabled || vpn_nat_active,
+            nat_active,
             options.session.stealth_mode,
             options.gateway_ip,
-            options.local_client_ip,
+            initial_local_client_ip,
         )
         .with_vpn_nat_pmp(options.vpn_nat_pmp_enabled)
         .with_reply_timeout(Arc::clone(&clock), NAT_GATEWAY_REPLY_TIMEOUT_MS);
@@ -550,6 +570,7 @@ impl SessionSupervisor {
         let completed_public_epoch = Arc::new(AtomicU64::new(0));
         let (completed_public_epoch_tx, _) = watch::channel(0_u64);
         let passive_external_ip = Arc::new(Mutex::new(bt_net::PassiveExternalIpVoter::default()));
+        let debug_log_enabled = Arc::new(AtomicBool::new(options.debug_log.is_some()));
         let mut shards = Vec::with_capacity(shard_count);
         let mut shard_joins = Vec::with_capacity(shard_count);
         for shard_idx in 0..shard_count {
@@ -575,6 +596,7 @@ impl SessionSupervisor {
                 rate_limiter: Arc::clone(&rate_limiter),
                 blocklist: Arc::clone(&blocklist),
                 debug_log: options.debug_log.clone(),
+                debug_log_enabled: Arc::clone(&debug_log_enabled),
                 change_seq: Arc::clone(&change_seq),
                 parser_backend: Arc::clone(&parser_backend),
                 index: Arc::clone(&index),
@@ -632,6 +654,7 @@ impl SessionSupervisor {
             event_tx,
             metadata_cb: Mutex::new(None),
             debug_log: debug_log.clone(),
+            debug_log_enabled,
             change_seq,
             parser_backend,
             active_public_epoch,
@@ -676,10 +699,9 @@ impl SessionSupervisor {
                 match transport.bind_udp(0).await {
                     Ok(s) => Some(s),
                     Err(err) => {
-                        emit_debug(
-                            debug_log.as_ref(),
-                            format!("session dht bind_udp failed: {err}"),
-                        );
+                        emit_debug_gated(debug_log.as_ref(), &inner.debug_log_enabled, || {
+                            format!("session dht bind_udp failed: {err}")
+                        });
                         None
                     }
                 }
@@ -697,8 +719,7 @@ impl SessionSupervisor {
             inner.supervisor_tasks.lock().push(jh);
         }
 
-        emit_debug(
-            debug_log.as_ref(),
+        emit_debug_gated(debug_log.as_ref(), &inner.debug_log_enabled, || {
             format!(
                 "session started policy={} tcp_listen={:?} utp_listen={:?} enable_dht={} dht_sock={} mse={:?}",
                 policy_summary(&policy),
@@ -707,8 +728,8 @@ impl SessionSupervisor {
                 dht_engine.is_some(),
                 dht_sock_bound,
                 options.session.mse_policy,
-            ),
-        );
+            )
+        });
 
         // Spawn Clearnet-only opt-in LSD actor task.
         {
@@ -749,9 +770,14 @@ impl SessionSupervisor {
                     if *shutdown_rx.borrow() || h_nat.inner.shutdown_flag.load(Ordering::Acquire) {
                         break;
                     }
-                    let ext_port = match h_nat
-                        .inner
-                        .nat_mapper
+                    let mut mapper = h_nat.inner.nat_mapper.clone();
+                    let resolved_ip = crate::nat_lsd::resolve_local_client_ip_for_transport(
+                        &h_nat.inner.transport,
+                        mapper.local_client_ip(),
+                    )
+                    .await;
+                    mapper.set_local_client_ip(resolved_ip);
+                    let ext_port = match mapper
                         .map_vpn_tunnel_tcp_and_udp(eff_port, 60, &mut rng)
                         .await
                     {
@@ -850,6 +876,19 @@ impl SessionHandle {
     #[must_use]
     pub fn change_seq(&self) -> u64 {
         self.inner.change_seq.load(Ordering::Acquire)
+    }
+
+    /// Enables or disables runtime debug log emission across all swarm shards.
+    pub fn set_debug_log_enabled(&self, enabled: bool) {
+        self.inner
+            .debug_log_enabled
+            .store(enabled, Ordering::Release);
+    }
+
+    /// Returns whether runtime debug log emission is currently enabled.
+    #[must_use]
+    pub fn is_debug_log_enabled(&self) -> bool {
+        self.inner.debug_log.is_some() && self.inner.debug_log_enabled.load(Ordering::Acquire)
     }
 
     /// Subscribes to [`SwarmEvent`] notifications.
@@ -1486,6 +1525,33 @@ impl SessionHandle {
         rx.await.ok().flatten()
     }
 
+    /// Collects aggregated tracker endpoint snapshots across all torrents concurrently
+    /// across all shards (`L8` bulk RPC helper avoiding N+1 per-torrent shard calls).
+    pub async fn list_all_torrent_trackers(
+        &self,
+    ) -> HashMap<TorrentId, Vec<bt_tracker::TrackerStatusSnapshot>> {
+        let mut rxs = Vec::with_capacity(self.inner.shards.len());
+        for shard in &self.inner.shards {
+            let (tx, rx) = oneshot::channel();
+            if shard
+                .send(ShardCmd::CollectAllTrackers { reply: tx })
+                .await
+                .is_ok()
+            {
+                rxs.push(rx);
+            }
+        }
+        let mut all = HashMap::new();
+        for rx in rxs {
+            if let Ok(entries) = rx.await {
+                for (id, snaps) in entries {
+                    all.insert(id, snaps);
+                }
+            }
+        }
+        all
+    }
+
     /// Applies a tracker batch operation (or dry-run preview) to torrent `id` inside its shard,
     /// returning a passkey-masked before/after preview.
     pub async fn apply_tracker_batch_op(
@@ -1692,9 +1758,16 @@ impl SessionHandle {
         lifetime_secs: u32,
     ) -> Result<Vec<MappedPort>, CoreError> {
         let mut rng = SimRng::from_seed(self.inner.clock.now_ms() ^ 0xA470_1234);
-        let mapped = self
-            .inner
-            .nat_mapper
+        let mut mapper = self.inner.nat_mapper.clone();
+        if mapper.local_client_ip().is_loopback() || mapper.local_client_ip().is_unspecified() {
+            let resolved_ip = crate::nat_lsd::resolve_local_client_ip_for_transport(
+                &self.inner.transport,
+                mapper.local_client_ip(),
+            )
+            .await;
+            mapper.set_local_client_ip(resolved_ip);
+        }
+        let mapped = mapper
             .map_tcp_and_udp(internal_port, lifetime_secs, &mut rng)
             .await?;
         self.track_nat_mappings(mapped.clone());
@@ -1841,17 +1914,23 @@ impl SessionHandle {
         rx.await.map_err(|_| "shard reply dropped".to_owned())?
     }
 
-    /// Evaluates queueing, slow-torrent hysteresis, and share-limit rules across all shards.
+    /// Evaluates queueing, slow-torrent hysteresis, and share-limit rules across all shards,
+    /// enforcing `active_downloads`, `active_seeds`, `active_checking`, and `slow_inactive` (`M26`).
     pub async fn evaluate_queue_and_share_limits(&self) -> QueueScheduleResult {
-        let mut snapshots = Vec::new();
+        let mut collect_rxs = Vec::with_capacity(self.inner.shards.len());
         for shard in &self.inner.shards {
             let (tx, rx) = oneshot::channel();
             if shard
                 .send(ShardCmd::CollectQueueSnapshots { reply: tx })
                 .await
                 .is_ok()
-                && let Ok(mut part) = rx.await
             {
+                collect_rxs.push(rx);
+            }
+        }
+        let mut snapshots = Vec::new();
+        for rx in collect_rxs {
+            if let Ok(mut part) = rx.await {
                 snapshots.append(&mut part);
             }
         }
@@ -1866,6 +1945,30 @@ impl SessionHandle {
                     let _ = self.remove_torrent(id, false).await;
                 }
             }
+        }
+        let active_downloads = Arc::new(sched.active_downloads.clone());
+        let active_seeds = Arc::new(sched.active_seeds.clone());
+        let active_checking = Arc::new(sched.active_checking.clone());
+        let slow_inactive = Arc::new(sched.slow_inactive.clone());
+        let mut apply_rxs = Vec::with_capacity(self.inner.shards.len());
+        for shard in &self.inner.shards {
+            let (tx, rx) = oneshot::channel();
+            if shard
+                .send(ShardCmd::ApplyQueueSchedule {
+                    active_downloads: Arc::clone(&active_downloads),
+                    active_seeds: Arc::clone(&active_seeds),
+                    active_checking: Arc::clone(&active_checking),
+                    slow_inactive: Arc::clone(&slow_inactive),
+                    reply: tx,
+                })
+                .await
+                .is_ok()
+            {
+                apply_rxs.push(rx);
+            }
+        }
+        for rx in apply_rxs {
+            let _ = rx.await;
         }
         sched
     }
@@ -2113,12 +2216,21 @@ impl SessionHandle {
                     self.inner.transport.policy(),
                     CompartmentPolicy::VpnInterface { .. }
                 );
+                let mut mapper = self.inner.nat_mapper.clone();
                 tokio::select! {
                     _ = async {
+                        if is_vpn || mapper.local_client_ip().is_loopback() || mapper.local_client_ip().is_unspecified() {
+                            let resolved_ip = crate::nat_lsd::resolve_local_client_ip_for_transport(
+                                &self.inner.transport,
+                                mapper.local_client_ip(),
+                            )
+                            .await;
+                            mapper.set_local_client_ip(resolved_ip);
+                        }
                         if is_vpn {
-                            let _ = self.inner.nat_mapper.unmap_vpn_tunnel_ports(&mapped, &mut rng).await;
+                            let _ = mapper.unmap_vpn_tunnel_ports(&mapped, &mut rng).await;
                         } else {
-                            let _ = self.inner.nat_mapper.unmap_ports(&mapped, &mut rng).await;
+                            let _ = mapper.unmap_ports(&mapped, &mut rng).await;
                         }
                     } => {}
                     () = self.inner.clock.sleep_ms(unmap_cap) => {}
@@ -2216,9 +2328,10 @@ async fn rebind_when_ready<T>(
         match bind(Arc::clone(&handle.inner.transport)).await {
             Ok(socket) => return Some(socket),
             Err(err) => {
-                emit_debug(
+                emit_debug_gated(
                     handle.inner.debug_log.as_ref(),
-                    format!("session {what} re-open failed: {err}"),
+                    &handle.inner.debug_log_enabled,
+                    || format!("session {what} re-open failed: {err}"),
                 );
                 delay_ms = delay_ms.min(REBIND_RETRY_MAX_DELAY_MS);
             }
@@ -2246,9 +2359,10 @@ async fn run_tcp_accept_loop(handle: SessionHandle, listener: Box<dyn TransportL
                 break;
             };
             let addr = reopened.local_addr().ok();
-            emit_debug(
+            emit_debug_gated(
                 handle.inner.debug_log.as_ref(),
-                format!("session tcp listener re-opened tcp_listen={addr:?}"),
+                &handle.inner.debug_log_enabled,
+                || format!("session tcp listener re-opened tcp_listen={addr:?}"),
             );
             *handle.inner.tcp_listen_addr.lock() = addr;
             handle
@@ -2281,9 +2395,10 @@ async fn run_tcp_accept_loop(handle: SessionHandle, listener: Box<dyn TransportL
                         .tcp_listener_state
                         .store(SOCKET_DOWN, Ordering::Release);
                     *handle.inner.tcp_listen_addr.lock() = None;
-                    emit_debug(
+                    emit_debug_gated(
                         handle.inner.debug_log.as_ref(),
-                        format!("session tcp listener torn down: {err}"),
+                        &handle.inner.debug_log_enabled,
+                        || format!("session tcp listener torn down: {err}"),
                     );
                 } else {
                     accept_errors = accept_errors.saturating_add(1);
@@ -2338,12 +2453,15 @@ async fn run_tcp_accept_loop(handle: SessionHandle, listener: Box<dyn TransportL
             };
             if let Some(shard) = h_cl.inner.shards.get(entry.shard_idx) {
                 let encrypted = driver.is_encrypted();
-                emit_debug(
+                emit_debug_gated(
                     h_cl.inner.debug_log.as_ref(),
-                    format!(
-                        "peer inbound attached id={} addr={remote_addr} transport=tcp encrypted={encrypted}",
-                        entry.id.0
-                    ),
+                    &h_cl.inner.debug_log_enabled,
+                    || {
+                        format!(
+                            "peer inbound attached id={} addr={remote_addr} transport=tcp encrypted={encrypted}",
+                            entry.id.0
+                        )
+                    },
                 );
                 let _ = shard
                     .send(ShardCmd::AttachInboundPeer {
@@ -2381,9 +2499,10 @@ async fn run_utp_socket_recovery(handle: SessionHandle, utp: UtpActorHandle) {
         if !parked {
             break;
         }
-        emit_debug(
+        emit_debug_gated(
             handle.inner.debug_log.as_ref(),
-            "session utp socket torn down",
+            &handle.inner.debug_log_enabled,
+            || "session utp socket torn down".to_owned(),
         );
         let Some(socket) = rebind_when_ready(handle.clone(), "utp socket", move |net| {
             Box::pin(async move { net.bind_udp(utp_port).await })
@@ -2393,13 +2512,15 @@ async fn run_utp_socket_recovery(handle: SessionHandle, utp: UtpActorHandle) {
             break;
         };
         match utp.replace_socket(socket).await {
-            Ok(addr) => emit_debug(
+            Ok(addr) => emit_debug_gated(
                 handle.inner.debug_log.as_ref(),
-                format!("session utp socket re-opened utp_listen={addr}"),
+                &handle.inner.debug_log_enabled,
+                || format!("session utp socket re-opened utp_listen={addr}"),
             ),
-            Err(err) => emit_debug(
+            Err(err) => emit_debug_gated(
                 handle.inner.debug_log.as_ref(),
-                format!("session utp socket re-open failed: {err}"),
+                &handle.inner.debug_log_enabled,
+                || format!("session utp socket re-open failed: {err}"),
             ),
         }
     }
@@ -2466,12 +2587,15 @@ async fn run_utp_accept_loop(handle: SessionHandle, utp: UtpActorHandle) {
             };
             if let Some(shard) = h_cl.inner.shards.get(entry.shard_idx) {
                 let encrypted = driver.is_encrypted();
-                emit_debug(
+                emit_debug_gated(
                     h_cl.inner.debug_log.as_ref(),
-                    format!(
-                        "peer inbound attached id={} addr={remote_addr} transport=utp encrypted={encrypted}",
-                        entry.id.0
-                    ),
+                    &h_cl.inner.debug_log_enabled,
+                    || {
+                        format!(
+                            "peer inbound attached id={} addr={remote_addr} transport=utp encrypted={encrypted}",
+                            entry.id.0
+                        )
+                    },
                 );
                 let _ = shard
                     .send(ShardCmd::AttachInboundPeer {
@@ -2538,6 +2662,8 @@ fn resolve_dht_announce_spec(
     })
 }
 
+const DHT_TICK_INTERVAL_MS: u64 = 1_000;
+
 async fn run_dht_loop(
     handle: SessionHandle,
     mut cmd_rx: mpsc::Receiver<DhtCmd>,
@@ -2553,14 +2679,32 @@ async fn run_dht_loop(
     let mut dht_enabled_before_teardown = false;
     // Pending re-open of a DHT socket the kill switch tore down.
     let mut reopening: Option<BoxFuture<'static, Option<Box<dyn TransportDatagram>>>> = None;
+    // Pending async bootstrap DNS lookup triggered after socket re-open.
+    let mut pending_bootstrap: Option<BoxFuture<'static, Vec<SocketAddr>>> = None;
+    // Persistent 1s tick deadline across packet/command iterations so high packet traffic or
+    // idle periods never starve DHT maintenance (`H15`).
+    let mut next_tick_at_ms = handle
+        .inner
+        .clock
+        .now_ms()
+        .saturating_add(DHT_TICK_INTERVAL_MS);
 
     loop {
         if let Some(ref sock) = udp_sock {
-            let tick_active = !active_lookups.is_empty();
+            let now_ms = handle.inner.clock.now_ms();
+            if now_ms >= next_tick_at_ms {
+                next_tick_at_ms = now_ms.saturating_add(DHT_TICK_INTERVAL_MS);
+                run_dht_periodic_tick(&handle, &mut active_lookups, &**sock, now_ms).await;
+            }
             let mut torn_down = None;
             tokio::select! {
                 biased;
                 () = wait_shutdown(&mut shutdown_rx) => break,
+                () = handle.inner.clock.sleep_until_ms(next_tick_at_ms) => {
+                    let tick_now = handle.inner.clock.now_ms();
+                    next_tick_at_ms = tick_now.saturating_add(DHT_TICK_INTERVAL_MS);
+                    run_dht_periodic_tick(&handle, &mut active_lookups, &**sock, tick_now).await;
+                }
                 cmd_opt = cmd_rx.recv() => {
                     let Some(cmd) = cmd_opt else { break; };
                     handle_dht_cmd(
@@ -2571,6 +2715,10 @@ async fn run_dht_loop(
                         Some(&**sock),
                     )
                     .await;
+                }
+                addrs = wait_bootstrap_addrs(&mut pending_bootstrap), if pending_bootstrap.is_some() => {
+                    pending_bootstrap = None;
+                    apply_dht_bootstrap_addrs(&handle, addrs, &active_lookups, &**sock).await;
                 }
                 pkt_res = sock.recv_from(&mut rx_buf) => {
                     match pkt_res {
@@ -2613,57 +2761,12 @@ async fn run_dht_loop(
                         }
                     }
                 }
-                () = wait_dht_tick(&*handle.inner.clock, tick_active) => {
-                    if let Some(ref dht) = handle.inner.dht_engine {
-                        let now_ms = handle.inner.clock.now_ms();
-                        let mut acts = dht.lock().on_tick(now_ms);
-                        let due_ids: Vec<TorrentId> = active_lookups
-                            .iter()
-                            .filter(|(_, entry)| {
-                                now_ms.saturating_sub(entry.last_announce_ms)
-                                    >= DHT_REANNOUNCE_INTERVAL_MS
-                            })
-                            .map(|(&id, _)| id)
-                            .take(DHT_REANNOUNCE_BATCH_CAP)
-                            .collect();
-                        for tid in due_ids {
-                            if let Some(entry) = active_lookups.get_mut(&tid) {
-                                if handle.inner.private_info_hashes.read().contains(&entry.info_hash) {
-                                    dht.lock().mark_private(entry.info_hash);
-                                    continue;
-                                }
-                                let spec = resolve_dht_announce_spec(&handle, entry.is_seed);
-                                let res = {
-                                    let mut guard = dht.lock();
-                                    if guard.active_query_count() < 32 {
-                                        guard
-                                            .get_peers_with_announce(
-                                                entry.info_hash,
-                                                false,
-                                                spec,
-                                                now_ms,
-                                            )
-                                            .ok()
-                                    } else {
-                                        None
-                                    }
-                                };
-                                if let Some(more) = res {
-                                    entry.last_announce_ms = now_ms;
-                                    acts.extend(more);
-                                }
-                            }
-                        }
-                        if !acts.is_empty() {
-                            dispatch_dht_actions(&handle, acts, &active_lookups, Some(&**sock)).await;
-                        }
-                    }
-                }
             }
             if let Some(err) = torn_down {
                 // A torn-down socket fails every call immediately and never recovers: drop it,
                 // stop the engine from issuing queries, and wait for the compartment.
                 udp_sock = None;
+                pending_bootstrap = None;
                 handle
                     .inner
                     .dht_socket_state
@@ -2673,9 +2776,10 @@ async fn run_dht_loop(
                     dht_enabled_before_teardown = !engine.is_compartment_disabled();
                     engine.set_compartment_ready(false);
                 }
-                emit_debug(
+                emit_debug_gated(
                     handle.inner.debug_log.as_ref(),
-                    format!("session dht socket torn down: {err}"),
+                    &handle.inner.debug_log_enabled,
+                    || format!("session dht socket torn down: {err}"),
                 );
                 reopening = Some(Box::pin(rebind_when_ready(
                     handle.clone(),
@@ -2701,9 +2805,10 @@ async fn run_dht_loop(
                 reopened = wait_reopened(&mut reopening) => {
                     reopening = None;
                     let Some(sock) = reopened else { break; };
-                    emit_debug(
+                    emit_debug_gated(
                         handle.inner.debug_log.as_ref(),
-                        "session dht socket re-opened",
+                        &handle.inner.debug_log_enabled,
+                        || "session dht socket re-opened".to_owned(),
                     );
                     if dht_enabled_before_teardown
                         && let Some(ref dht) = handle.inner.dht_engine
@@ -2714,14 +2819,175 @@ async fn run_dht_loop(
                         .inner
                         .dht_socket_state
                         .store(SOCKET_BOUND, Ordering::Release);
-                    // The engine dropped its lookups when the socket went down; restart them.
+                    // The engine dropped its lookups when the socket went down; restart them and
+                    // re-bootstrap if the routing table is empty (`H15`).
                     last_bootstrap_ms = None;
                     recv_errors = 0;
                     let now_ms = handle.inner.clock.now_ms();
+                    next_tick_at_ms = now_ms.saturating_add(DHT_TICK_INTERVAL_MS);
                     kick_pending_dht_lookups(&handle, &mut active_lookups, sock.as_ref(), now_ms).await;
+                    let needs_bootstrap = handle
+                        .inner
+                        .dht_engine
+                        .as_ref()
+                        .is_some_and(|dht| dht.lock().routing_table_len() == 0);
+                    if needs_bootstrap && pending_bootstrap.is_none() {
+                        last_bootstrap_ms = Some(now_ms);
+                        pending_bootstrap = Some(Box::pin(resolve_dht_bootstrap_addrs(
+                            handle.clone(),
+                        )));
+                    }
                     udp_sock = Some(sock);
                 }
             }
+        }
+    }
+}
+
+async fn run_dht_periodic_tick(
+    handle: &SessionHandle,
+    active_lookups: &mut std::collections::HashMap<TorrentId, ActiveDhtTorrent>,
+    sock: &dyn TransportDatagram,
+    now_ms: u64,
+) {
+    let Some(ref dht) = handle.inner.dht_engine else {
+        return;
+    };
+    let mut acts = dht.lock().on_tick(now_ms);
+    let due_ids: Vec<TorrentId> = active_lookups
+        .iter()
+        .filter(|(_, entry)| {
+            now_ms.saturating_sub(entry.last_announce_ms) >= DHT_REANNOUNCE_INTERVAL_MS
+        })
+        .map(|(&id, _)| id)
+        .take(DHT_REANNOUNCE_BATCH_CAP)
+        .collect();
+    for tid in due_ids {
+        if let Some(entry) = active_lookups.get_mut(&tid) {
+            if handle
+                .inner
+                .private_info_hashes
+                .read()
+                .contains(&entry.info_hash)
+            {
+                dht.lock().mark_private(entry.info_hash);
+                continue;
+            }
+            let spec = resolve_dht_announce_spec(handle, entry.is_seed);
+            let res = {
+                let mut guard = dht.lock();
+                if guard.active_query_count() < 32 {
+                    guard
+                        .get_peers_with_announce(entry.info_hash, false, spec, now_ms)
+                        .ok()
+                } else {
+                    None
+                }
+            };
+            if let Some(more) = res {
+                entry.last_announce_ms = now_ms;
+                acts.extend(more);
+            }
+        }
+    }
+    if !acts.is_empty() {
+        dispatch_dht_actions(handle, acts, active_lookups, Some(sock)).await;
+    }
+}
+
+async fn wait_bootstrap_addrs(
+    pending: &mut Option<BoxFuture<'static, Vec<SocketAddr>>>,
+) -> Vec<SocketAddr> {
+    match pending.as_mut() {
+        Some(fut) => fut.await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn resolve_dht_bootstrap_addrs(handle: SessionHandle) -> Vec<SocketAddr> {
+    let mut shutdown_rx = handle.inner.shutdown_tx.subscribe();
+    let mut addrs = Vec::new();
+    for &(host, port) in &DEFAULT_DHT_BOOTSTRAP_ROUTERS {
+        if handle.inner.shutdown_flag.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let res = tokio::select! {
+            biased;
+            () = wait_shutdown(&mut shutdown_rx) => return Vec::new(),
+            r = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                handle
+                    .inner
+                    .transport
+                    .dns()
+                    .resolve(host, bt_net::AddressFamilyPolicy::AutoFromInterface),
+            ) => r,
+        };
+        match res {
+            Ok(Ok(ips)) => {
+                for ip in ips {
+                    addrs.push(SocketAddr::new(ip, port));
+                }
+            }
+            Ok(Err(err)) => {
+                emit_debug_gated(
+                    handle.inner.debug_log.as_ref(),
+                    &handle.inner.debug_log_enabled,
+                    || format!("dht bootstrap dns resolve failed host={host}: {err}"),
+                );
+            }
+            Err(_) => {
+                emit_debug_gated(
+                    handle.inner.debug_log.as_ref(),
+                    &handle.inner.debug_log_enabled,
+                    || format!("dht bootstrap dns resolve timeout host={host}"),
+                );
+            }
+        }
+    }
+    addrs
+}
+
+async fn apply_dht_bootstrap_addrs(
+    handle: &SessionHandle,
+    addrs: Vec<SocketAddr>,
+    active_lookups: &std::collections::HashMap<TorrentId, ActiveDhtTorrent>,
+    sock: &dyn TransportDatagram,
+) {
+    if addrs.is_empty() {
+        return;
+    }
+    let Some(ref dht) = handle.inner.dht_engine else {
+        return;
+    };
+    let bootstrap_actions = {
+        let mut guard = dht.lock();
+        if guard.routing_table_len() > 0 {
+            return;
+        }
+        guard.bootstrap(&addrs, handle.inner.clock.now_ms())
+    };
+    match bootstrap_actions {
+        Ok(acts) => {
+            emit_debug_gated(
+                handle.inner.debug_log.as_ref(),
+                &handle.inner.debug_log_enabled,
+                || {
+                    format!(
+                        "dht bootstrap sent packets={} endpoints={}",
+                        acts.len(),
+                        addrs.len()
+                    )
+                },
+            );
+            dispatch_dht_actions(handle, acts, active_lookups, Some(sock)).await;
+        }
+        Err(err) => {
+            emit_debug_gated(
+                handle.inner.debug_log.as_ref(),
+                &handle.inner.debug_log_enabled,
+                || format!("dht bootstrap failed: {err}"),
+            );
         }
     }
 }
@@ -2733,14 +2999,6 @@ async fn wait_reopened(
     match reopening.as_mut() {
         Some(pending) => pending.await,
         None => std::future::pending().await,
-    }
-}
-
-async fn wait_dht_tick(clock: &dyn Clock, active: bool) {
-    if active {
-        clock.sleep_ms(5_000).await;
-    } else {
-        std::future::pending::<()>().await;
     }
 }
 
@@ -2789,15 +3047,17 @@ async fn maybe_lazy_dht_bootstrap(
                 }
             }
             Ok(Err(err)) => {
-                emit_debug(
+                emit_debug_gated(
                     handle.inner.debug_log.as_ref(),
-                    format!("dht bootstrap dns resolve failed host={host}: {err}"),
+                    &handle.inner.debug_log_enabled,
+                    || format!("dht bootstrap dns resolve failed host={host}: {err}"),
                 );
             }
             Err(_) => {
-                emit_debug(
+                emit_debug_gated(
                     handle.inner.debug_log.as_ref(),
-                    format!("dht bootstrap dns resolve timeout host={host}"),
+                    &handle.inner.debug_log_enabled,
+                    || format!("dht bootstrap dns resolve timeout host={host}"),
                 );
             }
         }
@@ -2813,20 +3073,24 @@ async fn maybe_lazy_dht_bootstrap(
     };
     match bootstrap_actions {
         Ok(acts) => {
-            emit_debug(
+            emit_debug_gated(
                 handle.inner.debug_log.as_ref(),
-                format!(
-                    "dht bootstrap sent packets={} endpoints={}",
-                    acts.len(),
-                    addrs.len()
-                ),
+                &handle.inner.debug_log_enabled,
+                || {
+                    format!(
+                        "dht bootstrap sent packets={} endpoints={}",
+                        acts.len(),
+                        addrs.len()
+                    )
+                },
             );
             dispatch_dht_actions(handle, acts, active_lookups, Some(sock)).await;
         }
         Err(err) => {
-            emit_debug(
+            emit_debug_gated(
                 handle.inner.debug_log.as_ref(),
-                format!("dht bootstrap failed: {err}"),
+                &handle.inner.debug_log_enabled,
+                || format!("dht bootstrap failed: {err}"),
             );
         }
     }
@@ -2904,9 +3168,10 @@ async fn run_compartment_epoch_watcher(handle: SessionHandle, mut epoch_rx: watc
 
                 let mut new_public_secret = [0_u8; 32];
                 if getrandom::fill(&mut new_public_secret).is_err() {
-                    emit_debug(
+                    emit_debug_gated(
                         handle.inner.debug_log.as_ref(),
-                        "exit rotation csprng failed for public tracker key secret",
+                        &handle.inner.debug_log_enabled,
+                        || "exit rotation csprng failed for public tracker key secret".to_owned(),
                     );
                     continue;
                 }
@@ -3043,13 +3308,16 @@ async fn dispatch_dht_actions(
                     && active_lookups.contains_key(&entry.id)
                     && let Some(shard) = handle.inner.shards.get(entry.shard_idx)
                 {
-                    emit_debug(
+                    emit_debug_gated(
                         handle.inner.debug_log.as_ref(),
-                        format!(
-                            "dht discovered peers id={} count={}",
-                            entry.id.0,
-                            peers.len()
-                        ),
+                        &handle.inner.debug_log_enabled,
+                        || {
+                            format!(
+                                "dht discovered peers id={} count={}",
+                                entry.id.0,
+                                peers.len()
+                            )
+                        },
                     );
                     let _ = shard
                         .send(ShardCmd::AddDiscoveredPeers {
@@ -3180,6 +3448,190 @@ mod sec19_tests {
             handle.recorded_lsd_packets().is_empty(),
             "queued LSD announce for now-private info_hash must be dropped"
         );
+        handle.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+mod h15_tests {
+    use super::*;
+    use bt_disk::{BtDiskEngine, DiskConfig, SimStorageBackend, StorageBackend};
+    use bt_net::{CompartmentPolicy, DnsPolicy, SimNetHarness, StrictTlsConfig};
+    use bt_sim::{SimClock, SimDisk, SimDiskConfig};
+    use bt_state::EphemeralStateStore;
+    use bt_wire::MsePolicy;
+    use std::net::Ipv4Addr;
+
+    struct CaptureUdpTransport {
+        inner: Arc<dyn NetTransport>,
+        bound_udp: Arc<parking_lot::Mutex<Option<SocketAddr>>>,
+    }
+
+    impl NetTransport for CaptureUdpTransport {
+        fn policy(&self) -> &CompartmentPolicy {
+            self.inner.policy()
+        }
+
+        fn is_compartment_ready(&self) -> bool {
+            self.inner.is_compartment_ready()
+        }
+
+        fn connect_tcp(
+            &self,
+            target: TargetEndpoint,
+        ) -> BoxFuture<'_, Result<Box<dyn bt_net::TransportStream>, NetError>> {
+            self.inner.connect_tcp(target)
+        }
+
+        fn listen_tcp(
+            &self,
+            bind_port: u16,
+        ) -> BoxFuture<'_, Result<Box<dyn TransportListener>, NetError>> {
+            self.inner.listen_tcp(bind_port)
+        }
+
+        fn bind_udp(
+            &self,
+            bind_port: u16,
+        ) -> BoxFuture<'_, Result<Box<dyn TransportDatagram>, NetError>> {
+            let bound_udp = Arc::clone(&self.bound_udp);
+            Box::pin(async move {
+                let sock = self.inner.bind_udp(bind_port).await?;
+                if let Ok(addr) = sock.local_addr() {
+                    *bound_udp.lock() = Some(addr);
+                }
+                Ok(sock)
+            })
+        }
+
+        fn dns(&self) -> &dyn bt_net::DnsResolver {
+            self.inner.dns()
+        }
+
+        fn clear_dns_pool(&self) {
+            self.inner.clear_dns_pool();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dht_loop_runs_on_tick_while_idle_and_under_packet_flood() {
+        let harness = SimNetHarness::new(0x4150);
+        harness.add_interface("eth0", vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10))]);
+        harness.add_interface("peer0", vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20))]);
+        let tls = StrictTlsConfig::with_custom_roots(std::iter::empty())
+            .unwrap_or_else(|e| panic!("tls init failed: {e}"));
+        let bound_udp = Arc::new(parking_lot::Mutex::new(None));
+        let base_transport: Arc<dyn NetTransport> = Arc::new(harness.transport(
+            CompartmentPolicy::Clearnet {
+                dns_policy: DnsPolicy::InterfaceDnsOnly,
+            },
+            "eth0",
+            tls.clone(),
+        ));
+        let transport: Arc<dyn NetTransport> = Arc::new(CaptureUdpTransport {
+            inner: base_transport,
+            bound_udp: Arc::clone(&bound_udp),
+        });
+        let peer_transport = harness.transport(
+            CompartmentPolicy::Clearnet {
+                dns_policy: DnsPolicy::InterfaceDnsOnly,
+            },
+            "peer0",
+            tls.clone(),
+        );
+        let sim_clock = SimClock::new();
+        let clock_dyn: Arc<dyn Clock> = Arc::new(sim_clock.clone());
+        let backend = Arc::new(SimStorageBackend::new(SimDisk::new(
+            SimDiskConfig::default(),
+            15,
+        )));
+        let disk = Arc::new(BtDiskEngine::with_backend(
+            DiskConfig::default(),
+            backend as Arc<dyn StorageBackend>,
+            Arc::clone(&clock_dyn),
+        ));
+        let state: Arc<dyn StateStore> = Arc::new(EphemeralStateStore::new_locked());
+        let mut opts = SessionOptions::new(
+            SessionConfig {
+                swarm_shards: 1,
+                mse_policy: MsePolicy::Disabled,
+                ..SessionConfig::default()
+            },
+            tls,
+        );
+        opts.enable_dht = true;
+        opts.enable_dht_socket = true;
+        opts.enable_tcp_listener = false;
+        opts.enable_utp = false;
+        let handle = SessionSupervisor::start(opts, clock_dyn, transport, disk, state)
+            .await
+            .unwrap_or_else(|e| panic!("start failed: {e}"));
+
+        // Wait until the DHT socket has bound.
+        let mut bound_addr = None;
+        for _ in 0..100 {
+            if let Some(a) = *bound_udp.lock() {
+                bound_addr = Some(a);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let dht_addr = bound_addr.unwrap_or_else(|| panic!("dht socket did not bind"));
+        let dht = handle
+            .inner
+            .dht_engine
+            .as_ref()
+            .unwrap_or_else(|| panic!("dht engine missing"))
+            .clone();
+
+        // 1) Idle tick check (`active_lookups` is empty): seeding a bootstrap query must expire
+        // via `on_tick` as virtual time advances in 1s increments.
+        let now = sim_clock.now_ms();
+        let _ = dht
+            .lock()
+            .bootstrap(&[SocketAddr::from(([93, 184, 216, 1], 6881))], now);
+        assert!(dht.lock().active_query_count() > 0);
+        for _ in 0..20 {
+            sim_clock.advance_ms(1_000);
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            if dht.lock().active_query_count() == 0 {
+                break;
+            }
+        }
+        assert_eq!(
+            dht.lock().active_query_count(),
+            0,
+            "DHT on_tick must fire while active_lookups is empty (idle)"
+        );
+
+        // 2) Packet flood (> 1 pkt/s) check: send packets continuously to the DHT socket every
+        // 100ms of virtual time and verify `next_tick_at_ms` still fires `on_tick`.
+        let flood_sock = peer_transport
+            .bind_udp(0)
+            .await
+            .unwrap_or_else(|e| panic!("flood bind failed: {e}"));
+        let flood_now = sim_clock.now_ms();
+        let _ = dht
+            .lock()
+            .bootstrap(&[SocketAddr::from(([93, 184, 216, 2], 6881))], flood_now);
+        assert!(dht.lock().active_query_count() > 0);
+
+        let target = TargetEndpoint::SocketAddr(dht_addr);
+        for _ in 0..150 {
+            let _ = flood_sock.send_to(b"d1:y1:q1:qd", &target).await;
+            harness.deliver_due_now();
+            sim_clock.advance_ms(100);
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            if dht.lock().active_query_count() == 0 {
+                break;
+            }
+        }
+        assert_eq!(
+            dht.lock().active_query_count(),
+            0,
+            "DHT on_tick must not starve under >1 pkt/s traffic"
+        );
+
         handle.shutdown().await;
     }
 }

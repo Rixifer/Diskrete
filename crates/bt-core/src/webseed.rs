@@ -276,6 +276,16 @@ impl WebSeedClient {
                     if len == 0 {
                         continue;
                     }
+                    let len_usize = usize::try_from(len).map_err(|_| {
+                        CoreError::Net(NetError::PolicyRejected(
+                            "webseed slice length exceeds usize".to_owned(),
+                        ))
+                    })?;
+                    if out.len().saturating_add(len_usize) > self.config.max_body_bytes {
+                        return Err(CoreError::Net(NetError::PolicyRejected(
+                            "webseed piece exceeds max_body_bytes".to_owned(),
+                        )));
+                    }
                     let file_len = metainfo
                         .files
                         .get(file_index)
@@ -302,6 +312,11 @@ impl WebSeedClient {
                             Some(torrent_scope.as_str()),
                         )
                         .await?;
+                    if out.len().saturating_add(chunk.len()) > self.config.max_body_bytes {
+                        return Err(CoreError::Net(NetError::PolicyRejected(
+                            "webseed piece exceeds max_body_bytes".to_owned(),
+                        )));
+                    }
                     out.extend_from_slice(&chunk);
                 }
             }
@@ -999,4 +1014,84 @@ fn encode_base64_str(input: &[u8]) -> String {
         i = i.saturating_add(3);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use bt_bencode::{BencodeValue, encode_value};
+    use bt_metainfo::parse_torrent;
+    use bt_net::{
+        CompartmentPolicy, DnsPolicy, NetError, PrivacyPolicy, SimNetHarness, StrictTlsConfig,
+    };
+    use sha1::{Digest as _, Sha1};
+
+    use super::{WebSeedClient, WebSeedConfig};
+    use crate::CoreError;
+
+    #[tokio::test]
+    async fn fetch_piece_enforces_cumulative_max_body_bytes_across_file_spans() {
+        let harness = SimNetHarness::new(0x11_0011);
+        harness.add_interface(
+            "eth0",
+            vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 2))],
+        );
+        let tls = StrictTlsConfig::with_custom_roots(std::iter::empty())
+            .unwrap_or_else(|e| panic!("tls init: {e}"));
+        let tr = Arc::new(harness.transport(
+            CompartmentPolicy::Clearnet {
+                dns_policy: DnsPolicy::InterfaceDnsOnly,
+            },
+            "eth0",
+            tls,
+        ));
+
+        let client = WebSeedClient::new(
+            tr,
+            StrictTlsConfig::with_custom_roots(std::iter::empty())
+                .unwrap_or_else(|e| panic!("tls: {e}")),
+            PrivacyPolicy::default(),
+            WebSeedConfig {
+                max_body_bytes: 1_024,
+                ..WebSeedConfig::default()
+            },
+        )
+        .with_allow_insecure_http(true);
+
+        // Two 8 KiB files sharing a single 16 KiB piece (piece 0 has two FileSlice spans of 8_192).
+        let piece_data = [0xAA_u8; 16_384];
+        let digest: [u8; 20] = Sha1::digest(piece_data).into();
+        let make_file = |name: &str| {
+            let mut d = BTreeMap::new();
+            d.insert(b"length".to_vec(), BencodeValue::Int(8_192));
+            d.insert(
+                b"path".to_vec(),
+                BencodeValue::List(vec![BencodeValue::Bytes(name.as_bytes().to_vec())]),
+            );
+            BencodeValue::Dict(d)
+        };
+        let mut info = BTreeMap::new();
+        info.insert(b"name".to_vec(), BencodeValue::Bytes(b"bundle".to_vec()));
+        info.insert(b"piece length".to_vec(), BencodeValue::Int(16_384));
+        info.insert(b"pieces".to_vec(), BencodeValue::Bytes(digest.to_vec()));
+        info.insert(
+            b"files".to_vec(),
+            BencodeValue::List(vec![make_file("a.bin"), make_file("b.bin")]),
+        );
+        let mut root = BTreeMap::new();
+        root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+        let meta = parse_torrent(&encode_value(&BencodeValue::Dict(root)))
+            .unwrap_or_else(|e| panic!("parse torrent: {e}"));
+
+        let err = client
+            .fetch_piece_for_origin("http://198.51.100.10:8080/dl/", &meta, 0, false)
+            .await;
+        assert!(matches!(
+            err,
+            Err(CoreError::Net(NetError::PolicyRejected(ref msg)))
+                if msg.contains("max_body_bytes")
+        ));
+    }
 }

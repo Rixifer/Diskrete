@@ -81,21 +81,34 @@ pub(super) async fn dispatch_torrent_route<S: StreamIo>(
         ("POST", "/api/v1/torrents") => {
             check_rbac_scope(auth.scope, ApiAction::AddTorrent, del_files_allowed)?;
             let add_req: AddTorrentRequest = parse_json_body(&req.body)?;
-            let opt_meta: OptionalAddAutomation =
-                serde_json::from_slice(&req.body).unwrap_or_default();
+            let opt_meta: OptionalAddAutomation = parse_json_body(&req.body)?;
+            let clean_cat = opt_meta
+                .category
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(bt_core::sanitize_category_name)
+                .transpose()?;
+            let clean_tags = opt_meta
+                .tags
+                .map(bt_core::sanitize_tags)
+                .transpose()?
+                .unwrap_or_default();
+            let has_automation_meta = clean_cat.is_some() || !clean_tags.is_empty();
             let mut sanitized_save = runtime.validate_save_path(&add_req.save_path, auth.scope)?;
             let auto_tmm = opt_meta.auto_tmm.unwrap_or(false);
             if auto_tmm {
-                let candidate = if let Some(ref cat) = opt_meta.category {
-                    let clean_cat = bt_core::sanitize_category_name(cat)?;
+                let candidate = if let Some(ref cat_name) = clean_cat {
                     let found = runtime
                         .automation
                         .list_categories()
                         .into_iter()
-                        .find(|c| c.name == clean_cat)
-                        .ok_or(ControlError::Automation(
-                            bt_core::AutomationError::UnknownCategory(clean_cat),
-                        ))?;
+                        .find(|c| &c.name == cat_name)
+                        .ok_or_else(|| {
+                            ControlError::Automation(bt_core::AutomationError::UnknownCategory(
+                                cat_name.clone(),
+                            ))
+                        })?;
                     found.save_path
                 } else {
                     runtime.automation.default_save_path()
@@ -186,27 +199,30 @@ pub(super) async fn dispatch_torrent_route<S: StreamIo>(
                 ));
             }
 
-            if opt_meta.category.is_some() || opt_meta.tags.is_some() || auto_tmm {
-                let clean_tags = opt_meta
-                    .tags
-                    .map(bt_core::sanitize_tags)
-                    .transpose()?
-                    .unwrap_or_default();
-                let _ = runtime.automation.record_added_metadata(
-                    tid,
-                    opt_meta.category,
-                    clean_tags,
-                    auto_tmm,
-                    &sanitized_save,
-                )?;
+            let post_add: Result<(), ControlError> = async {
+                if has_automation_meta || auto_tmm {
+                    let _ = runtime.automation.record_added_metadata(
+                        tid,
+                        clean_cat,
+                        clean_tags,
+                        auto_tmm,
+                        &sanitized_save,
+                    )?;
+                }
+                if let Some(seq) = add_req.sequential {
+                    runtime
+                        .session
+                        .set_sequential(tid, seq)
+                        .await
+                        .map_err(|e| ControlError::Api(ApiError::Core(e)))?;
+                }
+                Ok(())
             }
-
-            if let Some(seq) = add_req.sequential {
-                runtime
-                    .session
-                    .set_sequential(tid, seq)
-                    .await
-                    .map_err(|e| ControlError::Api(ApiError::Core(e)))?;
+            .await;
+            if let Err(err) = post_add {
+                let _ = runtime.session.remove_torrent(tid, false).await;
+                runtime.automation.remove_torrent_metadata(tid);
+                return Err(err);
             }
             apply_matching_tracker_policy(runtime, tid).await;
 

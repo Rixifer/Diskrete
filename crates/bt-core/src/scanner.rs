@@ -680,14 +680,28 @@ fn collect_ascii_and_utf16_strings(sample: &[u8]) -> Vec<String> {
 }
 
 fn contains_unc_path(lower: &str) -> bool {
-    if let Some(pos) = lower.find("\\\\") {
-        let rest = lower.get(pos.saturating_add(2)..).unwrap_or("");
-        return rest
+    let mut rest = lower;
+    while let Some(pos) = rest.find("\\\\") {
+        let after = rest.get(pos.saturating_add(2)..).unwrap_or("");
+        if after
             .chars()
             .next()
-            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '.');
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '.')
+        {
+            return true;
+        }
+        rest = after;
     }
     false
+}
+
+fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
 }
 
 /// Runs Tier-1 zero-network static checks against the leading bytes of a downloaded file:
@@ -701,8 +715,6 @@ pub fn inspect_static_threats(rel_path: &str, sample: &[u8], file_len: u64) -> V
     }
 
     let ext = clean_normalized_extension(rel_path).unwrap_or_default();
-    let text_lossy = String::from_utf8_lossy(sample);
-    let lower_sample = text_lossy.to_ascii_lowercase();
 
     // 1. Windows Shortcut (.lnk) target/argument inspection (ASCII + UTF-16LE).
     if ext == "lnk" || sample.starts_with(&WIN_LNK_HEADER) {
@@ -739,12 +751,14 @@ pub fn inspect_static_threats(rel_path: &str, sample: &[u8], file_len: u64) -> V
         }
     }
 
-    // 2. .url / .scf remote IconFile or dangerous URI handler check.
+    // 2. .url / .scf remote IconFile or dangerous URI handler check (skip 128 KiB UTF-8/lowercase
+    // allocation on binary/non-shortcut files unless magic header or extension matches).
     if ext == "url"
         || ext == "scf"
-        || lower_sample.contains("[internetshortcut]")
-        || lower_sample.contains("[shell]")
+        || contains_ascii_ci(sample, b"[internetshortcut]")
+        || contains_ascii_ci(sample, b"[shell]")
     {
+        let text_lossy = String::from_utf8_lossy(sample);
         for line in text_lossy.lines() {
             let trimmed = line.trim();
             let lower_line = trimmed.to_ascii_lowercase();
@@ -2084,5 +2098,22 @@ mod tests {
                 .map(|v| (v.risk_level, v.default_selected)),
             Some((FilenameRiskLevel::HighRisk, false))
         );
+    }
+
+    #[test]
+    fn contains_unc_path_scans_past_leading_non_unc_backslashes() {
+        assert!(!contains_unc_path("plain \\\\ text"));
+        assert!(contains_unc_path(
+            "prefix \\\\ spaced then \\\\fileserver.local\\share"
+        ));
+        assert!(contains_unc_path("\\\\192.168.1.10\\public"));
+
+        // .lnk carrying `\\ ` followed later by `\\server\share` triggers warning, while clean
+        // binary sample skips UTF-8 allocation and produces zero warnings.
+        let mut lnk_sample = WIN_LNK_HEADER.to_vec();
+        lnk_sample.extend_from_slice(b"note \\\\ here and \\\\corp-fs\\drop\\x");
+        let w = inspect_static_threats("shortcut.lnk", &lnk_sample, lnk_sample.len() as u64);
+        assert!(w.iter().any(|m| m.contains("UNC")));
+        assert!(inspect_static_threats("movie.mkv", &[0x1A, 0x45, 0xDF, 0xA3], 4).is_empty());
     }
 }

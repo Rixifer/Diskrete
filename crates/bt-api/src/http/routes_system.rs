@@ -8,13 +8,16 @@ use bt_net::CompartmentPolicy;
 use serde::Deserialize;
 use zeroize::Zeroize as _;
 
-use super::routes_automation::{handle_put_admin_hooks, persist_scheduler};
+use super::routes_automation::{handle_put_admin_hooks, persist_meta_json};
 use super::types::{
     AdminNetworkUpdateRequest, AdminNetworkUpdateResponse, ConnectionAction, CreatePairQrRequest,
-    DiagnosticsBundle, DiagnosticsScheduleSummary, LoginRequest, MintTokenRequest,
-    PairExchangeRequest, ParsedHttpRequest, PrivacyHealthView, StatusResponse,
+    DebugLogConfigPatch, DebugLogStatusView, DiagnosticsBundle, DiagnosticsScheduleSummary,
+    LoginRequest, MintTokenRequest, PairExchangeRequest, ParsedHttpRequest, PrivacyHealthView,
+    StatusResponse,
 };
-use super::wire::{current_unix_secs, parse_json_body, write_json_response};
+use super::wire::{
+    current_unix_secs, parse_json_body, parse_query_params, split_target, write_json_response,
+};
 use super::{ApiRuntime, evaluate_compartment_assurance};
 use crate::auth::{
     ApiAction, AuthContext, IssuedCredential, QrPairingTicket, TokenMetadata, check_rbac_scope,
@@ -161,10 +164,61 @@ pub(super) async fn dispatch_system_route<S: StreamIo>(
                     alt_limits: sched.alt_limits,
                     active_minute_count: sched.active_minute_count(),
                 },
+                debug_mode_enabled: runtime
+                    .debug_log_service()
+                    .is_some_and(|svc| svc.is_enabled()),
                 recent_log_lines: runtime.recent_diagnostics_log_lines(),
                 redaction_notice: "Passkeys, tokens, tracker URLs, peer IPs, torrent names, and user home directories are omitted or redacted.".to_owned(),
             };
             write_json_response(stream, 200, &bundle, &[], false).await?;
+            Ok(ConnectionAction::KeepAlive)
+        }
+        ("GET", "/api/v1/diagnostics/logs") => {
+            check_rbac_scope(auth.scope, ApiAction::ManageAutomation, del_files_allowed)?;
+            let (_, raw_query) = split_target(&req.raw_target);
+            let query = parse_query_params(raw_query);
+            let limit = query
+                .get("limit")
+                .and_then(|v| v.parse::<usize>().ok())
+                .map_or(200, |n| n.clamp(1, 500));
+            let status = if let Some(svc) = runtime.debug_log_service() {
+                svc.status_and_tail(limit).await?
+            } else {
+                let lines: Vec<String> = runtime
+                    .recent_diagnostics_log_lines()
+                    .into_iter()
+                    .take(limit)
+                    .collect();
+                DebugLogStatusView {
+                    enabled: false,
+                    log_path: String::new(),
+                    log_dir: String::new(),
+                    file_size_bytes: 0,
+                    max_bytes: 0,
+                    lines,
+                    redaction_notice: "Passkeys, tokens, tracker URLs, peer IPs, torrent names, and user home directories are omitted or redacted.".to_owned(),
+                }
+            };
+            write_json_response(stream, 200, &status, &[], false).await?;
+            Ok(ConnectionAction::KeepAlive)
+        }
+        ("PUT", "/api/v1/diagnostics/debug-mode") => {
+            check_rbac_scope(auth.scope, ApiAction::ManageAutomation, del_files_allowed)?;
+            let patch: DebugLogConfigPatch = parse_json_body(&req.body)?;
+            let svc = runtime.debug_log_service().ok_or_else(|| {
+                ControlError::BadRequest("debug logging service is not initialized".to_owned())
+            })?;
+            let status = svc.set_enabled(patch.enabled).await?;
+            write_json_response(stream, 200, &status, &[], false).await?;
+            Ok(ConnectionAction::KeepAlive)
+        }
+        ("POST", "/api/v1/diagnostics/logs/clear") => {
+            check_rbac_scope(auth.scope, ApiAction::ManageAutomation, del_files_allowed)?;
+            let svc = runtime.debug_log_service().ok_or_else(|| {
+                ControlError::BadRequest("debug logging service is not initialized".to_owned())
+            })?;
+            let status = svc.clear().await?;
+            write_json_response(stream, 200, &status, &[], false).await?;
             Ok(ConnectionAction::KeepAlive)
         }
         ("POST", "/api/v1/auth/pair-qr") => {
@@ -277,58 +331,40 @@ pub(super) async fn dispatch_system_route<S: StreamIo>(
             } else {
                 parse_json_body(&req.body)?
             };
-            let (compartment_changed, roots_changed, pending_approved_roots) =
-                apply_admin_network_update(runtime, &patch, auth.scope)?;
-            // Persist network settings and approved_save_roots before setting `respawn_required`
-            // or exposing updated roots in memory, so neither the supervisor nor polling callers
-            // can observe a stale DB state or non-respawned old engine with new roots.
-            if let Some(ref updated_roots) = pending_approved_roots {
+            let prepared = prepare_admin_network_update(runtime, &patch, auth.scope)?;
+            // Persist network settings, approved_save_roots, and scheduler BEFORE mutating
+            // in-memory state or exposing updated roots / `respawn_required`, so neither the
+            // supervisor nor polling callers can observe unpersisted mutations or partial state
+            // if `StateStore::save_meta` fails.
+            if let Some(ref updated_roots) = prepared.pending_approved_roots {
                 let root_strings: Vec<String> = updated_roots
                     .iter()
                     .map(|p| p.to_string_lossy().into_owned())
                     .collect();
-                if let Ok(roots_bytes) = serde_json::to_vec(&root_strings) {
-                    let _ = runtime
-                        .session
-                        .state()
-                        .save_meta("approved_save_roots", &roots_bytes)
-                        .await;
-                }
+                persist_meta_json(runtime, "approved_save_roots", &root_strings).await?;
             }
-            if let Ok(net_bytes) = serde_json::to_vec(&runtime.automation.network_settings()) {
-                let _ = runtime
-                    .session
-                    .state()
-                    .save_meta("network_settings", &net_bytes)
-                    .await;
+            let preview_net = merge_network_settings_snapshot(
+                runtime.automation.network_settings(),
+                &prepared.net_patch,
+            );
+            persist_meta_json(runtime, "network_settings", &preview_net).await?;
+            if let Some(ref next_sched) = prepared.next_scheduler {
+                persist_meta_json(runtime, "automation_schedule", next_sched).await?;
             }
-            if patch.max_download_kib_s.is_some() || patch.max_upload_kib_s.is_some() {
-                persist_scheduler(runtime).await;
-            }
-            if compartment_changed {
-                runtime.restart_required.store(true, Ordering::Release);
-                runtime.respawn_required.store(true, Ordering::Release);
-            }
-            if let Some(updated_roots) = pending_approved_roots {
-                let mut guard = runtime.approved_save_roots.write();
-                runtime.respawn_required.store(true, Ordering::Release);
-                *guard = updated_roots;
-            } else if roots_changed {
-                runtime.respawn_required.store(true, Ordering::Release);
-            }
+            apply_prepared_admin_network_update(runtime, &prepared)?;
             let restart_required = runtime.restart_required.load(Ordering::Acquire);
             let respawn_required = runtime.respawn_required.load(Ordering::Acquire);
             let live_compartment = compartment_policy_label(runtime.session.compartment_policy());
             let live_compartment_ready = runtime.session.is_compartment_ready();
             let payload = AdminNetworkUpdateResponse {
                 updated: "network".to_owned(),
-                applied: !compartment_changed && !roots_changed,
-                restart_required: if compartment_changed {
+                applied: !prepared.compartment_changed && !prepared.roots_changed,
+                restart_required: if prepared.compartment_changed {
                     true
                 } else {
                     restart_required
                 },
-                respawn_required: if compartment_changed || roots_changed {
+                respawn_required: if prepared.compartment_changed || prepared.roots_changed {
                     true
                 } else {
                     respawn_required
@@ -757,11 +793,22 @@ fn api_secret_vault_key(key: &str) -> Result<String, ControlError> {
     Ok(format!("{API_SECRET_NAMESPACE}{key}"))
 }
 
-fn apply_admin_network_update(
+struct PreparedAdminNetworkUpdate {
+    compartment_changed: bool,
+    roots_changed: bool,
+    pending_approved_roots: Option<Vec<PathBuf>>,
+    validated_default_save: Option<String>,
+    auto_tmm_enabled: Option<bool>,
+    next_disk_policy: Option<DiskSpacePolicy>,
+    next_scheduler: Option<AltSpeedScheduler>,
+    net_patch: NetworkSettingsSnapshot,
+}
+
+fn prepare_admin_network_update(
     runtime: &Arc<ApiRuntime>,
     patch: &AdminNetworkUpdateRequest,
     scope: RbacScope,
-) -> Result<(bool, bool, Option<Vec<PathBuf>>), ControlError> {
+) -> Result<PreparedAdminNetworkUpdate, ControlError> {
     if patch.strict_kill_switch == Some(false) {
         return Err(ControlError::BadRequest(
             "strict_kill_switch cannot be disabled; compartments always fail closed".to_owned(),
@@ -927,18 +974,13 @@ fn apply_admin_network_update(
         }
     }
 
-    if let Some(ref sp) = validated_default_save {
-        let _ = runtime
-            .automation
-            .set_default_save_path(sp, patch.auto_tmm_enabled)?;
-    } else if let Some(auto_tmm) = patch.auto_tmm_enabled {
+    if validated_default_save.is_none() && patch.auto_tmm_enabled.is_some() {
         let cur = runtime.automation.default_save_path();
-        let _ = runtime
-            .automation
-            .set_default_save_path(&cur, Some(auto_tmm))?;
+        let _ = bt_state::sanitize_resume_save_path(&cur)
+            .map_err(|e| ControlError::InvalidSavePath(e.to_string()))?;
     }
 
-    if patch.pre_start_space_check.is_some()
+    let next_disk_policy = if patch.pre_start_space_check.is_some()
         || patch.min_free_space_reserve_bytes.is_some()
         || patch.min_free_space_reserve_mib.is_some()
     {
@@ -951,10 +993,12 @@ fn apply_admin_network_update(
         } else if let Some(mib) = patch.min_free_space_reserve_mib {
             dp.min_free_space_reserve_bytes = mib.saturating_mul(1024 * 1024);
         }
-        runtime.automation.set_disk_space_policy(dp);
-    }
+        Some(dp)
+    } else {
+        None
+    };
 
-    if patch.max_download_kib_s.is_some() || patch.max_upload_kib_s.is_some() {
+    let next_scheduler = if patch.max_download_kib_s.is_some() || patch.max_upload_kib_s.is_some() {
         let mut sched = runtime.automation.scheduler();
         if let Some(dl) = patch.max_download_kib_s {
             sched.normal_limits.download_kib_s = dl;
@@ -962,10 +1006,12 @@ fn apply_admin_network_update(
         if let Some(ul) = patch.max_upload_kib_s {
             sched.normal_limits.upload_kib_s = ul;
         }
-        runtime.automation.set_scheduler(sched);
-    }
+        Some(sched)
+    } else {
+        None
+    };
 
-    let compartment_or_listener_changed = patch.compartment_mode.is_some()
+    let compartment_changed = patch.compartment_mode.is_some()
         || patch.vpn_interface_name.is_some()
         || patch.suppress_v6_if_v4_only.is_some()
         || patch.address_family.is_some()
@@ -988,39 +1034,173 @@ fn apply_admin_network_update(
         || patch.vpn_nat_pmp_enabled.is_some()
         || patch.vpn_nat_pmp_gateway.is_some();
 
-    runtime
-        .automation
-        .update_network_settings(NetworkSettingsSnapshot {
-            compartment_mode: patch.compartment_mode.clone(),
-            vpn_interface_name: patch.vpn_interface_name.clone(),
-            strict_kill_switch: Some(true),
-            suppress_v6_if_v4_only: patch.suppress_v6_if_v4_only,
-            address_family: patch.address_family.clone(),
-            dns_policy: patch.dns_policy.clone(),
-            stealth_mode: patch.stealth_mode,
-            encryption_policy: patch.encryption_policy.clone(),
-            bep27_private_lockdown: patch.bep27_private_lockdown,
-            lan_https_enabled: patch.lan_https_enabled,
-            lan_bind_ip: patch.lan_bind_ip.clone(),
-            lan_bind_port: patch.lan_bind_port,
-            staging_dir: validated_staging,
-            vpn_nat_pmp_enabled: patch.vpn_nat_pmp_enabled,
-            vpn_nat_pmp_gateway: patch.vpn_nat_pmp_gateway.clone(),
-            doh_or_dot_endpoints: patch.doh_or_dot_endpoints.clone(),
-            socks5_host: patch.socks5_host.clone(),
-            socks5_port: patch.socks5_port,
-            socks5_proxy_hostnames: patch.socks5_proxy_hostnames,
-            socks5_udp_associate: patch.socks5_udp_associate,
-            socks5_bind_interface: patch.socks5_bind_interface.clone(),
-            i2p_sam_endpoint: patch.i2p_sam_endpoint.clone(),
-            listen_port: patch.listen_port,
-            enable_tcp_listener: patch.enable_tcp_listener,
-            enable_utp: patch.enable_utp,
-            enable_dht: patch.enable_dht,
-        });
-    Ok((
-        compartment_or_listener_changed,
+    let net_patch = NetworkSettingsSnapshot {
+        compartment_mode: patch.compartment_mode.clone(),
+        vpn_interface_name: patch.vpn_interface_name.clone(),
+        strict_kill_switch: Some(true),
+        suppress_v6_if_v4_only: patch.suppress_v6_if_v4_only,
+        address_family: patch.address_family.clone(),
+        dns_policy: patch.dns_policy.clone(),
+        stealth_mode: patch.stealth_mode,
+        encryption_policy: patch.encryption_policy.clone(),
+        bep27_private_lockdown: patch.bep27_private_lockdown,
+        lan_https_enabled: patch.lan_https_enabled,
+        lan_bind_ip: patch.lan_bind_ip.clone(),
+        lan_bind_port: patch.lan_bind_port,
+        staging_dir: validated_staging,
+        vpn_nat_pmp_enabled: patch.vpn_nat_pmp_enabled,
+        vpn_nat_pmp_gateway: patch.vpn_nat_pmp_gateway.clone(),
+        doh_or_dot_endpoints: patch.doh_or_dot_endpoints.clone(),
+        socks5_host: patch.socks5_host.clone(),
+        socks5_port: patch.socks5_port,
+        socks5_proxy_hostnames: patch.socks5_proxy_hostnames,
+        socks5_udp_associate: patch.socks5_udp_associate,
+        socks5_bind_interface: patch.socks5_bind_interface.clone(),
+        i2p_sam_endpoint: patch.i2p_sam_endpoint.clone(),
+        listen_port: patch.listen_port,
+        enable_tcp_listener: patch.enable_tcp_listener,
+        enable_utp: patch.enable_utp,
+        enable_dht: patch.enable_dht,
+    };
+
+    Ok(PreparedAdminNetworkUpdate {
+        compartment_changed,
         roots_changed,
         pending_approved_roots,
-    ))
+        validated_default_save,
+        auto_tmm_enabled: patch.auto_tmm_enabled,
+        next_disk_policy,
+        next_scheduler,
+        net_patch,
+    })
+}
+
+fn normalize_optional_trimmed(dst: &mut Option<String>, src: Option<&String>) {
+    if let Some(raw) = src {
+        let trimmed = raw.trim().to_owned();
+        *dst = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        };
+    }
+}
+
+fn merge_network_settings_snapshot(
+    mut cur: NetworkSettingsSnapshot,
+    patch: &NetworkSettingsSnapshot,
+) -> NetworkSettingsSnapshot {
+    if patch.compartment_mode.is_some() {
+        cur.compartment_mode.clone_from(&patch.compartment_mode);
+    }
+    if patch.vpn_interface_name.is_some() {
+        cur.vpn_interface_name.clone_from(&patch.vpn_interface_name);
+    }
+    if patch.strict_kill_switch.is_some() {
+        cur.strict_kill_switch = patch.strict_kill_switch;
+    }
+    if patch.suppress_v6_if_v4_only.is_some() {
+        cur.suppress_v6_if_v4_only = patch.suppress_v6_if_v4_only;
+    }
+    if patch.address_family.is_some() {
+        cur.address_family.clone_from(&patch.address_family);
+    }
+    if patch.dns_policy.is_some() {
+        cur.dns_policy.clone_from(&patch.dns_policy);
+    }
+    if patch.stealth_mode.is_some() {
+        cur.stealth_mode = patch.stealth_mode;
+    }
+    if patch.encryption_policy.is_some() {
+        cur.encryption_policy.clone_from(&patch.encryption_policy);
+    }
+    if patch.bep27_private_lockdown.is_some() {
+        cur.bep27_private_lockdown = patch.bep27_private_lockdown;
+    }
+    if patch.lan_https_enabled.is_some() {
+        cur.lan_https_enabled = patch.lan_https_enabled;
+    }
+    if patch.lan_bind_ip.is_some() {
+        cur.lan_bind_ip.clone_from(&patch.lan_bind_ip);
+    }
+    if patch.lan_bind_port.is_some() {
+        cur.lan_bind_port = patch.lan_bind_port;
+    }
+    normalize_optional_trimmed(&mut cur.staging_dir, patch.staging_dir.as_ref());
+    if patch.vpn_nat_pmp_enabled.is_some() {
+        cur.vpn_nat_pmp_enabled = patch.vpn_nat_pmp_enabled;
+    }
+    normalize_optional_trimmed(
+        &mut cur.vpn_nat_pmp_gateway,
+        patch.vpn_nat_pmp_gateway.as_ref(),
+    );
+    normalize_optional_trimmed(
+        &mut cur.doh_or_dot_endpoints,
+        patch.doh_or_dot_endpoints.as_ref(),
+    );
+    normalize_optional_trimmed(&mut cur.socks5_host, patch.socks5_host.as_ref());
+    if patch.socks5_port.is_some() {
+        cur.socks5_port = patch.socks5_port;
+    }
+    if patch.socks5_proxy_hostnames.is_some() {
+        cur.socks5_proxy_hostnames = patch.socks5_proxy_hostnames;
+    }
+    if patch.socks5_udp_associate.is_some() {
+        cur.socks5_udp_associate = patch.socks5_udp_associate;
+    }
+    normalize_optional_trimmed(
+        &mut cur.socks5_bind_interface,
+        patch.socks5_bind_interface.as_ref(),
+    );
+    normalize_optional_trimmed(&mut cur.i2p_sam_endpoint, patch.i2p_sam_endpoint.as_ref());
+    if patch.listen_port.is_some() {
+        cur.listen_port = patch.listen_port;
+    }
+    if patch.enable_tcp_listener.is_some() {
+        cur.enable_tcp_listener = patch.enable_tcp_listener;
+    }
+    if patch.enable_utp.is_some() {
+        cur.enable_utp = patch.enable_utp;
+    }
+    if patch.enable_dht.is_some() {
+        cur.enable_dht = patch.enable_dht;
+    }
+    cur
+}
+
+fn apply_prepared_admin_network_update(
+    runtime: &Arc<ApiRuntime>,
+    prepared: &PreparedAdminNetworkUpdate,
+) -> Result<(), ControlError> {
+    if let Some(ref sp) = prepared.validated_default_save {
+        let _ = runtime
+            .automation
+            .set_default_save_path(sp, prepared.auto_tmm_enabled)?;
+    } else if let Some(auto_tmm) = prepared.auto_tmm_enabled {
+        let cur = runtime.automation.default_save_path();
+        let _ = runtime
+            .automation
+            .set_default_save_path(&cur, Some(auto_tmm))?;
+    }
+    if let Some(dp) = prepared.next_disk_policy {
+        runtime.automation.set_disk_space_policy(dp);
+    }
+    if let Some(ref sched) = prepared.next_scheduler {
+        runtime.automation.set_scheduler(sched.clone());
+    }
+    runtime
+        .automation
+        .update_network_settings(prepared.net_patch.clone());
+    if prepared.compartment_changed {
+        runtime.restart_required.store(true, Ordering::Release);
+        runtime.respawn_required.store(true, Ordering::Release);
+    }
+    if let Some(ref updated_roots) = prepared.pending_approved_roots {
+        let mut guard = runtime.approved_save_roots.write();
+        runtime.respawn_required.store(true, Ordering::Release);
+        guard.clone_from(updated_roots);
+    } else if prepared.roots_changed {
+        runtime.respawn_required.store(true, Ordering::Release);
+    }
+    Ok(())
 }

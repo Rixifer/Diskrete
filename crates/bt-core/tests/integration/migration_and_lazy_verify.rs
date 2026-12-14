@@ -11,6 +11,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bt_bencode::{BencodeValue, encode_value};
@@ -647,6 +648,83 @@ fn unix_migration_scanner_rejects_symlinked_root_and_skips_symlinked_files() {
     )
     .unwrap_or_else(|e| panic!("scan real_src failed: {e}"));
     assert_eq!(plan.summary.total_found, 0);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn m2_preview_scan_omits_raw_torrent_bytes_and_remaps_unc_case_insensitively() {
+    let root = unique_temp_dir("m2_preview_unc");
+    let bt_backup = root.join("BT_backup");
+    let save_dir = root.join("save");
+    std::fs::create_dir_all(&bt_backup).unwrap_or_else(|e| panic!("mkdir bt_backup: {e}"));
+    std::fs::create_dir_all(&save_dir).unwrap_or_else(|e| panic!("mkdir save: {e}"));
+
+    let (raw, meta) = build_v1_torrent_bytes("m2.bin", 16_384, &[("m2.bin", 0x5A, 16_384)], false);
+    let h = lower_hex(&meta.info_hashes.primary_v1_or_truncated().0);
+    write_file_bytes(&bt_backup.join(format!("{h}.torrent")), &raw);
+
+    let mut fr_map: BTreeMap<Vec<u8>, BencodeValue> = BTreeMap::new();
+    fr_map.insert(
+        b"qBt-savePath".to_vec(),
+        BencodeValue::Bytes(b"\\\\FILE-SRV\\Share\\Downloads".to_vec()),
+    );
+    write_file_bytes(
+        &bt_backup.join(format!("{h}.fastresume")),
+        &encode_value(&BencodeValue::Dict(fr_map)),
+    );
+
+    let opts = MigrationScanOptions {
+        source_kind: MigrationSourceKind::QBittorrent,
+        path_remaps: vec![PathRemapRule {
+            from_prefix: "\\\\file-srv\\share\\downloads".to_owned(),
+            to_prefix: save_dir.to_string_lossy().into_owned(),
+        }],
+        ..MigrationScanOptions::default()
+    };
+
+    let parser: Arc<dyn bt_core::ParserBackend> = Arc::new(bt_core::InProcessParser);
+    let preview_plan = bt_core::migration::scan_client_directory_async(
+        root.clone(),
+        HashSet::new(),
+        opts.clone(),
+        Arc::clone(&parser),
+        true,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("preview scan failed: {e}"));
+    assert_eq!(preview_plan.summary.total_found, 1);
+    assert_eq!(
+        preview_plan
+            .entries
+            .first()
+            .map(|e| e.preview.remapped_save_path.as_str()),
+        Some(save_dir.to_string_lossy().as_ref())
+    );
+    assert!(
+        preview_plan
+            .entries
+            .iter()
+            .all(|e| e.raw_torrent_bytes.is_none()),
+        "preview-only scan must not retain raw_torrent_bytes in RAM"
+    );
+
+    let full_plan = bt_core::migration::scan_client_directory_async(
+        root.clone(),
+        HashSet::new(),
+        opts,
+        parser,
+        false,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("full scan failed: {e}"));
+    assert!(
+        full_plan
+            .entries
+            .first()
+            .is_some_and(|e| e.raw_torrent_bytes.is_some()),
+        "non-preview scan for importable item retains raw_torrent_bytes"
+    );
 
     let _ = std::fs::remove_dir_all(&root);
 }

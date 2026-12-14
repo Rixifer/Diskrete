@@ -2,7 +2,7 @@
 //! migrations, coalesced batched writes driven by `Clock`, immediate durable
 //! flushes on add/pause/remove/checkpoint, and checked commits with bounded retries.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -122,7 +122,63 @@ enum PendingOp {
 #[derive(Debug, Default)]
 struct PendingQueue {
     ops: BTreeMap<TorrentId, PendingOp>,
-    active_removals: BTreeSet<TorrentId>,
+    active_removals: BTreeMap<TorrentId, usize>,
+    in_flight_saves: usize,
+    op_seq: u64,
+    recent_removals: BTreeMap<TorrentId, u64>,
+}
+
+impl PendingQueue {
+    fn increment_active_removal(&mut self, id: TorrentId) {
+        let count = self.active_removals.entry(id).or_insert(0);
+        *count = count.saturating_add(1);
+    }
+
+    fn decrement_active_removal(&mut self, id: TorrentId) {
+        if let Some(count) = self.active_removals.get_mut(&id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.active_removals.remove(&id);
+            }
+        }
+    }
+
+    fn is_removal_blocked(&self, id: TorrentId, start_seq: Option<u64>) -> bool {
+        if self.active_removals.contains_key(&id) {
+            return true;
+        }
+        if matches!(self.ops.get(&id), Some(PendingOp::Remove)) {
+            return true;
+        }
+        if let Some(seq) = start_seq
+            && self
+                .recent_removals
+                .get(&id)
+                .is_some_and(|&rseq| rseq > seq)
+        {
+            return true;
+        }
+        false
+    }
+
+    fn take_ops_filtered(&mut self, start_seq: Option<u64>) -> BTreeMap<TorrentId, PendingOp> {
+        let ops = std::mem::take(&mut self.ops);
+        ops.into_iter()
+            .filter(|(id, op)| {
+                if matches!(op, PendingOp::Upsert(_)) {
+                    if self.active_removals.contains_key(id) {
+                        return false;
+                    }
+                    if let Some(seq) = start_seq
+                        && self.recent_removals.get(id).is_some_and(|&rseq| rseq > seq)
+                    {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -351,8 +407,8 @@ impl SqliteStateStore {
     pub fn queue_save(&self, record: &TorrentResumeRecord) -> Result<(), StateError> {
         let clean = validate_and_normalize_record(record)?;
         let mut pending = self.pending.lock();
-        if pending.active_removals.contains(&clean.id) {
-            // Concurrent remove_torrent is actively deleting this torrent; drop zombie save.
+        if pending.is_removal_blocked(clean.id, None) {
+            // Concurrent remove_torrent or tombstone is deleting this torrent; drop zombie save.
             return Ok(());
         }
         pending
@@ -406,11 +462,17 @@ impl SqliteStateStore {
     pub async fn add_torrent(&self, record: &TorrentResumeRecord) -> Result<(), StateError> {
         let clean = validate_and_normalize_record(record)?;
         let _flush_guard = self.flush_lock.lock().await;
-        let mut taken = self.take_pending_ops();
-        taken.insert(clean.id, PendingOp::Upsert(Box::new(clean)));
+        let mut taken = {
+            let mut pending = self.pending.lock();
+            pending.recent_removals.remove(&clean.id);
+            pending.take_ops_filtered(None)
+        };
+        if !matches!(taken.get(&clean.id), Some(PendingOp::Remove)) {
+            taken.insert(clean.id, PendingOp::Upsert(Box::new(clean)));
+        }
         let now_ms = self.clock.now_ms();
         let taken_cl = taken.clone();
-        let ops_guard = PendingOpsGuard::new(self, taken, None);
+        let ops_guard = PendingOpsGuard::new(self, taken, None, None);
         self.execute_retryable_tx(SyncDurability::Normal, move |tx| {
             apply_pending_ops_in_tx(tx, &taken_cl, now_ms)
         })
@@ -418,7 +480,6 @@ impl SqliteStateStore {
         ops_guard.commit();
         self.last_flush_ms
             .store(self.clock.now_ms(), Ordering::Release);
-        let _ = restrict_db_files(&self.config.db_path);
         Ok(())
     }
 
@@ -426,7 +487,19 @@ impl SqliteStateStore {
     /// of both the paused flag and any buffered piece-bitfield updates for that torrent.
     pub async fn pause_torrent(&self, id: TorrentId, paused: bool) -> Result<(), StateError> {
         let _flush_guard = self.flush_lock.lock().await;
-        let mut taken = self.take_pending_ops();
+        let (mut taken, removal_active) = {
+            let mut pending = self.pending.lock();
+            let active = pending.active_removals.contains_key(&id);
+            let ops = pending.take_ops_filtered(None);
+            (ops, active)
+        };
+
+        if removal_active {
+            self.restore_pending_ops(taken, None);
+            return Err(StateError::CorruptResume(format!(
+                "cannot pause/resume torrent {id:?} pending removal"
+            )));
+        }
 
         // Update buffered entry in-place if present so bitfield progress + pause commit together.
         let update_db_row = match taken.get_mut(&id) {
@@ -435,7 +508,7 @@ impl SqliteStateStore {
                 false
             }
             Some(PendingOp::Remove) => {
-                self.restore_pending_ops(taken);
+                self.restore_pending_ops(taken, None);
                 return Err(StateError::CorruptResume(format!(
                     "cannot pause/resume torrent {id:?} pending removal"
                 )));
@@ -445,7 +518,7 @@ impl SqliteStateStore {
 
         let now_ms = self.clock.now_ms();
         let taken_cl = taken.clone();
-        let ops_guard = PendingOpsGuard::new(self, taken, None);
+        let ops_guard = PendingOpsGuard::new(self, taken, None, None);
         let res = self
             .execute_retryable_tx(SyncDurability::Full, move |tx| {
                 apply_pending_ops_in_tx(tx, &taken_cl, now_ms)?;
@@ -469,7 +542,6 @@ impl SqliteStateStore {
                 ops_guard.commit();
                 self.last_flush_ms
                     .store(self.clock.now_ms(), Ordering::Release);
-                let _ = restrict_db_files(&self.config.db_path);
                 Ok(())
             }
             Err(StateError::DbError(msg)) if msg.contains("QueryReturnedNoRows") => {
@@ -561,14 +633,14 @@ impl SqliteStateStore {
         sync_mode: SyncDurability,
     ) -> Result<usize, StateError> {
         let _flush_guard = self.flush_lock.lock().await;
-        let taken = self.take_pending_ops();
+        let taken = self.take_pending_ops_filtered(None);
         if taken.is_empty() {
             return Ok(0);
         }
         let count = taken.len();
         let now_ms = self.clock.now_ms();
         let taken_cl = taken.clone();
-        let ops_guard = PendingOpsGuard::new(self, taken, None);
+        let ops_guard = PendingOpsGuard::new(self, taken, None, None);
         self.execute_retryable_tx(sync_mode, move |tx| {
             apply_pending_ops_in_tx(tx, &taken_cl, now_ms)
         })
@@ -576,22 +648,97 @@ impl SqliteStateStore {
         ops_guard.commit();
         self.last_flush_ms
             .store(self.clock.now_ms(), Ordering::Release);
-        let _ = restrict_db_files(&self.config.db_path);
         Ok(count)
     }
 
-    fn take_pending_ops(&self) -> BTreeMap<TorrentId, PendingOp> {
+    fn take_pending_ops_filtered(&self, start_seq: Option<u64>) -> BTreeMap<TorrentId, PendingOp> {
         let mut guard = self.pending.lock();
-        std::mem::take(&mut guard.ops)
+        guard.take_ops_filtered(start_seq)
     }
 
-    fn restore_pending_ops(&self, earlier: BTreeMap<TorrentId, PendingOp>) {
+    fn restore_pending_ops(&self, earlier: BTreeMap<TorrentId, PendingOp>, start_seq: Option<u64>) {
         let mut guard = self.pending.lock();
-        // Keep newer updates or active removals rather than resurrecting deleted torrents.
+        // Keep newer updates, tombstones, or active/recent removals rather than resurrecting deleted torrents.
         for (id, op) in earlier {
-            if !guard.active_removals.contains(&id) {
-                guard.ops.entry(id).or_insert(op);
+            if guard.active_removals.contains_key(&id) {
+                continue;
             }
+            if let Some(seq) = start_seq
+                && matches!(op, PendingOp::Upsert(_))
+                && guard
+                    .recent_removals
+                    .get(&id)
+                    .is_some_and(|&rseq| rseq > seq)
+            {
+                continue;
+            }
+            match guard.ops.get(&id) {
+                Some(PendingOp::Remove) => {
+                    // Preserve PendingOp::Remove tombstone against stale Upsert.
+                }
+                Some(PendingOp::Upsert(_)) => {
+                    if matches!(op, PendingOp::Remove) {
+                        guard.ops.insert(id, op);
+                    }
+                }
+                None => {
+                    guard.ops.insert(id, op);
+                }
+            }
+        }
+    }
+}
+
+struct ActiveRemovalGuard<'a> {
+    store: &'a SqliteStateStore,
+    id: Option<TorrentId>,
+}
+
+impl<'a> ActiveRemovalGuard<'a> {
+    fn enter(store: &'a SqliteStateStore, id: TorrentId) -> Self {
+        let mut pending = store.pending.lock();
+        pending.increment_active_removal(id);
+        Self {
+            store,
+            id: Some(id),
+        }
+    }
+
+    fn disarm(&mut self) -> Option<TorrentId> {
+        self.id.take()
+    }
+}
+
+impl Drop for ActiveRemovalGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            let mut pending = self.store.pending.lock();
+            pending.decrement_active_removal(id);
+        }
+    }
+}
+
+struct InFlightSaveGuard<'a> {
+    store: &'a SqliteStateStore,
+    start_seq: u64,
+}
+
+impl<'a> InFlightSaveGuard<'a> {
+    fn enter(store: &'a SqliteStateStore) -> Self {
+        let mut pending = store.pending.lock();
+        pending.in_flight_saves = pending.in_flight_saves.saturating_add(1);
+        pending.op_seq = pending.op_seq.saturating_add(1);
+        let start_seq = pending.op_seq;
+        Self { store, start_seq }
+    }
+}
+
+impl Drop for InFlightSaveGuard<'_> {
+    fn drop(&mut self) {
+        let mut pending = self.store.pending.lock();
+        pending.in_flight_saves = pending.in_flight_saves.saturating_sub(1);
+        if pending.in_flight_saves == 0 {
+            pending.recent_removals.clear();
         }
     }
 }
@@ -602,6 +749,7 @@ struct PendingOpsGuard<'a> {
     store: &'a SqliteStateStore,
     ops: Option<BTreeMap<TorrentId, PendingOp>>,
     active_removal: Option<TorrentId>,
+    start_seq: Option<u64>,
 }
 
 impl<'a> PendingOpsGuard<'a> {
@@ -609,11 +757,13 @@ impl<'a> PendingOpsGuard<'a> {
         store: &'a SqliteStateStore,
         ops: BTreeMap<TorrentId, PendingOp>,
         active_removal: Option<TorrentId>,
+        start_seq: Option<u64>,
     ) -> Self {
         Self {
             store,
             ops: Some(ops),
             active_removal,
+            start_seq,
         }
     }
 
@@ -622,7 +772,12 @@ impl<'a> PendingOpsGuard<'a> {
         if let Some(id) = self.active_removal.take() {
             let mut pending = self.store.pending.lock();
             pending.ops.remove(&id);
-            pending.active_removals.remove(&id);
+            pending.decrement_active_removal(id);
+            pending.op_seq = pending.op_seq.saturating_add(1);
+            let rem_seq = pending.op_seq;
+            if pending.in_flight_saves > 0 {
+                pending.recent_removals.insert(id, rem_seq);
+            }
         }
     }
 }
@@ -631,10 +786,10 @@ impl Drop for PendingOpsGuard<'_> {
     fn drop(&mut self) {
         if let Some(id) = self.active_removal.take() {
             let mut pending = self.store.pending.lock();
-            pending.active_removals.remove(&id);
+            pending.decrement_active_removal(id);
         }
         if let Some(ops) = self.ops.take() {
-            self.store.restore_pending_ops(ops);
+            self.store.restore_pending_ops(ops, self.start_seq);
         }
     }
 }
@@ -655,6 +810,7 @@ impl SqliteStateStore {
         loop {
             let conn_arc = Arc::clone(&self.conn);
             let work_cl = Arc::clone(&work);
+            let db_path = self.config.db_path.clone();
             let attempt_res = tokio::task::spawn_blocking(move || {
                 let mut conn = conn_arc.lock();
                 if sync_mode == SyncDurability::Full {
@@ -670,6 +826,10 @@ impl SqliteStateStore {
 
                 if sync_mode == SyncDurability::Full {
                     let _ = conn.execute_batch("PRAGMA synchronous = NORMAL;");
+                }
+                drop(conn);
+                if tx_res.is_ok() {
+                    let _ = restrict_db_files(&db_path);
                 }
                 tx_res
             })
@@ -723,12 +883,19 @@ impl SqliteStateStore {
 
         loop {
             let conn_arc = Arc::clone(&self.conn);
+            let db_path = self.config.db_path.clone();
             let ckpt_res: Result<(i64, i64, i64), rusqlite::Error> =
                 tokio::task::spawn_blocking(move || {
-                    let conn = conn_arc.lock();
-                    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |row| {
-                        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-                    })
+                    let res = {
+                        let conn = conn_arc.lock();
+                        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |row| {
+                            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                        })
+                    };
+                    if matches!(res, Ok((0, _, _))) {
+                        let _ = restrict_db_files(&db_path);
+                    }
+                    res
                 })
                 .await
                 .map_err(|err| {
@@ -808,35 +975,115 @@ impl StateStore for SqliteStateStore {
 
     fn save_torrent(&self, record: &TorrentResumeRecord) -> BoxFuture<'_, Result<(), StateError>> {
         let record = record.clone();
+        let save_guard = InFlightSaveGuard::enter(self);
         Box::pin(async move {
+            let _save_guard = save_guard;
             let durable = if record.paused {
                 SyncDurability::Full
             } else {
                 SyncDurability::Normal
             };
             let clean = validate_and_normalize_record(&record)?;
+            if self
+                .pending
+                .lock()
+                .is_removal_blocked(clean.id, Some(_save_guard.start_seq))
+            {
+                return Ok(());
+            }
+
             let _flush_guard = self.flush_lock.lock().await;
-            let mut taken = self.take_pending_ops();
-            taken.insert(clean.id, PendingOp::Upsert(Box::new(clean)));
+            let taken = {
+                let mut pending = self.pending.lock();
+                if pending.is_removal_blocked(clean.id, Some(_save_guard.start_seq)) {
+                    return Ok(());
+                }
+                let mut map = pending.take_ops_filtered(Some(_save_guard.start_seq));
+                if !matches!(map.get(&clean.id), Some(PendingOp::Remove)) {
+                    map.insert(clean.id, PendingOp::Upsert(Box::new(clean)));
+                }
+                map
+            };
+
             let now_ms = self.clock.now_ms();
             let taken_cl = taken.clone();
-            let res = self
-                .execute_retryable_tx(durable, move |tx| {
-                    apply_pending_ops_in_tx(tx, &taken_cl, now_ms)
-                })
-                .await;
-            match res {
-                Ok(()) => {
-                    self.last_flush_ms
-                        .store(self.clock.now_ms(), Ordering::Release);
-                    let _ = restrict_db_files(&self.config.db_path);
-                    Ok(())
+            let ops_guard = PendingOpsGuard::new(self, taken, None, Some(_save_guard.start_seq));
+            self.execute_retryable_tx(durable, move |tx| {
+                apply_pending_ops_in_tx(tx, &taken_cl, now_ms)
+            })
+            .await?;
+
+            ops_guard.commit();
+            self.last_flush_ms
+                .store(self.clock.now_ms(), Ordering::Release);
+            Ok(())
+        })
+    }
+
+    fn save_torrents_batch(
+        &self,
+        records: &[TorrentResumeRecord],
+    ) -> BoxFuture<'_, Result<(), StateError>> {
+        if records.is_empty() {
+            return Box::pin(async { Ok(()) });
+        }
+        let records = records.to_vec();
+        let save_guard = InFlightSaveGuard::enter(self);
+        Box::pin(async move {
+            let _save_guard = save_guard;
+            let mut cleaned = Vec::with_capacity(records.len());
+            let mut any_paused = false;
+            for rec in &records {
+                let clean = validate_and_normalize_record(rec)?;
+                if clean.paused {
+                    any_paused = true;
                 }
-                Err(err) => {
-                    self.restore_pending_ops(taken);
-                    Err(err)
-                }
+                cleaned.push(clean);
             }
+            let durable = if any_paused {
+                SyncDurability::Full
+            } else {
+                SyncDurability::Normal
+            };
+
+            {
+                let pending = self.pending.lock();
+                cleaned
+                    .retain(|rec| !pending.is_removal_blocked(rec.id, Some(_save_guard.start_seq)));
+            }
+            if cleaned.is_empty() {
+                return Ok(());
+            }
+
+            let _flush_guard = self.flush_lock.lock().await;
+            let taken = {
+                let mut pending = self.pending.lock();
+                cleaned
+                    .retain(|rec| !pending.is_removal_blocked(rec.id, Some(_save_guard.start_seq)));
+                if cleaned.is_empty() {
+                    return Ok(());
+                }
+                let mut map = pending.take_ops_filtered(Some(_save_guard.start_seq));
+                for clean in cleaned {
+                    if !matches!(map.get(&clean.id), Some(PendingOp::Remove)) {
+                        map.insert(clean.id, PendingOp::Upsert(Box::new(clean)));
+                    }
+                }
+                map
+            };
+
+            let now_ms = self.clock.now_ms();
+            let taken_cl = taken.clone();
+            let ops_guard = PendingOpsGuard::new(self, taken, None, Some(_save_guard.start_seq));
+            self.execute_retryable_tx(durable, move |tx| {
+                apply_pending_ops_in_tx(tx, &taken_cl, now_ms)
+            })
+            .await?;
+
+            ops_guard.commit();
+            self.last_flush_ms
+                .store(self.clock.now_ms(), Ordering::Release);
+            Ok(())
         })
     }
 
@@ -866,18 +1113,18 @@ impl StateStore for SqliteStateStore {
     }
 
     fn remove_torrent(&self, id: TorrentId) -> BoxFuture<'_, Result<(), StateError>> {
+        let mut removal_guard = ActiveRemovalGuard::enter(self, id);
         Box::pin(async move {
             let _flush_guard = self.flush_lock.lock().await;
             let mut taken_for_tx = {
                 let mut pending = self.pending.lock();
-                pending.active_removals.insert(id);
-                let mut map = std::mem::take(&mut pending.ops);
+                let mut map = pending.take_ops_filtered(None);
                 map.insert(id, PendingOp::Remove);
                 map
             };
             let mut rollback_ops = taken_for_tx.clone();
             rollback_ops.remove(&id);
-            let ops_guard = PendingOpsGuard::new(self, rollback_ops, Some(id));
+            let ops_guard = PendingOpsGuard::new(self, rollback_ops, removal_guard.disarm(), None);
             let _ = &mut taken_for_tx;
 
             let now_ms = self.clock.now_ms();
@@ -889,7 +1136,6 @@ impl StateStore for SqliteStateStore {
             ops_guard.commit();
             self.last_flush_ms
                 .store(self.clock.now_ms(), Ordering::Release);
-            let _ = restrict_db_files(&self.config.db_path);
             Ok(())
         })
     }
@@ -897,10 +1143,10 @@ impl StateStore for SqliteStateStore {
     fn checkpoint_flush(&self) -> BoxFuture<'_, Result<(), StateError>> {
         Box::pin(async move {
             let _flush_guard = self.flush_lock.lock().await;
-            let taken = self.take_pending_ops();
+            let taken = self.take_pending_ops_filtered(None);
             let now_ms = self.clock.now_ms();
             let taken_cl = taken.clone();
-            let ops_guard = PendingOpsGuard::new(self, taken, None);
+            let ops_guard = PendingOpsGuard::new(self, taken, None, None);
             self.execute_retryable_tx(SyncDurability::Full, move |tx| {
                 apply_pending_ops_in_tx(tx, &taken_cl, now_ms)
             })
@@ -909,7 +1155,6 @@ impl StateStore for SqliteStateStore {
             self.run_wal_checkpoint_truncate().await?;
             self.last_flush_ms
                 .store(self.clock.now_ms(), Ordering::Release);
-            let _ = restrict_db_files(&self.config.db_path);
             Ok(())
         })
     }
@@ -946,7 +1191,6 @@ impl StateStore for SqliteStateStore {
                 Ok(())
             })
             .await?;
-            let _ = restrict_db_files(&self.config.db_path);
             Ok(())
         })
     }
@@ -1076,7 +1320,6 @@ impl StateStore for SqliteStateStore {
                 Ok(())
             })
             .await?;
-            let _ = restrict_db_files(&self.config.db_path);
             Ok(())
         })
     }
@@ -1694,6 +1937,128 @@ mod tests {
             .unwrap_or_else(|e| panic!("symlink leaf: {e}"));
         let res = SqliteStateStore::open(StateStoreConfig::new(&leaf_symlink));
         assert!(res.is_err(), "symlinked DB leaf must still fail closed");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pending_op_remove_tombstone_not_overwritten_by_save_or_queue() {
+        let dir = std::env::temp_dir().join(format!(
+            "bt-state-tombstone-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let db_path = dir.join("state.db");
+        let save_dir = dir.join("downloads");
+        let _ = std::fs::create_dir_all(&save_dir);
+
+        let store = SqliteStateStore::open(StateStoreConfig::new(&db_path))
+            .unwrap_or_else(|e| panic!("open store: {e}"));
+        let rec77 = make_rec(77, &save_dir);
+        let rec78 = make_rec(78, &save_dir);
+        assert!(store.add_torrent(&rec77).await.is_ok());
+
+        // Plant a PendingOp::Remove tombstone in pending.ops for torrent 77.
+        {
+            let mut pending = store.pending.lock();
+            pending.ops.insert(TorrentId(77), PendingOp::Remove);
+        }
+
+        // queue_save, save_torrent, save_torrents_batch, and restore_pending_ops must all
+        // preserve the PendingOp::Remove tombstone and never resurrect torrent 77.
+        assert!(store.queue_save(&rec77).is_ok());
+        assert!(matches!(
+            store.pending.lock().ops.get(&TorrentId(77)),
+            Some(PendingOp::Remove)
+        ));
+
+        assert!(store.save_torrent(&rec77).await.is_ok());
+        assert!(matches!(
+            store.pending.lock().ops.get(&TorrentId(77)),
+            Some(PendingOp::Remove)
+        ));
+
+        assert!(
+            store
+                .save_torrents_batch(&[rec77.clone(), rec78.clone()])
+                .await
+                .is_ok()
+        );
+
+        let mut stale = BTreeMap::new();
+        stale.insert(TorrentId(77), PendingOp::Upsert(Box::new(rec77)));
+        store
+            .pending
+            .lock()
+            .ops
+            .insert(TorrentId(77), PendingOp::Remove);
+        store.restore_pending_ops(stale, None);
+        assert!(matches!(
+            store.pending.lock().ops.get(&TorrentId(77)),
+            Some(PendingOp::Remove)
+        ));
+
+        assert!(store.flush_pending().await.is_ok());
+        let loaded = store
+            .load_all_torrents()
+            .await
+            .unwrap_or_else(|e| panic!("load_all: {e}"));
+        assert!(
+            loaded.iter().all(|r| r.id != TorrentId(77)),
+            "deleted torrent 77 must never be resurrected"
+        );
+        assert!(
+            loaded.iter().any(|r| r.id == TorrentId(78)),
+            "sibling torrent 78 in batch must still persist"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cancelled_save_torrent_preserves_pending_ops_via_guard() {
+        let dir = std::env::temp_dir().join(format!(
+            "bt-state-save-cancel-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let db_path = dir.join("state.db");
+        let save_dir = dir.join("downloads");
+        let _ = std::fs::create_dir_all(&save_dir);
+
+        let store = SqliteStateStore::open(StateStoreConfig::new(&db_path))
+            .unwrap_or_else(|e| panic!("open store: {e}"));
+        let rec88 = make_rec(88, &save_dir);
+        let rec89 = make_rec(89, &save_dir);
+        assert!(store.add_torrent(&rec88).await.is_ok());
+
+        let mut rec88_updated = rec88.clone();
+        rec88_updated.downloaded_delta = 123_456;
+        assert!(store.queue_save(&rec88_updated).is_ok());
+
+        // Start save_torrent(89) and cancel it mid-flight before completion.
+        {
+            let mut fut = store.save_torrent(&rec89);
+            let _ = tokio::time::timeout(std::time::Duration::from_nanos(1), &mut fut).await;
+        }
+
+        assert!(store.flush_pending().await.is_ok());
+        let loaded = store
+            .load_all_torrents()
+            .await
+            .unwrap_or_else(|e| panic!("load_all: {e}"));
+        assert!(
+            loaded
+                .iter()
+                .any(|r| r.id == TorrentId(88) && r.downloaded_delta == 123_456),
+            "buffered update to sibling torrent 88 must survive cancelled save_torrent"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

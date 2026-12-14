@@ -813,3 +813,118 @@ async fn stream_never_serves_unverified_piece_bytes_even_when_present_on_disk() 
     server.shutdown().await;
     session.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn incremental_dirty_sync_loop_and_dirty_views_match_full_snapshot() {
+    let clock = Arc::new(SimClock::new());
+    let harness = SimNetHarness::new(0xD177_1001);
+    let lan_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 63));
+    harness.add_interface("lan0", vec![lan_ip]);
+    let transport = Arc::new(harness.transport(
+        CompartmentPolicy::Clearnet {
+            dns_policy: DnsPolicy::InterfaceDnsOnly,
+        },
+        "lan0",
+        empty_tls(),
+    ));
+    let mut sim_disk = SimDisk::new(SimDiskConfig::default(), 0xD177_1002);
+    sim_disk.set_mounted("/dl", true);
+    let backend = Arc::new(SimStorageBackend::new(sim_disk));
+    let disk = Arc::new(BtDiskEngine::with_backend(
+        DiskConfig {
+            probe_io_uring: false,
+            io_threads: 1,
+            hash_threads: 1,
+            ..DiskConfig::default()
+        },
+        backend,
+        Arc::clone(&clock) as Arc<dyn Clock>,
+    ));
+    let state = Arc::new(EphemeralStateStore::new_locked());
+    let mut opts = SessionOptions::new(SessionConfig::default(), empty_tls());
+    opts.enable_tcp_listener = false;
+    opts.enable_utp = false;
+    opts.enable_dht = false;
+
+    let session = SessionSupervisor::start(
+        opts,
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        transport,
+        disk,
+        state,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("session start failed: {e}"));
+
+    let store = Arc::new(SharedSnapshotStore::new(64));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    // Use a long tick so the 250 ms SwarmEvent debounce drives incremental updates well
+    // before any periodic reconcile fallback.
+    let loop_jh = store.spawn_session_sync_loop(session.clone(), shutdown_rx, 250);
+    let mut rid_rx = store.subscribe_rid();
+
+    // 1. Add two torrents directly on SessionHandle (triggers SwarmEvent::TorrentAdded).
+    let mut payload = vec![0_u8; 32 * 1024];
+    SimRng::fill_pattern_at(0xD177_2001, 0, &mut payload);
+    let meta1 = build_v1_single_file("dirty_one.bin", 16 * 1024, &payload);
+    let meta2 = build_v1_single_file("dirty_two.bin", 16 * 1024, &payload);
+    session
+        .add_torrent(TorrentId(101), "/dl/101", meta1, Vec::new(), None)
+        .await
+        .unwrap_or_else(|e| panic!("add 101 failed: {e}"));
+    session
+        .add_torrent(TorrentId(102), "/dl/102", meta2, Vec::new(), None)
+        .await
+        .unwrap_or_else(|e| panic!("add 102 failed: {e}"));
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if store.get_torrent(TorrentId(101)).is_some()
+                && store.get_torrent(TorrentId(102)).is_some()
+            {
+                break;
+            }
+            if rid_rx.changed().await.is_err() {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("incremental sync loop did not ingest TorrentAdded events"));
+
+    let full_check = SharedSnapshotStore::new(64);
+    let _ = full_check.refresh_from_session(&session).await;
+    assert_eq!(store.all_views(), full_check.all_views());
+    let mut expected_stats = full_check.server_stats();
+    expected_stats.rid = store.current_rid();
+    assert_eq!(store.server_stats(), expected_stats);
+
+    // 2. Remove torrent 101 (triggers SwarmEvent::TorrentRemoved) -> incremental removal matches full snapshot.
+    session
+        .remove_torrent(TorrentId(101), false)
+        .await
+        .unwrap_or_else(|e| panic!("remove 101 failed: {e}"));
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if store.get_torrent(TorrentId(101)).is_none() {
+                break;
+            }
+            if rid_rx.changed().await.is_err() {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("incremental sync loop did not ingest TorrentRemoved event"));
+
+    let full_check_after = SharedSnapshotStore::new(64);
+    let _ = full_check_after.refresh_from_session(&session).await;
+    assert_eq!(store.all_views(), full_check_after.all_views());
+    let mut expected_stats_after = full_check_after.server_stats();
+    expected_stats_after.rid = store.current_rid();
+    assert_eq!(store.server_stats(), expected_stats_after);
+
+    let _ = shutdown_tx.send(true);
+    let _ = loop_jh.await;
+    session.shutdown().await;
+}

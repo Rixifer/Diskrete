@@ -4,7 +4,7 @@
 //! Strictly contains zero OS/Tokio sockets: all network I/O flows exclusively
 //! through `bt-net`'s fail-closed `TransportDatagram` boundary.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -354,6 +354,8 @@ pub struct UtpSocketActor {
     pending_closes: HashMap<u32, Vec<oneshot::Sender<Result<(), UtpError>>>>,
     terminal_errors: HashMap<u32, UtpError>,
     terminal_errors_fifo: VecDeque<u32>,
+    readable_conns: HashSet<u32>,
+    recv_scratch: Vec<u8>,
 }
 
 impl UtpSocketActor {
@@ -415,6 +417,8 @@ impl UtpSocketActor {
             pending_closes: HashMap::new(),
             terminal_errors: HashMap::new(),
             terminal_errors_fifo: VecDeque::new(),
+            readable_conns: HashSet::new(),
+            recv_scratch: Vec::new(),
         };
 
         let join = tokio::spawn(actor.run());
@@ -520,6 +524,7 @@ impl UtpSocketActor {
         self.mux = next_mux;
         self.terminal_errors.clear();
         self.terminal_errors_fifo.clear();
+        self.readable_conns.clear();
         self.udp = None;
         self.socket_tx.send_modify(|state| state.up = false);
         true
@@ -592,11 +597,13 @@ impl UtpSocketActor {
                 if reply.is_closed() {
                     return;
                 }
-                let mut tmp = vec![0_u8; max_len.min(64 * 1024)];
-                match self.mux.recv(id, &mut tmp) {
-                    Ok(n) if n > 0 => {
-                        tmp.truncate(n);
-                        let _ = reply.send(Ok(tmp));
+                if max_len == 0 {
+                    let _ = reply.send(Ok(Vec::new()));
+                    return;
+                }
+                match self.try_recv_from_mux(id, max_len) {
+                    Ok(data) if !data.is_empty() => {
+                        let _ = reply.send(Ok(data));
                     }
                     Ok(_) => {
                         if let Some(err) = self.terminal_errors.remove(&id.0) {
@@ -664,6 +671,7 @@ impl UtpSocketActor {
                     }
                 }
                 let _ = self.terminal_errors.remove(&id.0);
+                self.readable_conns.remove(&id.0);
                 let _ = reply.send(());
             }
             ActorCmd::Metrics { id, reply } => {
@@ -701,7 +709,10 @@ impl UtpSocketActor {
                     self.flush_pending_sends(id, now_us);
                 }
                 UtpPollEvent::Readable(id) => {
-                    self.flush_pending_recvs(id);
+                    if self.mux.conn_state(id).is_some() {
+                        self.readable_conns.insert(id.0);
+                        self.flush_pending_recvs(id);
+                    }
                 }
                 UtpPollEvent::Closed(id) => {
                     if let Some(tx) = self.pending_connects.remove(&id.0) {
@@ -790,6 +801,35 @@ impl UtpSocketActor {
         }
     }
 
+    fn try_recv_from_mux(&mut self, id: UtpConnId, max_len: usize) -> Result<Vec<u8>, UtpError> {
+        let cap = max_len.min(64 * 1024);
+        if cap == 0 || !self.readable_conns.contains(&id.0) {
+            return Ok(Vec::new());
+        }
+        if self.recv_scratch.len() < cap {
+            self.recv_scratch.resize(cap, 0);
+        }
+        let Some(buf) = self.recv_scratch.get_mut(..cap) else {
+            return Ok(Vec::new());
+        };
+        match self.mux.recv(id, buf) {
+            Ok(n) if n > 0 => {
+                if n < cap {
+                    self.readable_conns.remove(&id.0);
+                }
+                Ok(buf.get(..n).map(<[u8]>::to_vec).unwrap_or_default())
+            }
+            Ok(_) => {
+                self.readable_conns.remove(&id.0);
+                Ok(Vec::new())
+            }
+            Err(e) => {
+                self.readable_conns.remove(&id.0);
+                Err(e)
+            }
+        }
+    }
+
     fn flush_pending_recvs(&mut self, id: UtpConnId) {
         let Some(mut queue) = self.pending_recvs.remove(&id.0) else {
             return;
@@ -798,15 +838,18 @@ impl UtpSocketActor {
             if front.reply.is_closed() {
                 continue;
             }
-            let mut tmp = vec![0_u8; front.max_len.min(64 * 1024)];
-            match self.mux.recv(id, &mut tmp) {
-                Ok(n) if n > 0 => {
-                    tmp.truncate(n);
-                    let _ = front.reply.send(Ok(tmp));
+            if front.max_len == 0 {
+                let _ = front.reply.send(Ok(Vec::new()));
+                continue;
+            }
+            match self.try_recv_from_mux(id, front.max_len) {
+                Ok(data) if !data.is_empty() => {
+                    let _ = front.reply.send(Ok(data));
                 }
                 Ok(_) => {
                     if self.mux.is_remote_eof(id)
                         || self.mux.conn_state(id) == Some(ConnState::Closed)
+                        || self.mux.conn_state(id).is_none()
                     {
                         let _ = front.reply.send(Ok(Vec::new()));
                     } else {
@@ -1422,5 +1465,102 @@ mod tests {
 
         actor_a.shutdown().await;
         let _ = join_a.await;
+    }
+
+    #[test]
+    fn empty_recv_does_not_allocate_scratch_and_drains_when_readable() {
+        let addr_a = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 42041);
+        let addr_b = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 42042);
+        let (side_a, _side_b) = loop_pair(addr_a, addr_b);
+        let clock: Arc<dyn Clock> = Arc::new(bt_sim::SystemClock::new());
+        let cfg = UtpConfig {
+            enforce_per_ip_syn_ratelimit: false,
+            ..UtpConfig::default()
+        };
+        let mut mux_peer = StandardUtpMux::new(cfg.clone());
+        let (_cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (accept_tx, _accept_rx) = mpsc::channel(16);
+        let (socket_tx, _socket_rx) = watch::channel(SocketState {
+            local_addr: addr_a,
+            up: true,
+        });
+        let mut actor = UtpSocketActor {
+            mux: StandardUtpMux::new(cfg),
+            udp: Some(Box::new(side_a)),
+            recoverable: false,
+            socket_tx,
+            clock,
+            cmd_rx,
+            accept_tx,
+            pending_connects: HashMap::new(),
+            pending_sends: HashMap::new(),
+            pending_recvs: HashMap::new(),
+            pending_closes: HashMap::new(),
+            terminal_errors: HashMap::new(),
+            terminal_errors_fifo: VecDeque::new(),
+            readable_conns: HashSet::new(),
+            recv_scratch: Vec::new(),
+        };
+
+        // Complete handshake between `actor.mux` (initiator) and `mux_peer` (responder).
+        let id_a = actor
+            .mux
+            .connect(addr_b, 1_000)
+            .unwrap_or_else(|e| panic!("connect: {e:?}"));
+        let syn = actor
+            .mux
+            .poll_outbound()
+            .unwrap_or_else(|| panic!("expected ST_SYN"));
+        let ev_b = mux_peer
+            .on_udp_packet(addr_a, &syn.payload, 2_000)
+            .unwrap_or_default();
+        let id_b = ev_b
+            .iter()
+            .find_map(|e| match e {
+                UtpPollEvent::IncomingAccepted(id, _) => Some(*id),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected IncomingAccepted"));
+        let synack = mux_peer
+            .poll_outbound()
+            .unwrap_or_else(|| panic!("expected SYN-ACK"));
+        let _ = actor.mux.on_udp_packet(addr_b, &synack.payload, 3_000);
+
+        // Empty recv with 64 KiB max_len MUST NOT allocate `recv_scratch`.
+        let (tx1, mut rx1) = oneshot::channel();
+        actor.handle_command(ActorCmd::Recv {
+            id: id_a,
+            max_len: 64 * 1024,
+            reply: tx1,
+        });
+        assert_eq!(
+            actor.recv_scratch.capacity(),
+            0,
+            "empty recv must not allocate 64 KiB scratch buffer"
+        );
+        assert!(rx1.try_recv().is_err());
+
+        // Deliver a small payload from `mux_peer` -> `actor.mux`: scratch allocates once and returns exact slice.
+        let _ = mux_peer.send(id_b, b"hello-m24", 4_000);
+        let data_pkt = mux_peer
+            .poll_outbound()
+            .unwrap_or_else(|| panic!("expected ST_DATA"));
+        let evs = actor
+            .mux
+            .on_udp_packet(addr_b, &data_pkt.payload, 5_000)
+            .unwrap_or_default();
+        actor.dispatch_events(evs);
+        assert_eq!(rx1.try_recv(), Ok(Ok(b"hello-m24".to_vec())));
+        let cap_after_first = actor.recv_scratch.capacity();
+        assert!(cap_after_first >= 64 * 1024);
+
+        // Subsequent empty recv does not reallocate or grow `recv_scratch`.
+        let (tx2, _rx2) = oneshot::channel();
+        actor.handle_command(ActorCmd::Recv {
+            id: id_a,
+            max_len: 64 * 1024,
+            reply: tx2,
+        });
+        assert_eq!(actor.recv_scratch.capacity(), cap_after_first);
     }
 }

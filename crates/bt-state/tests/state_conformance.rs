@@ -1132,3 +1132,47 @@ async fn sqlite_cancel_safety_and_vault_failed_persist_do_not_diverge() {
         "failed vault persist must unlink its .vault.tmp file"
     );
 }
+
+#[test]
+fn unc_save_paths_validated_and_device_namespaces_rejected() {
+    assert_eq!(
+        sanitize_resume_save_path(r"\\nas-01\media\downloads"),
+        Ok(r"\\nas-01\media\downloads".to_owned())
+    );
+    assert_eq!(
+        sanitize_resume_save_path(r"\\nas-01\media\downloads\"),
+        Ok(r"\\nas-01\media\downloads".to_owned())
+    );
+    assert_eq!(
+        sanitize_resume_save_path(r"\\nas-01\media"),
+        Ok(r"\\nas-01\media\".to_owned())
+    );
+    assert_eq!(
+        sanitize_resume_save_path(r"\\nas-01\media\"),
+        Ok(r"\\nas-01\media\".to_owned())
+    );
+
+    for bad_unc in [
+        r"\\?\C:\foo",
+        r"\\.\pipe\diskrete",
+        r"\\nas-01",
+        r"\\nas-01\",
+        r"\\\share\downloads",
+        r"\\nas-01\\downloads",
+        r"\\.\share\downloads",
+        r"\\?\share\downloads",
+        r"\\..\share\downloads",
+        r"\\nas-01\..\downloads",
+        r"\\nas-01\CON\downloads",
+        r"\\nas-01\media\..\escape",
+        r"\\nas-01\media\sub\\nested",
+    ] {
+        assert!(
+            matches!(
+                sanitize_resume_save_path(bad_unc),
+                Err(StateError::CorruptResume(_))
+            ),
+            "unsafe UNC/device path {bad_unc:?} should be rejected"
+        );
+    }
+}

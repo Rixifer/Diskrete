@@ -1836,6 +1836,41 @@ async fn resolve_approved_reveal_path_allows_updates_dir_and_rejects_state_sibli
         let _ = std::fs::remove_file(&updates_dir);
     }
 
+    let logs_dir = state_dir.join("logs");
+    let log_file = logs_dir.join("diskrete-debug.log");
+    must(std::fs::create_dir_all(&logs_dir), "mkdir logs_dir");
+    must(
+        std::fs::write(&log_file, b"100 [daemon] ok\n"),
+        "write log file",
+    );
+    let resolved_logs_dir = must(
+        handler
+            .resolve_approved_reveal_path(&logs_dir.to_string_lossy())
+            .await,
+        "<state_dir>/logs directory must be allowed",
+    );
+    assert_eq!(
+        resolved_logs_dir,
+        must(std::fs::canonicalize(&logs_dir), "canon logs_dir")
+    );
+    let resolved_log_file = must(
+        handler
+            .resolve_approved_reveal_path(&log_file.to_string_lossy())
+            .await,
+        "<state_dir>/logs/diskrete-debug.log must be allowed",
+    );
+    assert_eq!(
+        resolved_log_file,
+        must(std::fs::canonicalize(&log_file), "canon log_file")
+    );
+    assert!(
+        handler
+            .resolve_approved_reveal_path(&format!("{}/../desktop-ui.token", logs_dir.display()))
+            .await
+            .is_err(),
+        "traversal out of logs directory must fail closed"
+    );
+
     let _ = handler.shutdown().await;
     let _ = std::fs::remove_dir_all(&base);
 }

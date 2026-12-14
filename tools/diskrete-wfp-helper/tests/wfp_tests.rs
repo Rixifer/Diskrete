@@ -293,6 +293,335 @@ fn named_pipe_ipc_roundtrip_and_frame_limits_without_elevation() {
     assert!(srv_res.is_ok(), "IPC server exited with error: {srv_res:?}");
 }
 
+#[test]
+fn wfp_uninstall_persistent_clears_both_vpn_and_loopback_ids_before_sublayer_delete() {
+    use std::cell::RefCell;
+    use std::collections::BTreeSet;
+    use std::io;
+
+    use diskrete_wfp_helper::wfp::uninstall_persistent_with_for_tests;
+
+    let active_dynamic: RefCell<BTreeSet<u64>> =
+        RefCell::new([101, 102, 201, 202, 203, 204].into_iter().collect());
+    let mut vpn_ids = vec![101_u64, 102];
+    let mut loopback_ids = vec![201_u64, 202, 203, 204];
+    let mut active_vpn_luid = Some(77_u64);
+    let mut persistent_installed = true;
+    let mut uninstalled_persistent = false;
+
+    let res = uninstall_persistent_with_for_tests(
+        &mut vpn_ids,
+        &mut loopback_ids,
+        &mut active_vpn_luid,
+        &mut persistent_installed,
+        |ids| {
+            let mut set = active_dynamic.borrow_mut();
+            for id in ids {
+                let _ = set.remove(id);
+            }
+            Ok(())
+        },
+        || {
+            let set = active_dynamic.borrow();
+            if !set.is_empty() {
+                return Err(io::Error::other(format!(
+                    "FWP_E_IN_USE (0x8032000a): dynamic filters still active: {:?}",
+                    *set
+                )));
+            }
+            uninstalled_persistent = true;
+            Ok(())
+        },
+    );
+
+    assert!(res.is_ok(), "uninstall_persistent failed: {res:?}");
+    assert!(uninstalled_persistent);
+    assert!(vpn_ids.is_empty());
+    assert!(loopback_ids.is_empty());
+    assert!(active_dynamic.borrow().is_empty());
+    assert_eq!(active_vpn_luid, None);
+    assert!(!persistent_installed);
+}
+
+#[cfg(windows)]
+#[test]
+fn token_elevation_requires_admin_sid_or_local_system_and_pipe_pool_resists_squatting() {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    use diskrete_wfp_helper::ipc::{
+        HelperResponse, evaluate_token_elevation_policy_for_tests, is_current_process_elevated,
+        send_pipe_request_same_user_for_tests, serve_named_pipe_same_user_enforced_token_for_tests,
+        serve_named_pipe_same_user_for_tests, verify_restricted_non_admin_token_rejected_for_tests,
+    };
+    use diskrete_wfp_helper::wfp::WfpStatus;
+
+    // 1. Policy matrix: TokenIsElevated without Administrators SID must be rejected.
+    assert!(evaluate_token_elevation_policy_for_tests(
+        true, false, false
+    ));
+    assert!(!evaluate_token_elevation_policy_for_tests(
+        false, true, false
+    ));
+    assert!(evaluate_token_elevation_policy_for_tests(false, true, true));
+    assert!(!evaluate_token_elevation_policy_for_tests(
+        false, false, true
+    ));
+
+    // Real Win32 restricted token with Administrators SID disabled must return false.
+    let restricted_allowed = verify_restricted_non_admin_token_rejected_for_tests()
+        .unwrap_or_else(|e| panic!("restricted token check failed: {e}"));
+    assert!(
+        !restricted_allowed,
+        "token lacking enabled Administrators SID must not pass elevation check"
+    );
+
+    static PIPE_SEQ2: AtomicU64 = AtomicU64::new(100);
+    let make_pipe = |tag: &str| -> String {
+        let seq = PIPE_SEQ2.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        format!(
+            r"\\.\pipe\diskrete-wfp-c3-{tag}-{}-{seq}-{:x}",
+            std::process::id(),
+            nanos & 0xFFFF_FFFF
+        )
+    };
+
+    // 2. Concurrent client holding slot 0 open must NOT block subsequent clients on slots 1..7,
+    // and chunked (> 4 KiB) request framing must work cleanly.
+    let pipe = make_pipe("pool");
+    let pipe_srv = pipe.clone();
+    let srv_handle = std::thread::spawn(move || {
+        let mut state = WfpStatus {
+            persistent_block_installed: true,
+            persistent_filters_verified: 4,
+            dynamic_session_active: true,
+            loopback_permit_active: true,
+            active_vpn_luid: None,
+            target_exe_path: Some(r"C:\Diskrete\diskreted.exe".to_owned()),
+            detail: "mock active".to_owned(),
+        };
+        serve_named_pipe_same_user_for_tests(&pipe_srv, move |req| match req {
+            HelperRequest::Status => (HelperResponse::ok_status(state.clone()), false),
+            HelperRequest::SetVpnLuid { luid } => {
+                state.active_vpn_luid = Some(luid);
+                (HelperResponse::ok_status(state.clone()), false)
+            }
+            HelperRequest::ClearPermit => {
+                state.active_vpn_luid = None;
+                (HelperResponse::ok_status(state.clone()), false)
+            }
+            HelperRequest::RunNegativeCanary => (HelperResponse::err("unused"), false),
+            HelperRequest::UninstallPersistentBlock => {
+                (HelperResponse::ok_status(state.clone()), true)
+            }
+        })
+    });
+
+    let open_raw_pipe = |target: &str| -> std::fs::File {
+        for _ in 0..80_u32 {
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(target)
+            {
+                Ok(f) => return f,
+                Err(err) if matches!(err.raw_os_error(), Some(2 | 231)) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => panic!("open raw pipe failed: {err}"),
+            }
+        }
+        panic!("timed out opening raw pipe");
+    };
+
+    // Hold 3 slots open simultaneously without sending '\n'.
+    let mut squatters = Vec::new();
+    for _ in 0..3 {
+        let mut f = open_raw_pipe(&pipe);
+        f.write_all(b"{\"cmd\":")
+            .unwrap_or_else(|e| panic!("partial write failed: {e}"));
+        f.flush()
+            .unwrap_or_else(|e| panic!("partial flush failed: {e}"));
+        squatters.push(f);
+    }
+
+    // Legitimate request MUST complete quickly (< 1 s, well before the 2 s squatter timeout!).
+    let t0 = Instant::now();
+    let st = send_pipe_request_same_user_for_tests(&pipe, &HelperRequest::Status)
+        .unwrap_or_else(|e| panic!("Status while slots 0..2 squatted failed: {e}"));
+    assert!(st.ok);
+    assert!(
+        t0.elapsed() < Duration::from_millis(1200),
+        "Status was delayed by squatting clients: {:?}",
+        t0.elapsed()
+    );
+
+    // Chunked > 4 KiB JSON request line (padded with leading whitespace, <= 16 KiB).
+    {
+        use std::io::{BufRead as _, BufReader};
+        let mut raw_client = open_raw_pipe(&pipe);
+        let mut chunked = vec![b' '; 6000];
+        chunked.extend_from_slice(br#"{"cmd":"set_vpn_luid","luid":123}"#);
+        chunked.push(b'\n');
+        let mid = 3500_usize;
+        let first = chunked.get(..mid).unwrap_or(&[]);
+        let second = chunked.get(mid..).unwrap_or(&[]);
+        raw_client
+            .write_all(first)
+            .unwrap_or_else(|e| panic!("chunk 1 write: {e}"));
+        raw_client
+            .flush()
+            .unwrap_or_else(|e| panic!("chunk 1 flush: {e}"));
+        std::thread::sleep(Duration::from_millis(15));
+        raw_client
+            .write_all(second)
+            .unwrap_or_else(|e| panic!("chunk 2 write: {e}"));
+        raw_client
+            .flush()
+            .unwrap_or_else(|e| panic!("chunk 2 flush: {e}"));
+
+        let mut reader = BufReader::new(raw_client);
+        let mut line = String::new();
+        let _ = reader
+            .read_line(&mut line)
+            .unwrap_or_else(|e| panic!("read chunked reply: {e}"));
+        let reply: HelperResponse =
+            serde_json::from_str(&line).unwrap_or_else(|e| panic!("decode chunked reply: {e}"));
+        assert!(reply.ok, "chunked >4 KiB valid JSON failed: {reply:?}");
+        assert_eq!(reply.status.and_then(|s| s.active_vpn_luid), Some(123));
+    }
+
+    drop(squatters);
+    let uninst =
+        send_pipe_request_same_user_for_tests(&pipe, &HelperRequest::UninstallPersistentBlock)
+            .unwrap_or_else(|e| panic!("UninstallPersistentBlock failed: {e}"));
+    assert!(uninst.ok);
+    let srv_res = srv_handle
+        .join()
+        .unwrap_or_else(|_| panic!("IPC server thread panicked"));
+    assert!(srv_res.is_ok(), "IPC server exited with error: {srv_res:?}");
+
+    // 3. When running unelevated, real client token enforcement allows Status and rejects SetVpnLuid.
+    if !is_current_process_elevated() {
+        let pipe_enf = make_pipe("enforce");
+        let pipe_enf_srv = pipe_enf.clone();
+        let srv_enf = std::thread::spawn(move || {
+            let state = WfpStatus {
+                persistent_block_installed: true,
+                persistent_filters_verified: 4,
+                dynamic_session_active: true,
+                loopback_permit_active: true,
+                active_vpn_luid: None,
+                target_exe_path: None,
+                detail: "enforced".to_owned(),
+            };
+            serve_named_pipe_same_user_enforced_token_for_tests(&pipe_enf_srv, move |req| match req
+            {
+                HelperRequest::Status => (HelperResponse::ok_status(state.clone()), true),
+                _ => (HelperResponse::ok_status(state.clone()), true),
+            })
+        });
+
+        let mut denied_resp = None;
+        for _ in 0..40_u32 {
+            match send_pipe_request_same_user_for_tests(
+                &pipe_enf,
+                &HelperRequest::SetVpnLuid { luid: 55 },
+            ) {
+                Ok(r) => {
+                    denied_resp = Some(r);
+                    break;
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(25)),
+            }
+        }
+        let denied = denied_resp.unwrap_or_else(|| panic!("expected permission denied response"));
+        assert!(!denied.ok);
+        assert!(
+            denied
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("permission denied")),
+            "expected permission denied error, got {denied:?}"
+        );
+
+        let st = send_pipe_request_same_user_for_tests(&pipe_enf, &HelperRequest::Status)
+            .unwrap_or_else(|e| panic!("Status must still succeed for non-admin client: {e}"));
+        assert!(st.ok);
+        let srv_enf_res = srv_enf
+            .join()
+            .unwrap_or_else(|_| panic!("enforced server thread panicked"));
+        assert!(srv_enf_res.is_ok());
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn overlapped_pipe_client_times_out_against_unresponsive_server() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    use diskrete_wfp_helper::ipc::send_pipe_request_same_user_for_tests;
+
+    static HANG_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = HANG_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let pipe = format!(
+        r"\\.\pipe\diskrete-wfp-hang-{}-{seq}-{:x}",
+        std::process::id(),
+        nanos & 0xFFFF_FFFF
+    );
+    let pipe_srv = pipe.clone();
+
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let srv = std::thread::spawn(move || {
+        // Hold a raw server pipe open in byte mode using std/win32? Even simpler: use a raw
+        // Named Pipe server via `serve_named_pipe_same_user_for_tests` with a handler that sleeps
+        // longer than `PIPE_IO_TIMEOUT_MS` (2 s).
+        let _ = ready_tx.send(());
+        let _ = diskrete_wfp_helper::ipc::serve_named_pipe_same_user_for_tests(&pipe_srv, |req| {
+            if matches!(req, HelperRequest::Status) {
+                let _ = done_rx.recv_timeout(Duration::from_secs(5));
+            }
+            (diskrete_wfp_helper::ipc::HelperResponse::err("late"), true)
+        });
+    });
+
+    let _ = ready_rx.recv();
+    let mut err_res = None;
+    let started = Instant::now();
+    for _ in 0..40_u32 {
+        match send_pipe_request_same_user_for_tests(&pipe, &HelperRequest::Status) {
+            Err(e) if e.raw_os_error() == Some(2) => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            other => {
+                err_res = Some(other);
+                break;
+            }
+        }
+    }
+    let elapsed = started.elapsed();
+    let _ = done_tx.send(());
+    let res = err_res.unwrap_or_else(|| panic!("expected client attempt result"));
+    assert!(
+        matches!(&res, Err(e) if e.kind() == std::io::ErrorKind::TimedOut),
+        "expected TimedOut from unresponsive server, got {res:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "client timeout took too long: {elapsed:?}"
+    );
+    let _ = srv.join();
+}
+
 #[cfg(windows)]
 #[ignore]
 #[test]

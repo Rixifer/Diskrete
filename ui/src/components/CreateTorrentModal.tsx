@@ -113,7 +113,9 @@ function triggerTorrentDownload(torrentBase64: string, name: string): void {
   document.body.appendChild(a);
   a.click();
   a.remove();
-  URL.revokeObjectURL(url);
+  window.setTimeout(() => {
+    URL.revokeObjectURL(url);
+  }, 1_000);
 }
 
 export const CreateTorrentModal: React.FC<CreateTorrentModalProps> = ({
@@ -163,13 +165,46 @@ export const CreateTorrentModal: React.FC<CreateTorrentModalProps> = ({
   const [elapsedTenths, setElapsedTenths] = useState(0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [result, setResult] = useState<CreateTorrentResponse | null>(null);
+  const sessionRef = useRef(0);
+  const mountedRef = useRef(true);
 
   useEffect(() => {
-    if (open) {
-      setErrorMsg(null);
-      setSourceError(null);
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      sessionRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    sessionRef.current += 1;
+    setBusy(false);
+    if (!open) {
+      setSourcePath("");
       setSourceTouched(false);
+      setSourceError(null);
+      setFormat("v1");
+      setPieceSizeStr("");
+      setIsPrivate(false);
+      setSourceTag("");
+      setNameOverride("");
+      setTrackersText("");
+      setWebSeedsText("");
+      setComment("");
+      setExcludeGlobsText("");
+      setUseDefaultExcludes(true);
+      setDeterministic(false);
+      setStartSeeding(false);
+      setPaused(false);
+      setCategory("");
+      setElapsedTenths(0);
+      setErrorMsg(null);
+      setResult(null);
+      return;
     }
+    setErrorMsg(null);
+    setSourceError(null);
+    setSourceTouched(false);
   }, [open]);
 
   useEffect(() => {
@@ -260,9 +295,11 @@ export const CreateTorrentModal: React.FC<CreateTorrentModalProps> = ({
       ...(startSeeding && trimmedCategory ? { category: trimmedCategory } : {}),
     };
 
+    const sessionId = sessionRef.current;
     setBusy(true);
     try {
       const created = await transport.createTorrent(req);
+      if (!mountedRef.current || sessionRef.current !== sessionId) return;
       setResult(created);
       onNotify?.(
         created.seeded_torrent_id != null
@@ -275,9 +312,12 @@ export const CreateTorrentModal: React.FC<CreateTorrentModalProps> = ({
       }
       resultCardRef.current?.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
     } catch (err) {
+      if (!mountedRef.current || sessionRef.current !== sessionId) return;
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
-      setBusy(false);
+      if (mountedRef.current && sessionRef.current === sessionId) {
+        setBusy(false);
+      }
     }
   };
 
@@ -775,11 +815,14 @@ export const CreateTorrentModal: React.FC<CreateTorrentModalProps> = ({
                 </div>
               )}
 
-              {result.excluded_count > 0 && (
-                <div className="create-helper-text tabular-nums">
-                  Excluded {result.excluded_count} matching junk file(s)
+              {(result.excluded_count > 0 || result.skipped_symlinks > 0) && (
+                <div className="create-helper-text tabular-nums" data-testid="create-excluded-summary">
+                  {result.excluded_count > 0
+                    ? `Excluded ${result.excluded_count} matching junk file(s)`
+                    : ""}
+                  {result.excluded_count > 0 && result.skipped_symlinks > 0 ? ", " : ""}
                   {result.skipped_symlinks > 0
-                    ? `, skipped ${result.skipped_symlinks} symlink(s)`
+                    ? `${result.excluded_count > 0 ? "skipped" : "Skipped"} ${result.skipped_symlinks} symlink(s)`
                     : ""}
                   .
                 </div>

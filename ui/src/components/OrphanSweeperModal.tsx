@@ -183,8 +183,27 @@ export const OrphanSweeperModal: React.FC<OrphanSweeperModalProps> = ({
   const [sweepError, setSweepError] = useState<string | null>(null);
   const [staleTokenError, setStaleTokenError] = useState(false);
   const [sweepReport, setSweepReport] = useState<OrphanSweepReport | null>(null);
+  const sessionRef = useRef(0);
+  const mountedRef = useRef(true);
+  const scanInFlightRef = useRef(false);
+  const sweepInFlightRef = useRef(false);
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      sessionRef.current += 1;
+      scanInFlightRef.current = false;
+      sweepInFlightRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    sessionRef.current += 1;
+    scanInFlightRef.current = false;
+    sweepInFlightRef.current = false;
+    setScanning(false);
+    setSweeping(false);
     if (!open) return;
     setMaxDepthError(null);
     setMaxEntriesError(null);
@@ -198,7 +217,7 @@ export const OrphanSweeperModal: React.FC<OrphanSweeperModalProps> = ({
     setSweepError(null);
     setStaleTokenError(false);
     setSweepReport(null);
-  }, [open]);
+  }, [open, transport]);
 
   useEffect(() => {
     if (staleTokenError) {
@@ -252,6 +271,7 @@ export const OrphanSweeperModal: React.FC<OrphanSweeperModalProps> = ({
   };
 
   const runScan = async (overrideReq?: OrphanScanRequest) => {
+    if (scanInFlightRef.current || sweepInFlightRef.current) return;
     setScanError(null);
     setSweepError(null);
     setStaleTokenError(false);
@@ -285,18 +305,27 @@ export const OrphanSweeperModal: React.FC<OrphanSweeperModalProps> = ({
       };
     }
 
+    const sessionId = sessionRef.current;
+    scanInFlightRef.current = true;
     setScanning(true);
     try {
       const report = await transport.scanOrphans(req);
+      if (!mountedRef.current || sessionRef.current !== sessionId) return;
       setScanReport(report);
       setLastScanRequest(req);
       setSelectedKeys(new Set(report.entries.map((entry, idx) => getEntryKey(entry, idx))));
       setConfirmed(false);
       setStaleTokenError(false);
     } catch (err) {
+      if (!mountedRef.current || sessionRef.current !== sessionId) return;
       setScanError(err instanceof Error ? err.message : "Orphan scan failed");
     } finally {
-      setScanning(false);
+      if (sessionRef.current === sessionId) {
+        scanInFlightRef.current = false;
+      }
+      if (mountedRef.current && sessionRef.current === sessionId) {
+        setScanning(false);
+      }
     }
   };
 
@@ -306,6 +335,7 @@ export const OrphanSweeperModal: React.FC<OrphanSweeperModalProps> = ({
   };
 
   const executeSweep = async () => {
+    if (sweepInFlightRef.current || scanInFlightRef.current) return;
     setSweepError(null);
     setConfirmError(null);
 
@@ -322,6 +352,8 @@ export const OrphanSweeperModal: React.FC<OrphanSweeperModalProps> = ({
       return;
     }
 
+    const sessionId = sessionRef.current;
+    sweepInFlightRef.current = true;
     setSweeping(true);
     try {
       const result = await transport.sweepOrphans({
@@ -332,6 +364,7 @@ export const OrphanSweeperModal: React.FC<OrphanSweeperModalProps> = ({
           ? { max_entries: lastScanRequest.max_entries }
           : {}),
       });
+      if (!mountedRef.current || sessionRef.current !== sessionId) return;
       setSweepReport(result);
       setScanReport(null);
       setSelectedKeys(new Set());
@@ -343,6 +376,7 @@ export const OrphanSweeperModal: React.FC<OrphanSweeperModalProps> = ({
         "success",
       );
     } catch (err) {
+      if (!mountedRef.current || sessionRef.current !== sessionId) return;
       if (
         err instanceof ApiTransportError &&
         (err.status === 409 || err.code === "confirmation_token_mismatch")
@@ -353,7 +387,12 @@ export const OrphanSweeperModal: React.FC<OrphanSweeperModalProps> = ({
         setSweepError(err instanceof Error ? err.message : "Orphan sweep failed");
       }
     } finally {
-      setSweeping(false);
+      if (sessionRef.current === sessionId) {
+        sweepInFlightRef.current = false;
+      }
+      if (mountedRef.current && sessionRef.current === sessionId) {
+        setSweeping(false);
+      }
     }
   };
 

@@ -207,6 +207,20 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   const [liveHeight, setLiveHeight] = useState(heightPx);
   const [isResizing, setIsResizing] = useState(false);
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const activeTorrentIdRef = useRef<number | null>(torrent?.id ?? null);
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    activeTorrentIdRef.current = torrent?.id ?? null;
+  }, [torrent?.id]);
+
+  useEffect(() => {
+    return () => {
+      activeTorrentIdRef.current = null;
+      resizeCleanupRef.current?.();
+      resizeCleanupRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     setLiveHeight(heightPx);
@@ -250,6 +264,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   }, [filesInfo]);
 
   const torrentId = torrent?.id ?? null;
+  const torrentName = torrent?.name;
   const torrentMetadataKnown = torrent?.metadata_known ?? false;
 
   useEffect(() => {
@@ -322,8 +337,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     const reports: Array<{ entry?: FileEntryView; report: FilenameSafetyReport }> = [];
     const relPaths: string[] = [];
     const relSizes: number[] = [];
-    if (torrent) {
-      const nameRep = inspectFilenameSafety(torrent.name);
+    if (torrentName !== undefined) {
+      const nameRep = inspectFilenameSafety(torrentName);
       if (nameRep.isFlagged) {
         reports.push({ report: nameRep });
       }
@@ -339,7 +354,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     }
     const flaggedOnly = reports.filter((r) => r.report.isFlagged).map((r) => r.report);
     const computedSummary = analyzeTorrentSafety(
-      torrent?.name ?? "",
+      torrentName ?? "",
       flaggedOnly,
       relPaths,
       relSizes,
@@ -357,7 +372,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         }
       : computedSummary;
     return { reports, flaggedOnly, summary };
-  }, [torrent, filesInfo]);
+  }, [torrentName, filesInfo]);
 
   if (!torrent) {
     return (
@@ -422,29 +437,41 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
 
   const handleInspectFile = async (file: FileEntryView) => {
     if (!transport.inspectTorrentFile) return;
+    const reqTorrentId = torrent.id;
+    activeTorrentIdRef.current = reqTorrentId;
     setToolError(null);
     setInspectingIdx(file.file_index);
     try {
-      const res = await transport.inspectTorrentFile(torrent.id, file.file_index);
+      const res = await transport.inspectTorrentFile(reqTorrentId, file.file_index);
+      if (activeTorrentIdRef.current !== reqTorrentId) return;
       setInspectResults((prev) => ({ ...prev, [file.file_index]: res }));
     } catch (err) {
+      if (activeTorrentIdRef.current !== reqTorrentId) return;
       setToolError(formatBusyOrError(err, "Local file inspection failed"));
     } finally {
-      setInspectingIdx(null);
+      if (activeTorrentIdRef.current === reqTorrentId) {
+        setInspectingIdx(null);
+      }
     }
   };
 
   const handleScanFile = async (file: FileEntryView) => {
     if (!transport.scanTorrentFile) return;
+    const reqTorrentId = torrent.id;
+    activeTorrentIdRef.current = reqTorrentId;
     setToolError(null);
     setScanningIdx(file.file_index);
     try {
-      const res = await transport.scanTorrentFile(torrent.id, file.file_index);
+      const res = await transport.scanTorrentFile(reqTorrentId, file.file_index);
+      if (activeTorrentIdRef.current !== reqTorrentId) return;
       setScanResults((prev) => ({ ...prev, [file.file_index]: res }));
     } catch (err) {
+      if (activeTorrentIdRef.current !== reqTorrentId) return;
       setToolError(formatBusyOrError(err, "Local OS scan failed"));
     } finally {
-      setScanningIdx(null);
+      if (activeTorrentIdRef.current === reqTorrentId) {
+        setScanningIdx(null);
+      }
     }
   };
 
@@ -477,6 +504,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
 
   const handleStartResize = (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
+    resizeCleanupRef.current?.();
     const startY = e.clientY;
     const startH = liveHeight;
     let latestH = startH;
@@ -486,12 +514,19 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
       latestH = clampHeight(startH + (startY - ev.clientY));
       setLiveHeight(latestH);
     };
-    const onUp = () => {
-      setIsResizing(false);
+    const cleanup = () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
+      if (resizeCleanupRef.current === cleanup) {
+        resizeCleanupRef.current = null;
+      }
+    };
+    const onUp = () => {
+      setIsResizing(false);
+      cleanup();
       onResizeHeight?.(latestH);
     };
+    resizeCleanupRef.current = cleanup;
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
   };

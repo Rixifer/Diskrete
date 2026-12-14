@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::sync::{Semaphore, watch};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::error::{ControlError, fill_random_bytes, hex_encode};
 use crate::security::{OverlayAuthority, OverlayTransportKind, normalize_ip};
@@ -442,31 +442,28 @@ impl PasswordRecord {
     /// Hashes `secret` with Argon2id on a blocking worker thread (`tokio::task::spawn_blocking`).
     pub async fn hash_off_thread(secret: String, scope: RbacScope) -> Result<Self, ControlError> {
         let secret_z = Zeroizing::new(secret);
-        let phc = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let phc = tokio::task::spawn_blocking(move || -> Result<Zeroizing<String>, String> {
             let hasher = Argon2::default();
             let hash = hasher
                 .hash_password(secret_z.as_bytes())
                 .map_err(|e| format!("Argon2id hash failed: {e}"))?;
-            Ok(hash.to_string())
+            Ok(Zeroizing::new(hash.to_string()))
         })
         .await
         .map_err(|e| ControlError::Internal(format!("Argon2id worker panicked: {e}")))?
         .map_err(ControlError::Internal)?;
 
-        Ok(Self {
-            phc: Zeroizing::new(phc),
-            scope,
-        })
+        Ok(Self { phc, scope })
     }
 
     /// Verifies `candidate` against stored Argon2id PHC hash off the async executor
     /// via `tokio::task::spawn_blocking`.
     pub async fn verify_off_thread(&self, candidate: String) -> Result<bool, ControlError> {
         let candidate_z = Zeroizing::new(candidate);
-        let stored = self.phc.as_str().to_owned();
+        let stored = Zeroizing::new(self.phc.as_str().to_owned());
         tokio::task::spawn_blocking(move || -> Result<bool, String> {
-            let parsed =
-                PasswordHash::new(&stored).map_err(|e| format!("stored hash parse error: {e}"))?;
+            let parsed = PasswordHash::new(stored.as_str())
+                .map_err(|e| format!("stored hash parse error: {e}"))?;
             Ok(Argon2::default()
                 .verify_password(candidate_z.as_bytes(), &parsed)
                 .is_ok())
@@ -501,7 +498,7 @@ pub struct QrPairingTicket {
 #[derive(Clone)]
 struct PendingPair {
     ticket_id: String,
-    code_sha256: [u8; 32],
+    code_sha256: Zeroizing<[u8; 32]>,
     scope: RbacScope,
     expires_at_ms: u64,
 }
@@ -538,7 +535,7 @@ enum TokenChannel {
 #[derive(Clone)]
 struct StoredToken {
     token_id: String,
-    secret_sha256: [u8; 32],
+    secret_sha256: Zeroizing<[u8; 32]>,
     scope: RbacScope,
     created_at_ms: u64,
     expires_at_ms: Option<u64>,
@@ -584,11 +581,15 @@ pub struct AuthStore {
     revocation_tx: watch::Sender<u64>,
 }
 
+fn hash_secret_sha256(bytes: &[u8]) -> Zeroizing<[u8; 32]> {
+    Zeroizing::new(Sha256::digest(bytes).into())
+}
+
 /// Generates a cryptographically random URL-safe bearer token (256 bits of entropy).
 pub fn generate_random_token() -> Result<String, ControlError> {
-    let mut raw_secret = [0_u8; 32];
-    fill_random_bytes(&mut raw_secret)?;
-    Ok(URL_SAFE_NO_PAD.encode(raw_secret))
+    let mut raw_secret = Zeroizing::new([0_u8; 32]);
+    fill_random_bytes(raw_secret.as_mut())?;
+    Ok(URL_SAFE_NO_PAD.encode(*raw_secret))
 }
 
 impl AuthStore {
@@ -661,10 +662,11 @@ impl AuthStore {
         ttl_ms: Option<u64>,
         secure_cookie: bool,
     ) -> Result<IssuedCredential, ControlError> {
+        let mut password_z = Zeroizing::new(password);
         if username.is_empty()
             || username.len() > 128
-            || password.is_empty()
-            || password.len() > 256
+            || password_z.is_empty()
+            || password_z.len() > 256
         {
             self.rate_limiter.record_failed_auth();
             return Err(ControlError::Api(ApiError::Unauthorized));
@@ -677,12 +679,20 @@ impl AuthStore {
                 .try_acquire()
                 .map_err(|_| ControlError::Api(ApiError::RateLimited))?;
             let ok_user = ct_eq_str(username, &cred.username);
-            let ok_pw = cred.password.verify_off_thread(password.clone()).await?;
+            let fallback_auth = if ok_user {
+                self.authenticate_secret(Some(password_z.as_str()), None)
+            } else {
+                Err(ControlError::Api(ApiError::Unauthorized))
+            };
+            let ok_pw = cred
+                .password
+                .verify_off_thread(core::mem::take(&mut *password_z))
+                .await?;
             if ok_user && ok_pw {
                 return self.mint_qbt_sid_credential(ttl_ms, secure_cookie);
             }
             if ok_user
-                && let Ok(ctx) = self.authenticate_secret(Some(&password), None)
+                && let Ok(ctx) = fallback_auth
                 && ctx.scope == RbacScope::ArrAutomation
             {
                 return self.mint_qbt_sid_credential(ttl_ms, secure_cookie);
@@ -692,7 +702,7 @@ impl AuthStore {
         }
 
         if ct_eq_str(username, "diskrete")
-            && let Ok(ctx) = self.authenticate_secret(Some(&password), None)
+            && let Ok(ctx) = self.authenticate_secret(Some(password_z.as_str()), None)
             && ctx.scope == RbacScope::ArrAutomation
         {
             return self.mint_qbt_sid_credential(ttl_ms, secure_cookie);
@@ -766,6 +776,7 @@ impl AuthStore {
         password: String,
         ttl_ms: Option<u64>,
     ) -> Result<IssuedCredential, ControlError> {
+        let mut password_z = Zeroizing::new(password);
         let _permit = self
             .argon2_semaphore
             .try_acquire()
@@ -774,7 +785,10 @@ impl AuthStore {
             self.rate_limiter.record_failed_auth();
             return Err(ControlError::Api(ApiError::Unauthorized));
         };
-        if !rec.verify_off_thread(password).await? {
+        if !rec
+            .verify_off_thread(core::mem::take(&mut *password_z))
+            .await?
+        {
             self.rate_limiter.record_failed_auth();
             return Err(ControlError::Api(ApiError::Unauthorized));
         }
@@ -801,14 +815,14 @@ impl AuthStore {
         cert_spki_sha256_hex: &str,
         scope: RbacScope,
     ) -> Result<QrPairingTicket, ControlError> {
-        let mut raw_code = [0_u8; 32];
+        let mut raw_code = Zeroizing::new([0_u8; 32]);
         let mut raw_id = [0_u8; 12];
-        fill_random_bytes(&mut raw_code)?;
+        fill_random_bytes(raw_code.as_mut())?;
         fill_random_bytes(&mut raw_id)?;
 
-        let code = URL_SAFE_NO_PAD.encode(raw_code);
+        let code = URL_SAFE_NO_PAD.encode(*raw_code);
         let ticket_id = hex_encode(&raw_id);
-        let code_sha256: [u8; 32] = Sha256::digest(code.as_bytes()).into();
+        let code_sha256 = hash_secret_sha256(code.as_bytes());
         let now_ms = self.clock.now_ms();
         let expires_at_ms = now_ms.saturating_add(self.qr_ttl_ms);
 
@@ -861,13 +875,13 @@ impl AuthStore {
             return Err(ControlError::PairingInvalidOrExpired);
         }
         let now_ms = self.clock.now_ms();
-        let candidate_hash: [u8; 32] = Sha256::digest(code.as_bytes()).into();
+        let candidate_hash = hash_secret_sha256(code.as_bytes());
 
         let matched = {
             let mut pairs = self.pending_pairs.lock();
             let mut found_idx: Option<usize> = None;
             for (idx, p) in pairs.iter().enumerate() {
-                if bool::from(p.code_sha256.ct_eq(&candidate_hash)) {
+                if bool::from(p.code_sha256.ct_eq(&*candidate_hash)) {
                     found_idx = Some(idx);
                     break;
                 }
@@ -962,11 +976,11 @@ impl AuthStore {
         let mut raw_id = [0_u8; 12];
         fill_random_bytes(&mut raw_id)?;
         let token_id = hex_encode(&raw_id);
-        let secret_sha256: [u8; 32] = Sha256::digest(raw_token.as_bytes()).into();
+        let secret_sha256 = hash_secret_sha256(raw_token.as_bytes());
         let now = self.clock.now_ms();
 
         let mut guard = self.tokens.lock();
-        if let Some(prev_tid) = guard.by_hash.remove(&secret_sha256) {
+        if let Some(prev_tid) = guard.by_hash.remove(&*secret_sha256) {
             guard.by_id.remove(&prev_tid);
         }
         if guard.by_id.len() >= 1024 {
@@ -980,8 +994,9 @@ impl AuthStore {
                     stale_hashes.push(h);
                 }
             }
-            for h in stale_hashes {
+            for mut h in stale_hashes {
                 guard.by_hash.remove(&h);
+                h.zeroize();
             }
         }
         if guard.by_id.len() >= MAX_ACTIVE_TOKENS {
@@ -1001,13 +1016,13 @@ impl AuthStore {
                 .map(|t| t.token_id.clone());
             if let Some(evict_id) = oldest_cookie_id {
                 if let Some(removed) = guard.by_id.remove(&evict_id) {
-                    guard.by_hash.remove(&removed.secret_sha256);
+                    guard.by_hash.remove(&*removed.secret_sha256);
                 }
             } else {
                 return Err(ControlError::Api(ApiError::RateLimited));
             }
         }
-        guard.by_hash.insert(secret_sha256, token_id.clone());
+        guard.by_hash.insert(*secret_sha256, token_id.clone());
         guard.by_id.insert(
             token_id.clone(),
             StoredToken {
@@ -1048,7 +1063,7 @@ impl AuthStore {
         let removed = {
             let mut guard = self.tokens.lock();
             if let Some(entry) = guard.by_id.remove(token_id) {
-                guard.by_hash.remove(&entry.secret_sha256);
+                guard.by_hash.remove(&*entry.secret_sha256);
                 true
             } else {
                 false
@@ -1091,7 +1106,7 @@ impl AuthStore {
         };
         if entry.expires_at_ms.is_some_and(|exp| now_ms >= exp) {
             if let Some(removed) = guard.by_id.remove(tid) {
-                guard.by_hash.remove(&removed.secret_sha256);
+                guard.by_hash.remove(&*removed.secret_sha256);
             }
             return false;
         }
@@ -1137,15 +1152,15 @@ impl AuthStore {
         if candidate.is_empty() || candidate.len() > 256 {
             return Err(ControlError::Api(ApiError::Unauthorized));
         }
-        let cand_sha: [u8; 32] = Sha256::digest(candidate.as_bytes()).into();
+        let cand_sha = hash_secret_sha256(candidate.as_bytes());
         let now_ms = self.clock.now_ms();
         let mut guard = self.tokens.lock();
-        let Some(tid) = guard.by_hash.get(&cand_sha).cloned() else {
+        let Some(tid) = guard.by_hash.get(&*cand_sha).cloned() else {
             return Err(ControlError::Api(ApiError::Unauthorized));
         };
         let Some((token_id, scope, expired, matches_ct, channel)) =
             guard.by_id.get(&tid).map(|entry| {
-                let matches_ct = bool::from(entry.secret_sha256.ct_eq(&cand_sha));
+                let matches_ct = bool::from(entry.secret_sha256.ct_eq(&*cand_sha));
                 let expired = entry.expires_at_ms.is_some_and(|exp| now_ms >= exp);
                 (
                     entry.token_id.clone(),
@@ -1156,7 +1171,7 @@ impl AuthStore {
                 )
             })
         else {
-            guard.by_hash.remove(&cand_sha);
+            guard.by_hash.remove(&*cand_sha);
             return Err(ControlError::Api(ApiError::Unauthorized));
         };
         if !matches_ct {
@@ -1164,7 +1179,7 @@ impl AuthStore {
         }
         if expired {
             if let Some(removed) = guard.by_id.remove(&token_id) {
-                guard.by_hash.remove(&removed.secret_sha256);
+                guard.by_hash.remove(&*removed.secret_sha256);
             }
             return Err(ControlError::Api(ApiError::Unauthorized));
         }
@@ -1188,5 +1203,55 @@ impl AuthStore {
             is_local_ipc: false,
             token_id: Some(token_id),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bt_sim::SimClock;
+
+    use super::*;
+
+    #[test]
+    fn token_hash_and_secret_scratch_buffers_zeroize_cleanly() {
+        let mut digest_buf = hash_secret_sha256(b"super-secret-bearer-token");
+        assert!(digest_buf.iter().any(|&b| b != 0));
+        digest_buf.zeroize();
+        assert_eq!(*digest_buf, [0_u8; 32]);
+
+        let mut phc_scratch = Zeroizing::new("$argon2id$v=19$m=19456,t=2,p=1$salt$hash".to_owned());
+        assert!(!phc_scratch.is_empty());
+        phc_scratch.zeroize();
+        assert!(phc_scratch.is_empty());
+    }
+
+    #[tokio::test]
+    async fn password_verify_and_token_secret_lifecycle_succeed_and_fail_cleanly() {
+        let clock = Arc::new(SimClock::new());
+        let auth = AuthStore::new(clock.clone(), RateLimitConfig::default());
+
+        let rec = PasswordRecord::hash_off_thread(
+            "Correct-Horse-Battery-99".to_owned(),
+            RbacScope::Admin,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("hash failed: {e}"));
+        auth.set_password_record(rec);
+
+        let issued = auth
+            .authenticate_password("Correct-Horse-Battery-99".to_owned(), Some(5_000))
+            .await
+            .unwrap_or_else(|e| panic!("login failed: {e}"));
+        assert!(
+            auth.authenticate_secret(Some(&issued.raw_token), None)
+                .is_ok()
+        );
+        assert!(
+            auth.authenticate_password("wrong-password".to_owned(), None)
+                .await
+                .is_err()
+        );
+        assert!(auth.revoke_token(&issued.token_id));
+        assert!(!auth.is_token_active(Some(&issued.token_id)));
     }
 }

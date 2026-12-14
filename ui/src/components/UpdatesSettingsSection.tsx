@@ -217,10 +217,14 @@ export const UpdatesSettingsSection: React.FC<UpdatesSettingsSectionProps> = ({
   const manifestUrlErrId = useId();
 
   const manifestUrlRef = useRef<HTMLInputElement | null>(null);
+  const mountedRef = useRef(true);
+  const sessionEpochRef = useRef(0);
+  const actionBusyRef = useRef(false);
 
   const [snapshot, setSnapshot] = useState<UpdateStatusSnapshot | null>(null);
   const [committedDraft, setCommittedDraft] = useState<UpdatesDraft>(DEFAULT_DRAFT);
   const [draft, setDraft] = useState<UpdatesDraft>(DEFAULT_DRAFT);
+  const draftDirtyRef = useRef(false);
   const [manifestTouched, setManifestTouched] = useState(false);
   const [manifestError, setManifestError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -246,26 +250,38 @@ export const UpdatesSettingsSection: React.FC<UpdatesSettingsSectionProps> = ({
   );
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      sessionEpochRef.current += 1;
+      actionBusyRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    sessionEpochRef.current += 1;
+    actionBusyRef.current = false;
     if (!capabilities.canManageUpdates || !transport.getUpdateStatus) {
       return;
     }
+    const epoch = sessionEpochRef.current;
     let cancelled = false;
     setLoading(true);
     setLoadError(null);
     transport
       .getUpdateStatus()
       .then((nextSnap) => {
-        if (!cancelled) {
+        if (!cancelled && mountedRef.current && sessionEpochRef.current === epoch) {
           applySnapshot(nextSnap);
         }
       })
       .catch((err: unknown) => {
-        if (!cancelled) {
+        if (!cancelled && mountedRef.current && sessionEpochRef.current === epoch) {
           setLoadError(err instanceof Error ? err.message : "Failed to load update settings");
         }
       })
       .finally(() => {
-        if (!cancelled) {
+        if (!cancelled && mountedRef.current && sessionEpochRef.current === epoch) {
           setLoading(false);
         }
       });
@@ -278,11 +294,12 @@ export const UpdatesSettingsSection: React.FC<UpdatesSettingsSectionProps> = ({
     const urlChanged =
       capabilities.canConfigureUpdateSource &&
       draft.manifestUrlText.trim() !== committedDraft.manifestUrlText.trim();
-    return (
+    const dirty =
       draft.autoCheckEnabled !== committedDraft.autoCheckEnabled ||
       draft.checkIntervalHours !== committedDraft.checkIntervalHours ||
-      urlChanged
-    );
+      urlChanged;
+    draftDirtyRef.current = dirty;
+    return dirty;
   }, [capabilities.canConfigureUpdateSource, draft, committedDraft]);
 
   const intervalChoices = useMemo(() => {
@@ -335,16 +352,32 @@ export const UpdatesSettingsSection: React.FC<UpdatesSettingsSectionProps> = ({
       }
     }
 
+    if (actionBusyRef.current) {
+      return;
+    }
+    const epoch = sessionEpochRef.current;
+    actionBusyRef.current = true;
     setSaving(true);
     try {
       const updated = await transport.updateUpdateConfig(patch);
+      if (!mountedRef.current || sessionEpochRef.current !== epoch) {
+        return;
+      }
       applySnapshot(updated);
       setStatusMessage("Update settings saved.");
       onNotify?.("Update settings saved", "success");
     } catch (err) {
+      if (!mountedRef.current || sessionEpochRef.current !== epoch) {
+        return;
+      }
       setActionError(err instanceof Error ? err.message : "Failed to save update settings");
     } finally {
-      setSaving(false);
+      if (sessionEpochRef.current === epoch) {
+        actionBusyRef.current = false;
+      }
+      if (mountedRef.current && sessionEpochRef.current === epoch) {
+        setSaving(false);
+      }
     }
   };
 
@@ -357,17 +390,25 @@ export const UpdatesSettingsSection: React.FC<UpdatesSettingsSectionProps> = ({
   };
 
   const handleCheckNow = async () => {
-    if (!transport.checkForUpdates || checking) {
+    if (!transport.checkForUpdates || checking || actionBusyRef.current) {
       return;
     }
+    const epoch = sessionEpochRef.current;
+    actionBusyRef.current = true;
     setActionError(null);
     setStatusMessage(null);
     setChecking(true);
     try {
       const nextSnap = await transport.checkForUpdates();
+      if (!mountedRef.current || sessionEpochRef.current !== epoch) {
+        return;
+      }
+      const nextCommitted = draftFromSnapshot(nextSnap);
       setSnapshot(nextSnap);
-      setCommittedDraft(draftFromSnapshot(nextSnap));
-      setDraft(draftFromSnapshot(nextSnap));
+      setCommittedDraft(nextCommitted);
+      if (!draftDirtyRef.current) {
+        setDraft(nextCommitted);
+      }
       onSnapshotChange?.(nextSnap);
       if (nextSnap.last_error) {
         setActionError(nextSnap.last_error);
@@ -377,18 +418,34 @@ export const UpdatesSettingsSection: React.FC<UpdatesSettingsSectionProps> = ({
         setStatusMessage("You are running the latest verified release.");
       }
     } catch (err) {
+      if (!mountedRef.current || sessionEpochRef.current !== epoch) {
+        return;
+      }
       setActionError(err instanceof Error ? err.message : "Release check failed");
     } finally {
-      setChecking(false);
+      if (sessionEpochRef.current === epoch) {
+        actionBusyRef.current = false;
+      }
+      if (mountedRef.current && sessionEpochRef.current === epoch) {
+        setChecking(false);
+      }
     }
   };
 
   const handleDownloadInstaller = async () => {
-    if (!transport.downloadUpdate || !snapshot?.candidate || downloading || installing) {
+    if (
+      !transport.downloadUpdate ||
+      !snapshot?.candidate ||
+      downloading ||
+      installing ||
+      actionBusyRef.current
+    ) {
       return;
     }
+    const epoch = sessionEpochRef.current;
     const targetArtifact =
       snapshot.candidate.recommended_artifact ?? snapshot.candidate.artifacts[0] ?? null;
+    actionBusyRef.current = true;
     setActionError(null);
     setStatusMessage(null);
     setDownloading(true);
@@ -396,12 +453,14 @@ export const UpdatesSettingsSection: React.FC<UpdatesSettingsSectionProps> = ({
       const report = await transport.downloadUpdate(
         targetArtifact ? { artifact_filename: targetArtifact.filename } : {},
       );
+      if (!mountedRef.current || sessionEpochRef.current !== epoch) {
+        return;
+      }
       setSnapshot((prev) => {
         if (!prev) return prev;
-        const nextSnap = { ...prev, downloaded: report };
-        onSnapshotChange?.(nextSnap);
-        return nextSnap;
+        return { ...prev, downloaded: report };
       });
+      onSnapshotChange?.({ ...snapshot, downloaded: report });
       setStatusMessage(
         report.already_downloaded
           ? `Verified installer ${report.version} is already downloaded.`
@@ -409,13 +468,21 @@ export const UpdatesSettingsSection: React.FC<UpdatesSettingsSectionProps> = ({
       );
       onNotify?.(`Verified installer ${report.version} ready`, "success");
     } catch (err) {
+      if (!mountedRef.current || sessionEpochRef.current !== epoch) {
+        return;
+      }
       setActionError(err instanceof Error ? err.message : "Installer download failed");
     } finally {
-      setDownloading(false);
+      if (sessionEpochRef.current === epoch) {
+        actionBusyRef.current = false;
+      }
+      if (mountedRef.current && sessionEpochRef.current === epoch) {
+        setDownloading(false);
+      }
     }
   };
 
-  const applyVerifiedInstall = async () => {
+  const applyVerifiedInstall = async (epoch: number) => {
     const bridge = typeof window !== "undefined" ? window.__BT_DESKTOP_BRIDGE__ : undefined;
     if (!bridge?.installVerifiedUpdate) {
       return;
@@ -425,6 +492,9 @@ export const UpdatesSettingsSection: React.FC<UpdatesSettingsSectionProps> = ({
       setStatusMessage("Restarting Diskrete to apply verified update...");
       await bridge.installVerifiedUpdate();
     } catch (err) {
+      if (!mountedRef.current || sessionEpochRef.current !== epoch) {
+        return;
+      }
       setStatusMessage(null);
       setActionError(err instanceof Error ? err.message : "Failed to apply verified update");
       setInstalling(false);
@@ -432,53 +502,79 @@ export const UpdatesSettingsSection: React.FC<UpdatesSettingsSectionProps> = ({
   };
 
   const handleInstallAndRestart = async () => {
-    if (!snapshot?.candidate || downloading || installing) {
+    if (!snapshot?.candidate || downloading || installing || actionBusyRef.current) {
       return;
     }
     const bridge = typeof window !== "undefined" ? window.__BT_DESKTOP_BRIDGE__ : undefined;
     if (!bridge?.installVerifiedUpdate) {
       return;
     }
+    const epoch = sessionEpochRef.current;
+    actionBusyRef.current = true;
     setActionError(null);
     setStatusMessage(null);
 
-    const alreadyStaged =
-      snapshot.downloaded?.verified && snapshot.downloaded.version === snapshot.candidate.version;
-    if (!alreadyStaged) {
-      if (!transport.downloadUpdate) {
+    try {
+      const alreadyStaged =
+        snapshot.downloaded?.verified && snapshot.downloaded.version === snapshot.candidate.version;
+      if (!alreadyStaged) {
+        if (!transport.downloadUpdate) {
+          return;
+        }
+        const targetArtifact =
+          snapshot.candidate.recommended_artifact ?? snapshot.candidate.artifacts[0] ?? null;
+        setDownloading(true);
+        try {
+          const report = await transport.downloadUpdate(
+            targetArtifact ? { artifact_filename: targetArtifact.filename } : {},
+          );
+          if (!mountedRef.current || sessionEpochRef.current !== epoch) {
+            return;
+          }
+          setSnapshot((prev) => {
+            if (!prev) return prev;
+            return { ...prev, downloaded: report };
+          });
+          onSnapshotChange?.({ ...snapshot, downloaded: report });
+        } catch (err) {
+          if (!mountedRef.current || sessionEpochRef.current !== epoch) {
+            return;
+          }
+          setActionError(err instanceof Error ? err.message : "Installer download failed");
+          return;
+        } finally {
+          if (mountedRef.current && sessionEpochRef.current === epoch) {
+            setDownloading(false);
+          }
+        }
+      }
+
+      if (!mountedRef.current || sessionEpochRef.current !== epoch) {
         return;
       }
-      const targetArtifact =
-        snapshot.candidate.recommended_artifact ?? snapshot.candidate.artifacts[0] ?? null;
-      setDownloading(true);
-      try {
-        const report = await transport.downloadUpdate(
-          targetArtifact ? { artifact_filename: targetArtifact.filename } : {},
-        );
-        setSnapshot((prev) => {
-          if (!prev) return prev;
-          const nextSnap = { ...prev, downloaded: report };
-          onSnapshotChange?.(nextSnap);
-          return nextSnap;
-        });
-      } catch (err) {
-        setActionError(err instanceof Error ? err.message : "Installer download failed");
-        return;
-      } finally {
-        setDownloading(false);
+      await applyVerifiedInstall(epoch);
+    } finally {
+      if (sessionEpochRef.current === epoch) {
+        actionBusyRef.current = false;
       }
     }
-
-    await applyVerifiedInstall();
   };
 
   const handleRestartToUpdate = async () => {
-    if (downloading || installing) {
+    if (downloading || installing || actionBusyRef.current) {
       return;
     }
+    const epoch = sessionEpochRef.current;
+    actionBusyRef.current = true;
     setActionError(null);
     setStatusMessage(null);
-    await applyVerifiedInstall();
+    try {
+      await applyVerifiedInstall(epoch);
+    } finally {
+      if (sessionEpochRef.current === epoch) {
+        actionBusyRef.current = false;
+      }
+    }
   };
 
   const handleRevealUpdatesFolder = () => {
@@ -487,12 +583,19 @@ export const UpdatesSettingsSection: React.FC<UpdatesSettingsSectionProps> = ({
     if (!bridge?.revealPath || !rawPath) {
       return;
     }
+    const epoch = sessionEpochRef.current;
     const safePath = revealAndEscapeBidi(rawPath).safeDisplayName;
     void bridge.revealPath(rawPath).then(
-      () => onNotify?.(`Opened ${safePath}`, "info"),
+      () => {
+        if (mountedRef.current && sessionEpochRef.current === epoch) {
+          onNotify?.(`Opened ${safePath}`, "info");
+        }
+      },
       (err: unknown) => {
-        const msg = err instanceof Error ? err.message : String(err);
-        onNotify?.(`Could not open updates folder: ${msg}`, "warn");
+        if (mountedRef.current && sessionEpochRef.current === epoch) {
+          const msg = err instanceof Error ? err.message : String(err);
+          onNotify?.(`Could not open updates folder: ${msg}`, "warn");
+        }
       },
     );
   };

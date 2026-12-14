@@ -358,6 +358,13 @@ pub fn is_passkey_query_param(key: &str) -> bool {
             | "apikey"
             | "api_key"
             | "access_token"
+            | "signature"
+            | "sig"
+            | "x-amz-signature"
+            | "x-amz-security-token"
+            | "x-amz-credential"
+            | "password"
+            | "passwd"
     )
 }
 
@@ -498,8 +505,10 @@ fn render_magnet_uri(
 
     if include_trackers_and_web_seeds {
         for ws in &magnet.web_seeds {
-            let enc = percent_encode(ws);
-            push_param(&mut out, &mut first, "ws", &enc);
+            if include_passkey_trackers || !tracker_url_looks_passkeyed(ws) {
+                let enc = percent_encode(ws);
+                push_param(&mut out, &mut first, "ws", &enc);
+            }
         }
     }
 
@@ -856,4 +865,114 @@ fn is_valid_dht_node(s: &str) -> bool {
             && port_str.parse::<u16>().is_ok_and(|p| p > 0);
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::torrent::parse_torrent;
+    use bt_bencode::{BencodeValue, encode_value};
+
+    #[test]
+    fn magnet_export_strips_passkeyed_and_tokenized_web_seeds_by_default() {
+        let magnet = MagnetUri {
+            info_hashes: InfoHashSet::V1(InfoHashV1([0x55_u8; 20])),
+            display_name: Some("WebSeed Secret Check".to_owned()),
+            tracker_tiers: vec![vec![
+                "https://priv.example/announce?passkey=SECRET_TR_PASSKEY".to_owned(),
+                "udp://open.example:6969/announce".to_owned(),
+            ]],
+            web_seeds: vec![
+                "https://cdn.example/files/public.bin".to_owned(),
+                "https://cdn.example/files/priv.bin?token=SECRET_WS_TOKEN".to_owned(),
+                "https://cdn.example/files/priv2.bin?auth=SECRET_WS_AUTH".to_owned(),
+                "https://cdn.example/files/priv3.bin?secret=SECRET_WS_SECRET".to_owned(),
+                "https://cdn.example/files/priv4.bin?X-Amz-Signature=SECRET_SIG".to_owned(),
+                "https://user:SECRET_USER_PASS@cdn.example/files/priv5.bin".to_owned(),
+                "https://cdn.example/passkey/SECRET_PATH_PASSKEY/priv6.bin".to_owned(),
+            ],
+            select_only: Vec::new(),
+            peers: Vec::new(),
+            dht_nodes: Vec::new(),
+        };
+
+        let exported = make_magnet_uri(&magnet);
+        for leaked in [
+            "SECRET_TR_PASSKEY",
+            "SECRET_WS_TOKEN",
+            "SECRET_WS_AUTH",
+            "SECRET_WS_SECRET",
+            "SECRET_SIG",
+            "SECRET_USER_PASS",
+            "SECRET_PATH_PASSKEY",
+        ] {
+            assert!(
+                !exported.contains(leaked),
+                "default magnet export leaked {leaked}: {exported}"
+            );
+        }
+        let parsed = match parse_magnet_uri(&exported) {
+            Ok(m) => m,
+            Err(e) => panic!("parse stripped magnet failed: {e}"),
+        };
+        assert_eq!(
+            parsed.web_seeds,
+            vec!["https://cdn.example/files/public.bin".to_owned()]
+        );
+        assert_eq!(
+            parsed.tracker_tiers,
+            vec![vec!["udp://open.example:6969/announce".to_owned()]]
+        );
+
+        let full = make_magnet_uri_with_options(&magnet, true);
+        assert!(full.contains("SECRET_TR_PASSKEY"));
+        assert!(full.contains("SECRET_WS_TOKEN"));
+    }
+
+    #[test]
+    fn make_magnet_from_metainfo_strips_passkeyed_trackers_and_web_seeds() {
+        let mut info = BTreeMap::new();
+        info.insert(b"length".to_vec(), BencodeValue::Int(16_384));
+        info.insert(b"name".to_vec(), BencodeValue::from_utf8("sample.bin"));
+        info.insert(b"piece length".to_vec(), BencodeValue::Int(16_384));
+        info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![0x11_u8; 20]));
+
+        let mut root = BTreeMap::new();
+        root.insert(
+            b"announce-list".to_vec(),
+            BencodeValue::List(vec![BencodeValue::List(vec![
+                BencodeValue::from_utf8("https://priv.example/announce?passkey=META_PASSKEY"),
+                BencodeValue::from_utf8("https://pub.example/announce"),
+            ])]),
+        );
+        root.insert(
+            b"url-list".to_vec(),
+            BencodeValue::List(vec![
+                BencodeValue::from_utf8("https://cdn.example/public/sample.bin"),
+                BencodeValue::from_utf8("https://cdn.example/priv/sample.bin?token=META_WS_TOKEN"),
+            ]),
+        );
+        root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+
+        let raw = encode_value(&BencodeValue::Dict(root));
+        let meta = match parse_torrent(&raw) {
+            Ok(m) => m,
+            Err(e) => panic!("parse_torrent failed: {e}"),
+        };
+        let uri = make_magnet_from_metainfo(&meta);
+        assert!(!uri.contains("META_PASSKEY"), "leaked tr passkey: {uri}");
+        assert!(!uri.contains("META_WS_TOKEN"), "leaked ws token: {uri}");
+        let parsed = match parse_magnet_uri(&uri) {
+            Ok(m) => m,
+            Err(e) => panic!("parse_magnet_uri failed: {e}"),
+        };
+        assert_eq!(
+            parsed.tracker_tiers,
+            vec![vec!["https://pub.example/announce".to_owned()]]
+        );
+        assert_eq!(
+            parsed.web_seeds,
+            vec!["https://cdn.example/public/sample.bin".to_owned()]
+        );
+    }
 }

@@ -753,6 +753,12 @@ export const MigrationWizard: React.FC<MigrationWizardProps> = ({
       {step === 3 && report && (
         <div className="mw-step-shell" role="status" data-testid="migration-report-panel">
           <div className="mw-scroll-body">
+            {errorMsg && (
+              <div role="alert" className="mw-alert-banner" data-testid="migration-error-banner">
+                {errorMsg}
+              </div>
+            )}
+
             <div className="mw-step-head">
               <h2 ref={stepHeadingRef} tabIndex={-1} className="mw-step-heading">
                 Migration complete

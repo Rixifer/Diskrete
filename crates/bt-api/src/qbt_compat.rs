@@ -5,7 +5,7 @@
 //! CSRF checks, approved-save-root confinement, zero SSRF on URL additions, and passkey redaction
 //! on tracker views.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -505,12 +505,25 @@ pub(crate) async fn dispatch_qbt_route<S: StreamIo>(
                 raw_save
             };
             let clean_save = runtime.validate_save_path(&candidate_save, auth.scope)?;
+            let prev_cats = runtime.automation.list_categories();
             let relocations = runtime.automation.upsert_category(CategoryConfig {
                 name,
                 save_path: clean_save,
                 temp_path: None,
             })?;
-            apply_category_relocations(runtime, auth.scope, relocations).await?;
+            let verified = match verify_category_relocations(runtime, auth.scope, relocations).await
+            {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = runtime.automation.replace_categories(prev_cats);
+                    return Err(err);
+                }
+            };
+            if let Err(err) = crate::http::routes_automation::persist_categories(runtime).await {
+                let _ = runtime.automation.replace_categories(prev_cats);
+                return Err(err);
+            }
+            execute_category_relocations(runtime, verified).await?;
             write_text_response(stream, 200, "", &[], false).await?;
             Ok(ConnectionAction::KeepAlive)
         }
@@ -518,12 +531,8 @@ pub(crate) async fn dispatch_qbt_route<S: StreamIo>(
             check_rbac_scope(auth.scope, ApiAction::ManageCategories, del_files_allowed)?;
             let form = parse_request_form(req)?;
             let name = sanitize_category_name(&param_required(query, &form, "category")?)?;
-            if !runtime
-                .automation
-                .list_categories()
-                .iter()
-                .any(|c| c.name == name)
-            {
+            let prev_cats = runtime.automation.list_categories();
+            if !prev_cats.iter().any(|c| c.name == name) {
                 return Err(ControlError::NotFound(format!("unknown category '{name}'")));
             }
             let raw_save = param_required(query, &form, "savePath")?;
@@ -533,7 +542,19 @@ pub(crate) async fn dispatch_qbt_route<S: StreamIo>(
                 save_path: clean_save,
                 temp_path: None,
             })?;
-            apply_category_relocations(runtime, auth.scope, relocations).await?;
+            let verified = match verify_category_relocations(runtime, auth.scope, relocations).await
+            {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = runtime.automation.replace_categories(prev_cats);
+                    return Err(err);
+                }
+            };
+            if let Err(err) = crate::http::routes_automation::persist_categories(runtime).await {
+                let _ = runtime.automation.replace_categories(prev_cats);
+                return Err(err);
+            }
+            execute_category_relocations(runtime, verified).await?;
             write_text_response(stream, 200, "", &[], false).await?;
             Ok(ConnectionAction::KeepAlive)
         }
@@ -547,6 +568,19 @@ pub(crate) async fn dispatch_qbt_route<S: StreamIo>(
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
                 .collect();
+            let remove_set: HashSet<&str> = names.iter().map(String::as_str).collect();
+            let next_cats: Vec<CategoryConfig> = runtime
+                .automation
+                .list_categories()
+                .into_iter()
+                .filter(|c| !remove_set.contains(c.name.as_str()))
+                .collect();
+            crate::http::routes_automation::persist_meta_json(
+                runtime,
+                "automation_categories",
+                &next_cats,
+            )
+            .await?;
             runtime.automation.remove_categories(&names);
             write_text_response(stream, 200, "", &[], false).await?;
             Ok(ConnectionAction::KeepAlive)
@@ -868,91 +902,114 @@ async fn handle_qbt_add<S: StreamIo>(
     base_cfg.initial_final_save_path = initial_final_save;
     base_cfg.share_limit = share_policy;
 
-    let mut added_ids: Vec<TorrentId> = Vec::new();
+    // Pre-parse and validate all uploaded .torrent files and magnet URIs before adding any
+    // torrent to the live session so malformed entries cannot leave partial state behind.
+    let mut parsed_torrents = Vec::with_capacity(mp.torrent_files.len());
+    let mut total_bytes = 0_u64;
     for raw_bytes in mp.torrent_files {
         let parser = runtime.session.parser_backend();
         let meta = tokio::task::spawn_blocking(move || parser.parse_torrent(&raw_bytes))
             .await
             .map_err(|e| ControlError::Internal(format!("torrent parse task failed: {e}")))?
             .map_err(|e| ControlError::Api(ApiError::Core(bt_core::CoreError::from(e))))?;
-        if !initial_paused {
-            runtime
-                .automation
-                .check_pre_start_disk_space(Path::new(&effective_save), meta.total_size)?;
-        }
-        let tid = runtime.allocate_torrent_id(None)?;
-        runtime
-            .session
-            .add_torrent_with_resume_paused(
-                tid,
-                effective_save.clone(),
-                meta,
-                None,
-                Vec::new(),
-                Some(base_cfg.clone()),
-                initial_paused,
-            )
-            .await
-            .map_err(|e| ControlError::Api(ApiError::Core(e)))?;
-        added_ids.push(tid);
+        total_bytes = total_bytes.saturating_add(meta.total_size);
+        parsed_torrents.push(meta);
     }
 
+    let mut parsed_magnets = Vec::with_capacity(urls.len());
     for url in urls {
         let magnet = parse_magnet_uri(url)
             .map_err(|e| ControlError::Api(ApiError::Core(bt_core::CoreError::from(e))))?;
-        if !initial_paused {
-            runtime
-                .automation
-                .check_pre_start_disk_space(Path::new(&effective_save), 0)?;
-        }
-        let tid = runtime.allocate_torrent_id(None)?;
-        runtime
-            .session
-            .add_magnet_paused(
-                tid,
-                effective_save.clone(),
-                magnet,
-                Some(base_cfg.clone()),
-                initial_paused,
-            )
-            .await
-            .map_err(|e| ControlError::Api(ApiError::Core(e)))?;
-        added_ids.push(tid);
+        parsed_magnets.push(magnet);
     }
 
-    for tid in added_ids {
-        if category.is_some() || !tags.is_empty() || auto_tmm {
-            let _ = runtime.automation.record_added_metadata(
-                tid,
-                category.clone(),
-                tags.clone(),
-                auto_tmm,
-                &sanitized_save,
-            )?;
-        }
-        if ratio_f64.is_some() || seed_mins.is_some() || inactive_mins.is_some() {
-            runtime.automation.set_torrent_share_limits(
-                tid,
-                ratio_f64.map(ratio_to_milli),
-                seed_mins,
-                inactive_mins,
-            );
-        }
-        if sequential {
+    if !initial_paused && (!parsed_torrents.is_empty() || !parsed_magnets.is_empty()) {
+        runtime
+            .automation
+            .check_pre_start_disk_space(Path::new(&effective_save), total_bytes)?;
+    }
+
+    let mut added_ids: Vec<TorrentId> =
+        Vec::with_capacity(parsed_torrents.len().saturating_add(parsed_magnets.len()));
+    let add_res: Result<(), ControlError> = async {
+        for meta in parsed_torrents {
+            let tid = runtime.allocate_torrent_id(None)?;
             runtime
                 .session
-                .set_sequential(tid, true)
+                .add_torrent_with_resume_paused(
+                    tid,
+                    effective_save.clone(),
+                    meta,
+                    None,
+                    Vec::new(),
+                    Some(base_cfg.clone()),
+                    initial_paused,
+                )
                 .await
                 .map_err(|e| ControlError::Api(ApiError::Core(e)))?;
+            added_ids.push(tid);
         }
-        crate::http::apply_matching_tracker_policy(runtime, tid).await;
-        if share_policy.is_some() {
+
+        for magnet in parsed_magnets {
+            let tid = runtime.allocate_torrent_id(None)?;
             runtime
                 .session
-                .set_share_limit(tid, share_policy)
+                .add_magnet_paused(
+                    tid,
+                    effective_save.clone(),
+                    magnet,
+                    Some(base_cfg.clone()),
+                    initial_paused,
+                )
                 .await
                 .map_err(|e| ControlError::Api(ApiError::Core(e)))?;
+            added_ids.push(tid);
         }
+
+        for &tid in &added_ids {
+            if category.is_some() || !tags.is_empty() || auto_tmm {
+                let _ = runtime.automation.record_added_metadata(
+                    tid,
+                    category.clone(),
+                    tags.clone(),
+                    auto_tmm,
+                    &sanitized_save,
+                )?;
+            }
+            if ratio_f64.is_some() || seed_mins.is_some() || inactive_mins.is_some() {
+                runtime.automation.set_torrent_share_limits(
+                    tid,
+                    ratio_f64.map(ratio_to_milli),
+                    seed_mins,
+                    inactive_mins,
+                );
+            }
+            if sequential {
+                runtime
+                    .session
+                    .set_sequential(tid, true)
+                    .await
+                    .map_err(|e| ControlError::Api(ApiError::Core(e)))?;
+            }
+            crate::http::apply_matching_tracker_policy(runtime, tid).await;
+            if share_policy.is_some() {
+                runtime
+                    .session
+                    .set_share_limit(tid, share_policy)
+                    .await
+                    .map_err(|e| ControlError::Api(ApiError::Core(e)))?;
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    if let Err(err) = add_res {
+        for rollback_id in added_ids {
+            let _ = runtime.session.remove_torrent(rollback_id, false).await;
+            runtime.automation.remove_torrent_metadata(rollback_id);
+        }
+        return Err(err);
     }
 
     let _ = runtime
@@ -1034,7 +1091,7 @@ async fn build_qbt_info_list(
         .unwrap_or_else(|| "all".to_owned());
 
     let all = runtime.snapshots.all_torrents();
-    let mut out = Vec::new();
+    let mut matched = Vec::new();
     for view in all {
         if let Some(ref hashes) = filter_hashes
             && !torrent_matches_hash_set(&view, hashes)
@@ -1064,12 +1121,19 @@ async fn build_qbt_info_list(
         if !matches_qbt_filter(&view, state, &filter_state) {
             continue;
         }
+        matched.push((view, meta, state));
+    }
 
-        let trackers = runtime
-            .session
-            .torrent_trackers(TorrentId(view.id))
-            .await
-            .unwrap_or_default();
+    let mut all_trackers = if matched.is_empty() {
+        HashMap::new()
+    } else {
+        runtime.session.list_all_torrent_trackers().await
+    };
+
+    let mut out = Vec::with_capacity(matched.len());
+    for (view, meta, state) in matched {
+        let cat_str = meta.category.as_deref().unwrap_or("");
+        let trackers = all_trackers.remove(&TorrentId(view.id)).unwrap_or_default();
         let trackers_count = trackers.len();
         let primary_tracker = trackers
             .first()
@@ -1097,7 +1161,7 @@ async fn build_qbt_info_list(
             .map_or(-2.0, |m| (m as f64) / 1_000.0);
         let seed_limit = meta.seeding_time_limit_mins.unwrap_or(-2);
         let inact_limit = meta.inactive_seeding_time_limit_mins.unwrap_or(-2);
-        let magnet_uri = format!("magnet:?xt=urn:btih:{}", view.info_hash_v1);
+        let magnet_uri = format_qbt_magnet_uri(&view.info_hash_v1, view.info_hash_v2.as_deref());
 
         out.push(QbtTorrentInfo {
             hash: Some(view.info_hash_v1.clone()),
@@ -1237,6 +1301,24 @@ fn matches_qbt_filter(view: &TorrentView, state: &str, filter: &str) -> bool {
     }
 }
 
+fn format_qbt_magnet_uri(info_hash_v1: &str, info_hash_v2: Option<&str>) -> String {
+    let v1 = info_hash_v1.trim();
+    let v2 = info_hash_v2.map(str::trim).filter(|s| !s.is_empty());
+    match (v1.is_empty(), v2) {
+        // Pure-v2 torrents expose a 20-byte truncated v2 prefix in `info_hash_v1` (or empty),
+        // which is NOT a valid BEP 3 v1 infohash (`urn:btih:`); emit canonical BEP 52 `urn:btmh:1220...`.
+        (true, Some(v2_hex)) => format!("magnet:?xt=urn:btmh:1220{v2_hex}"),
+        (false, Some(v2_hex)) if v2_hex.starts_with(v1) => {
+            format!("magnet:?xt=urn:btmh:1220{v2_hex}")
+        }
+        (false, Some(v2_hex)) => {
+            format!("magnet:?xt=urn:btih:{v1}&xt=urn:btmh:1220{v2_hex}")
+        }
+        (false, None) => format!("magnet:?xt=urn:btih:{v1}"),
+        (true, None) => String::new(),
+    }
+}
+
 fn compute_share_ratio(view: &TorrentView) -> f64 {
     if view.uploaded_delta == 0 {
         return 0.0;
@@ -1292,11 +1374,11 @@ async fn resolve_torrents_by_hashes(
         .collect()
 }
 
-async fn apply_category_relocations(
+async fn verify_category_relocations(
     runtime: &Arc<crate::http::ApiRuntime>,
     scope: RbacScope,
     relocations: Vec<(TorrentId, String)>,
-) -> Result<(), ControlError> {
+) -> Result<Vec<(TorrentId, String, String)>, ControlError> {
     let mut verified = Vec::with_capacity(relocations.len());
     for (tid, target_save) in relocations {
         if let Some(snap) = runtime.session.torrent_status(tid).await {
@@ -1307,6 +1389,13 @@ async fn apply_category_relocations(
             verified.push((tid, snap.save_path, confined));
         }
     }
+    Ok(verified)
+}
+
+async fn execute_category_relocations(
+    runtime: &Arc<crate::http::ApiRuntime>,
+    verified: Vec<(TorrentId, String, String)>,
+) -> Result<(), ControlError> {
     for (tid, old_save_path, confined) in verified {
         runtime
             .session

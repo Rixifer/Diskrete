@@ -1193,3 +1193,239 @@ fn saturated_half_open_defers_candidates_without_fail_count_penalty() {
     drop((ho1, ho2));
     assert_eq!(limiter.available_half_open(), 2);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn split_tcp_concurrent_duplex_and_multi_block_slab_read() {
+    use bt_core::peer_conn::{
+        BlockPayload, PeerInboundMsg, PeerStream, run_bound_peer_loop_with_services,
+    };
+    use bt_core::shard::SwarmDisk;
+    use bt_core::{BoundPeerContext, PeerWireDriver};
+    use bt_disk::{SimStorageBackend, StorageBackend};
+    use bt_net::{NetTransport, TargetEndpoint};
+    use bt_sim::{SimDisk, SimDiskConfig, VirtualStorage};
+
+    let provider = loopback_clearnet_provider();
+    let policy = CompartmentPolicy::Clearnet {
+        dns_policy: DnsPolicy::InterfaceDnsOnly,
+    };
+    let listener = listen_explicit_lan_tcp(
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        &policy,
+        provider.as_ref(),
+    )
+    .unwrap_or_else(|e| panic!("listen failed: {e}"));
+    let addr = listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("local_addr failed: {e}"));
+
+    let clock_dyn: Arc<dyn Clock> = Arc::new(SystemClock::new());
+    let transport = Arc::new(NetworkCompartment::new(NetworkCompartmentConfig {
+        policy,
+        tls: empty_tls(),
+        interface_provider: provider,
+        bootstrap_hosts: BTreeMap::new(),
+        clock: Arc::clone(&clock_dyn),
+        connect_timeout_ms: 3_000,
+        dns_timeout_ms: 1_000,
+    }));
+
+    let (accepted_res, remote_res) = tokio::join!(
+        async {
+            let mut l = listener;
+            l.accept().await
+        },
+        transport.connect_tcp(TargetEndpoint::SocketAddr(addr))
+    );
+    let accepted = accepted_res.unwrap_or_else(|e| panic!("accept failed: {e}"));
+    let mut remote = remote_res.unwrap_or_else(|e| panic!("connect failed: {e}"));
+
+    let mut sim_disk = SimDisk::new(SimDiskConfig::default(), 0x4832);
+    sim_disk.set_mounted("/sim/h2", true);
+    let disk: Arc<dyn SwarmDisk> = Arc::new(BtDiskEngine::with_backend(
+        DiskConfig {
+            probe_io_uring: false,
+            io_threads: 1,
+            hash_threads: 1,
+            ..DiskConfig::default()
+        },
+        Arc::new(SimStorageBackend::new(sim_disk)) as Arc<dyn StorageBackend>,
+        Arc::clone(&clock_dyn),
+    ));
+
+    let block_sz = 16_384_u32;
+    let piece_sz = 65_536_u32;
+    let num_pieces = 64_u32;
+    let total_len = u64::from(piece_sz).saturating_mul(u64::from(num_pieces));
+    let (meta, _) = build_real_v1_torrent("h2.bin", piece_sz, num_pieces);
+    let ih = meta.info_hashes.primary_v1_or_truncated();
+
+    let mut driver = PeerWireDriver::new_inbound(
+        IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+        PeerHandshake::new(ih, MetaPeerId([0x42_u8; 20])).with_fast(true),
+        &[ih],
+        None,
+        bt_core::PeerDriverConfig {
+            mse_policy: MsePolicy::Disabled,
+            metadata_known: true,
+            num_pieces,
+            piece_length: piece_sz,
+            total_length: total_len,
+            ..bt_core::PeerDriverConfig::default()
+        },
+        0,
+    )
+    .unwrap_or_else(|e| panic!("driver init: {e}"));
+    let mut codec = StandardWireCodec::new(bt_wire::DEFAULT_MAX_FRAME_SIZE);
+    let remote_hs = PeerHandshake::new(ih, MetaPeerId([0x43_u8; 20])).with_fast(true);
+    let _ = driver
+        .on_bytes(&remote_hs.to_bytes(), 1)
+        .unwrap_or_else(|e| panic!("driver hs: {e}"));
+    let unchoke_bytes = encode_frame(&mut codec, &PeerMessage::Unchoke);
+    let _ = driver
+        .on_bytes(&unchoke_bytes, 2)
+        .unwrap_or_else(|e| panic!("driver unchoke: {e}"));
+    let _ = driver.take_outbound();
+
+    let (tx, tx_rx) = tokio::sync::mpsc::channel::<PeerTxCmd>(512);
+    let (inbound_tx, mut inbound_rx) = tokio::sync::mpsc::channel::<PeerInboundMsg>(512);
+    let permit = ConnectionLimiter::new(8, 8)
+        .try_acquire_connection()
+        .unwrap_or_else(|| panic!("permit"));
+    let peer_task = tokio::spawn(run_bound_peer_loop_with_services(
+        BoundPeerContext {
+            torrent: TorrentId(409),
+            generation: 1,
+            peer_key: PeerKey(1),
+            addr,
+            transport_kind: PeerTransportKind::Tcp,
+        },
+        PeerStream::Tcp(accepted.0),
+        driver,
+        tx_rx,
+        inbound_tx,
+        clock_dyn,
+        permit,
+        Some(disk),
+        None,
+    ));
+
+    // Queue 4 outbound requests (`0..64 KiB`) so the loop preallocates 4 slabs (`H2`).
+    for block_idx in 0..4_u32 {
+        tx.send(PeerTxCmd::QueueRequest {
+            index: 0,
+            begin: block_idx.saturating_mul(block_sz),
+            length: block_sz,
+        })
+        .await
+        .unwrap_or_else(|e| panic!("queue req failed: {e}"));
+    }
+
+    // Wait briefly so the loop drains the 4 QueueRequests and writes them before we send Piece replies.
+    let mut req_drain = vec![0_u8; 4096];
+    let mut reqs_seen = 0_usize;
+    let mut req_ring = WireRingBuffer::with_max_frame_size(bt_wire::DEFAULT_MAX_FRAME_SIZE);
+    while reqs_seen < 4 {
+        let n = tokio::time::timeout(Duration::from_secs(5), remote.read(&mut req_drain))
+            .await
+            .unwrap_or_else(|_| panic!("timeout waiting for outbound requests"))
+            .unwrap_or_else(|e| panic!("remote req read failed: {e}"));
+        assert!(n > 0, "unexpected EOF waiting for outbound requests");
+        let mut decoded = Vec::new();
+        req_ring
+            .feed_and_decode(req_drain.get(..n).unwrap_or(&[]), &mut codec, &mut decoded)
+            .unwrap_or_else(|e| panic!("decode req failed: {e}"));
+        for f in decoded {
+            if matches!(f, PeerMessage::Request { .. }) {
+                reqs_seen = reqs_seen.saturating_add(1);
+            }
+        }
+    }
+
+    // Build a single >64 KiB burst containing all 4 Piece blocks and write them alongside
+    // 128 outbound Piece replies (2 MiB) to exercise concurrent split-TCP full duplex.
+    let mut inbound_burst = Vec::new();
+    for block_idx in 0..4_u32 {
+        let frame = encode_frame(
+            &mut codec,
+            &PeerMessage::Piece {
+                index: 0,
+                begin: block_idx.saturating_mul(block_sz),
+                data: vec![0x7E_u8; usize::try_from(block_sz).unwrap_or(16_384)],
+            },
+        );
+        inbound_burst.extend_from_slice(&frame);
+    }
+    write_all_stream(&mut *remote, &inbound_burst)
+        .await
+        .unwrap_or_else(|e| panic!("inbound burst write failed: {e}"));
+
+    let outbound_count = 128_u32;
+    let started = std::time::Instant::now();
+    let tx_cl = tx.clone();
+    let sender_jh = tokio::spawn(async move {
+        for idx in 1..=outbound_count {
+            tx_cl
+                .send(PeerTxCmd::SendMessage(PeerMessage::Piece {
+                    index: idx.checked_rem(num_pieces).unwrap_or(1),
+                    begin: 0,
+                    data: vec![0x55_u8; usize::try_from(block_sz).unwrap_or(16_384)],
+                }))
+                .await
+                .unwrap_or_else(|e| panic!("outbound send failed: {e}"));
+        }
+    });
+
+    let mut remote_pieces = 0_u32;
+    let mut remote_buf = vec![0_u8; 64 * 1024];
+    while remote_pieces < outbound_count {
+        let n = tokio::time::timeout(Duration::from_secs(5), remote.read(&mut remote_buf))
+            .await
+            .unwrap_or_else(|_| panic!("timeout waiting for outbound pieces"))
+            .unwrap_or_else(|e| panic!("remote read failed: {e}"));
+        assert!(n > 0, "unexpected EOF while draining outbound pieces");
+        let mut decoded = Vec::new();
+        req_ring
+            .feed_and_decode(remote_buf.get(..n).unwrap_or(&[]), &mut codec, &mut decoded)
+            .unwrap_or_else(|e| panic!("decode outbound piece failed: {e}"));
+        for f in decoded {
+            if matches!(f, PeerMessage::Piece { .. }) {
+                remote_pieces = remote_pieces.saturating_add(1);
+            }
+        }
+    }
+    let elapsed = started.elapsed();
+    let _ = sender_jh.await;
+
+    let mut slab_blocks = 0_usize;
+    let mut owned_blocks = 0_usize;
+    for _ in 0..20 {
+        if slab_blocks.saturating_add(owned_blocks) >= 4 {
+            break;
+        }
+        if let Ok(Some(msg)) =
+            tokio::time::timeout(Duration::from_millis(100), inbound_rx.recv()).await
+            && let PeerInboundMsg::WireEvents { blocks, .. } = msg
+        {
+            for b in blocks {
+                match b.payload {
+                    BlockPayload::Slab { .. } => slab_blocks = slab_blocks.saturating_add(1),
+                    BlockPayload::Owned(_) => owned_blocks = owned_blocks.saturating_add(1),
+                }
+            }
+        }
+    }
+
+    assert_eq!(
+        slab_blocks, 4,
+        "all 4 blocks in multi-block TCP read must use preallocated slabs (owned={owned_blocks})"
+    );
+    assert!(
+        elapsed < Duration::from_millis(1_500),
+        "2 MiB split-TCP drain took {:?} (expected well above 1.28 MiB/s with zero 25 ms stalls)",
+        elapsed
+    );
+
+    let _ = tx.send(PeerTxCmd::Close).await;
+    let _ = peer_task.await;
+}

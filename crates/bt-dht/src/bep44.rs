@@ -189,6 +189,20 @@ impl Bep44Store {
         order_gen
     }
 
+    fn is_expired_at(&self, entry: &StoredBep44Entry, now_ms: u64) -> bool {
+        self.ttl_ms > 0 && now_ms.saturating_sub(entry.updated_ms) >= self.ttl_ms
+    }
+
+    fn evict_target_if_expired(&mut self, target: &[u8; 20], now_ms: u64) {
+        if self
+            .items
+            .get(target)
+            .is_some_and(|entry| self.is_expired_at(entry, now_ms))
+        {
+            self.items.remove(target);
+        }
+    }
+
     /// Evicts all items whose age at `now_ms` meets or exceeds `ttl_ms`.
     pub fn evict_expired(&mut self, now_ms: u64) -> usize {
         self.last_now_ms = self.last_now_ms.max(now_ms);
@@ -196,8 +210,9 @@ impl Bep44Store {
             return 0;
         }
         let before = self.items.len();
+        let ttl_ms = self.ttl_ms;
         self.items
-            .retain(|_, entry| now_ms.saturating_sub(entry.updated_ms) < self.ttl_ms);
+            .retain(|_, entry| now_ms.saturating_sub(entry.updated_ms) < ttl_ms);
         let removed = before.saturating_sub(self.items.len());
         if removed > 0 {
             let items = &self.items;
@@ -241,6 +256,7 @@ impl Bep44Store {
         self.last_now_ms = self.last_now_ms.max(now_ms);
         validate_bep44_value(&raw_bencoded_v)?;
         let target = bep44_immutable_target(&raw_bencoded_v);
+        self.evict_target_if_expired(&target, now_ms);
         if self.items.contains_key(&target) {
             let order_gen = self.alloc_gen(target);
             if let Some(entry) = self.items.get_mut(&target) {
@@ -301,9 +317,17 @@ impl Bep44Store {
         self.last_now_ms = self.last_now_ms.max(now_ms);
         verify_bep44_mutable(&public_key, &salt, seq, &raw_bencoded_v, &signature)?;
         let target = bep44_mutable_target(&public_key, &salt);
+        self.evict_target_if_expired(&target, now_ms);
 
         if let Some(existing) = self.items.get(&target) {
-            let StoredBep44Item::Mutable { seq: prev_seq, .. } = &existing.item else {
+            let StoredBep44Item::Mutable {
+                public_key: prev_pk,
+                salt: prev_salt,
+                seq: prev_seq,
+                signature: prev_sig,
+                raw_v: prev_raw_v,
+            } = &existing.item
+            else {
                 return Err(DhtError::InvalidPacket);
             };
             if let Some(expected_cas) = cas
@@ -311,7 +335,22 @@ impl Bep44Store {
             {
                 return Err(DhtError::InvalidPacket);
             }
-            if seq <= *prev_seq {
+            if seq < *prev_seq {
+                return Err(DhtError::InvalidPacket);
+            }
+            if seq == *prev_seq {
+                if *prev_pk == public_key
+                    && *prev_salt == salt
+                    && *prev_raw_v == raw_bencoded_v
+                    && *prev_sig == signature
+                {
+                    let order_gen = self.alloc_gen(target);
+                    if let Some(entry) = self.items.get_mut(&target) {
+                        entry.updated_ms = now_ms;
+                        entry.order_gen = order_gen;
+                    }
+                    return Ok(target);
+                }
                 return Err(DhtError::InvalidPacket);
             }
             let order_gen = self.alloc_gen(target);

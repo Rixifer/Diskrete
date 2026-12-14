@@ -487,6 +487,9 @@ pub fn apply_batch_op_to_tiers(
             from_domain,
             to_domain,
         } => {
+            let norm_from = normalize_domain_filter(from_domain);
+            validate_domain_pattern(&norm_from)?;
+            let _ = split_optional_host_port(to_domain)?;
             let mut next = Vec::with_capacity(tiers.len());
             for tier in tiers {
                 let mut urls = Vec::with_capacity(tier.len());
@@ -505,6 +508,11 @@ pub fn apply_batch_op_to_tiers(
             domain,
             new_passkey,
         } => {
+            let _ = validate_passkey_value(new_passkey)?;
+            if let Some(filter) = domain.as_deref() {
+                let norm = normalize_domain_filter(filter);
+                validate_domain_pattern(&norm)?;
+            }
             let mut next = Vec::with_capacity(tiers.len());
             for tier in tiers {
                 let mut urls = Vec::with_capacity(tier.len());
@@ -730,5 +738,44 @@ mod tests {
             removed,
             Some(vec![vec!["udp://backup.example:6969/announce".to_owned()]])
         );
+    }
+
+    #[test]
+    fn batch_ops_validate_swap_domain_and_rotate_passkey_even_on_empty_tiers() {
+        let swap_err = apply_batch_op_to_tiers(
+            &[],
+            &TrackerBatchOperation::SwapDomain {
+                from_domain: String::new(),
+                to_domain: "new.example".to_owned(),
+            },
+        );
+        assert!(swap_err.is_err());
+
+        let to_err = apply_batch_op_to_tiers(
+            &[],
+            &TrackerBatchOperation::SwapDomain {
+                from_domain: "old.example".to_owned(),
+                to_domain: String::new(),
+            },
+        );
+        assert!(to_err.is_err());
+
+        let passkey_err = apply_batch_op_to_tiers(
+            &[],
+            &TrackerBatchOperation::RotatePasskey {
+                domain: None,
+                new_passkey: "bad/passkey?".to_owned(),
+            },
+        );
+        assert!(passkey_err.is_err());
+
+        let domain_err = apply_batch_op_to_tiers(
+            &[],
+            &TrackerBatchOperation::RotatePasskey {
+                domain: Some("   ".to_owned()),
+                new_passkey: "testkey".to_owned(),
+            },
+        );
+        assert!(domain_err.is_err());
     }
 }

@@ -399,3 +399,133 @@ async fn create_endpoint_v1_v2_hybrid_seeding_recheck_and_confinement() {
     session.shutdown().await;
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[tokio::test]
+async fn m17_create_torrent_magnet_strips_passkeys_from_trackers_and_web_seeds() {
+    let root = make_temp_dir("m17");
+    let ipc_dir = root.join("ipc");
+    let approved_root = root.join("approved");
+    let release_dir = approved_root.join("public-pack");
+    must(std::fs::create_dir_all(&ipc_dir), "mkdir ipc");
+    must(std::fs::create_dir_all(&release_dir), "mkdir release");
+    let src_file = release_dir.join("archive.bin");
+    must(std::fs::write(&src_file, pattern_bytes(32_768, 7)), "write");
+
+    let clock = Arc::new(SimClock::new());
+    let harness = SimNetHarness::new(0x0017_0001);
+    harness.add_interface("lan0", vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 76))]);
+    let transport = Arc::new(harness.transport(
+        CompartmentPolicy::Clearnet {
+            dns_policy: DnsPolicy::InterfaceDnsOnly,
+        },
+        "lan0",
+        empty_tls(),
+    ));
+    let disk = Arc::new(BtDiskEngine::with_backend(
+        DiskConfig {
+            probe_io_uring: false,
+            io_threads: 1,
+            hash_threads: 1,
+            ..DiskConfig::default()
+        },
+        Arc::new(OsStorageBackend::new(64, OsCacheMode::Auto, false)),
+        Arc::clone(&clock) as Arc<dyn Clock>,
+    ));
+    let state = Arc::new(must(EphemeralStateStore::new(), "ephemeral state"));
+    let mut opts = SessionOptions::new(SessionConfig::default(), empty_tls());
+    opts.enable_tcp_listener = false;
+    opts.enable_utp = false;
+    opts.enable_dht = false;
+    let session = must(
+        SessionSupervisor::start(
+            opts,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            transport,
+            Arc::clone(&disk) as Arc<dyn SwarmDisk>,
+            state,
+        )
+        .await,
+        "session start",
+    );
+
+    let auth = Arc::new(AuthStore::new(
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        RateLimitConfig::default(),
+    ));
+    let ipc = LocalIpcEndpoint::from_data_dir(&ipc_dir);
+    let server = must(
+        ControlPlaneServer::start(
+            session.clone(),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            auth,
+            ControlServerConfig {
+                local_ipc: ipc.clone(),
+                security: SecurityConfig {
+                    approved_save_roots: vec![approved_root.clone()],
+                    ..SecurityConfig::default()
+                },
+                lan_https: None,
+                lan_listener_override: None,
+                snapshot_tick_ms: 50,
+            },
+        )
+        .await,
+        "server start",
+    );
+
+    let client = ControlClient::for_local_ipc(ipc);
+    let resp = must(
+        client
+            .create_torrent(&CreateTorrentRequest {
+                source_path: src_file.to_string_lossy().into_owned(),
+                format: Some("v1".to_owned()),
+                piece_length: Some(16_384),
+                is_private: false,
+                tracker_tiers: vec![vec![
+                    "https://priv.example/announce?passkey=SECRET_TRK_PASSKEY".to_owned(),
+                    "https://priv2.example/0123456789abcdef0123456789abcdef/announce".to_owned(),
+                    "udp://open.tracker.example:6969/announce".to_owned(),
+                ]],
+                web_seeds: vec![
+                    "https://cdn.example/file.bin?token=SECRET_WS_TOKEN".to_owned(),
+                    "https://cdn.example/file.bin?sig=SECRET_WS_SIG".to_owned(),
+                    "https://public.cdn.example/file.bin".to_owned(),
+                ],
+                deterministic: true,
+                start_seeding: false,
+                ..CreateTorrentRequest::default()
+            })
+            .await,
+        "create_torrent public",
+    );
+
+    let magnet_uri = must(resp.magnet_uri.ok_or("missing magnet_uri"), "magnet_uri");
+    assert!(
+        !magnet_uri.contains("SECRET_TRK_PASSKEY"),
+        "magnet leaked tr passkey: {magnet_uri}"
+    );
+    assert!(
+        !magnet_uri.contains("0123456789abcdef0123456789abcdef"),
+        "magnet leaked tr path passkey: {magnet_uri}"
+    );
+    assert!(
+        !magnet_uri.contains("SECRET_WS_TOKEN"),
+        "magnet leaked ws token: {magnet_uri}"
+    );
+    assert!(
+        !magnet_uri.contains("SECRET_WS_SIG"),
+        "magnet leaked ws sig: {magnet_uri}"
+    );
+    assert!(
+        magnet_uri.contains("open.tracker.example"),
+        "public tracker should remain in magnet: {magnet_uri}"
+    );
+    assert!(
+        magnet_uri.contains("public.cdn.example"),
+        "public web seed should remain in magnet: {magnet_uri}"
+    );
+
+    server.shutdown().await;
+    session.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+}

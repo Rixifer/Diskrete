@@ -614,9 +614,10 @@ export const LifecycleSettingsSection: React.FC<LifecycleSettingsSectionProps> =
                     onChange={(e) => {
                       const nextVal = e.target.value;
                       setStatusMessage(null);
-                      setDraft((prev) => {
-                        const next = { ...prev, minFreeText: nextVal };
-                        const recheck = validateLifecycleDraft(next);
+                      const nextDraft = { ...draft, minFreeText: nextVal };
+                      setDraft(nextDraft);
+                      if (fieldErrors.minFree || fieldErrors.resumeFree) {
+                        const recheck = validateLifecycleDraft(nextDraft);
                         setFieldErrors((errs) => ({
                           ...errs,
                           minFree: errs.minFree && !recheck.errors.minFree ? undefined : errs.minFree,
@@ -625,8 +626,7 @@ export const LifecycleSettingsSection: React.FC<LifecycleSettingsSectionProps> =
                               ? undefined
                               : errs.resumeFree,
                         }));
-                        return next;
-                      });
+                      }
                     }}
                     onBlur={() => {
                       setTouched((prev) => ({ ...prev, minFree: true }));
@@ -671,9 +671,10 @@ export const LifecycleSettingsSection: React.FC<LifecycleSettingsSectionProps> =
                     onChange={(e) => {
                       const nextVal = e.target.value;
                       setStatusMessage(null);
-                      setDraft((prev) => {
-                        const next = { ...prev, resumeFreeText: nextVal };
-                        const recheck = validateLifecycleDraft(next);
+                      const nextDraft = { ...draft, resumeFreeText: nextVal };
+                      setDraft(nextDraft);
+                      if (fieldErrors.resumeFree) {
+                        const recheck = validateLifecycleDraft(nextDraft);
                         setFieldErrors((errs) => ({
                           ...errs,
                           resumeFree:
@@ -681,8 +682,7 @@ export const LifecycleSettingsSection: React.FC<LifecycleSettingsSectionProps> =
                               ? undefined
                               : errs.resumeFree,
                         }));
-                        return next;
-                      });
+                      }
                     }}
                     onBlur={() => {
                       setTouched((prev) => ({ ...prev, resumeFree: true }));

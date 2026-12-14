@@ -376,6 +376,36 @@ pub const fn infer_vpn_natpmp_gateway(local_ip: IpAddr) -> Option<IpAddr> {
     }
 }
 
+/// Resolves the bound compartment's local IP address (preferring non-loopback IPv4) for PCP
+/// client-address encoding and VPN NAT-PMP/PCP gateway inference.
+///
+/// Falls back to `fallback` when the transport yields an unspecified/loopback address and no
+/// matching OS interface address is found.
+pub async fn resolve_local_client_ip_for_transport(
+    transport: &Arc<dyn NetTransport>,
+    fallback: IpAddr,
+) -> IpAddr {
+    if let CompartmentPolicy::VpnInterface { if_name, .. } = transport.policy()
+        && let Ok(Some(iface)) = bt_sys::find_network_interface(if_name)
+        && let Some(v4) = iface
+            .ipv4_addrs
+            .iter()
+            .copied()
+            .find(|ip| !ip.is_unspecified() && !ip.is_loopback() && !ip.is_link_local())
+    {
+        return IpAddr::V4(v4);
+    }
+    if let Ok(sock) = transport.bind_udp(0).await
+        && let Ok(local) = sock.local_addr()
+    {
+        let ip = local.ip().to_canonical();
+        if !ip.is_unspecified() && !ip.is_loopback() {
+            return ip;
+        }
+    }
+    fallback
+}
+
 /// Clearnet or opt-in VPN-tunnel PCP / NAT-PMP / UPnP IGD port mapper (`TCP` + `UDP`).
 #[derive(Clone)]
 pub struct NatMapper {
@@ -433,6 +463,31 @@ impl NatMapper {
     pub fn with_reply_timeout(mut self, clock: Arc<dyn Clock>, timeout_ms: u64) -> Self {
         self.reply_timeout = Some((clock, timeout_ms));
         self
+    }
+
+    /// Overrides the local client IP address used for PCP requests and VPN gateway inference.
+    #[must_use]
+    pub fn with_local_client_ip(mut self, local_client_ip: IpAddr) -> Self {
+        self.local_client_ip = local_client_ip;
+        self
+    }
+
+    /// Updates the local client IP address used for subsequent PCP requests and VPN gateway inference.
+    pub fn set_local_client_ip(&mut self, local_client_ip: IpAddr) {
+        self.local_client_ip = local_client_ip;
+    }
+
+    /// Returns the currently configured local client IP address.
+    #[must_use]
+    pub const fn local_client_ip(&self) -> IpAddr {
+        self.local_client_ip
+    }
+
+    async fn effective_local_client_ip(&self) -> IpAddr {
+        if !self.local_client_ip.is_loopback() && !self.local_client_ip.is_unspecified() {
+            return self.local_client_ip;
+        }
+        resolve_local_client_ip_for_transport(&self.transport, self.local_client_ip).await
     }
 
     /// Executes `fut` under the configured `reply_timeout` (or `DEFAULT_NAT_TIMEOUT_MS` wall bound).
@@ -535,9 +590,10 @@ impl NatMapper {
                 interface: "vpn".to_owned(),
             }));
         }
+        let effective_local_ip = self.effective_local_client_ip().await;
         let gw_ip = self
             .gateway_ip
-            .or_else(|| infer_vpn_natpmp_gateway(self.local_client_ip))
+            .or_else(|| infer_vpn_natpmp_gateway(effective_local_ip))
             .ok_or_else(|| {
                 CoreError::Net(NetError::InvalidEndpoint(
                     "VPN NAT-PMP/PCP gateway IP could not be inferred".to_owned(),
@@ -548,7 +604,14 @@ impl NatMapper {
         let mut results = Vec::new();
         for proto in [NatProtocol::Tcp, NatProtocol::Udp] {
             let mapped = if let Ok(pcp) = self
-                .try_pcp(gw_ep, proto, internal_port, lifetime_secs, rng)
+                .try_pcp_with_ip(
+                    gw_ep,
+                    effective_local_ip,
+                    proto,
+                    internal_port,
+                    lifetime_secs,
+                    rng,
+                )
                 .await
             {
                 pcp
@@ -577,9 +640,10 @@ impl NatMapper {
         {
             return Ok(());
         }
+        let effective_local_ip = self.effective_local_client_ip().await;
         let Some(gw_ip) = self
             .gateway_ip
-            .or_else(|| infer_vpn_natpmp_gateway(self.local_client_ip))
+            .or_else(|| infer_vpn_natpmp_gateway(effective_local_ip))
         else {
             return Ok(());
         };
@@ -590,7 +654,7 @@ impl NatMapper {
                     let mut nonce = [0_u8; 12];
                     rng.fill_bytes(&mut nonce);
                     let req = encode_pcp_unmap_request(
-                        self.local_client_ip,
+                        effective_local_ip,
                         nonce,
                         entry.protocol,
                         entry.internal_port,
@@ -656,13 +720,14 @@ impl NatMapper {
             return Ok(());
         };
         let gw_ep = SocketAddr::new(gw_ip, NATPMP_PCP_PORT);
+        let effective_local_ip = self.effective_local_client_ip().await;
         for entry in mapped {
             match entry.backend {
                 NatBackendKind::Pcp => {
                     let mut nonce = [0_u8; 12];
                     rng.fill_bytes(&mut nonce);
                     let req = encode_pcp_unmap_request(
-                        self.local_client_ip,
+                        effective_local_ip,
                         nonce,
                         entry.protocol,
                         entry.internal_port,
@@ -732,17 +797,40 @@ impl NatMapper {
         lifetime_secs: u32,
         rng: &mut dyn DeterministicRng,
     ) -> Result<MappedPort, CoreError> {
+        let local_ip = self.effective_local_client_ip().await;
+        self.try_pcp_with_ip(gw_ep, local_ip, proto, internal_port, lifetime_secs, rng)
+            .await
+    }
+
+    async fn try_pcp_with_ip(
+        &self,
+        gw_ep: SocketAddr,
+        local_client_ip: IpAddr,
+        proto: NatProtocol,
+        internal_port: u16,
+        lifetime_secs: u32,
+        rng: &mut dyn DeterministicRng,
+    ) -> Result<MappedPort, CoreError> {
         let mut nonce = [0_u8; 12];
         rng.fill_bytes(&mut nonce);
+        let sock = self.transport.bind_udp(0).await?;
+        let client_ip = if local_client_ip.is_loopback() || local_client_ip.is_unspecified() {
+            sock.local_addr()
+                .ok()
+                .map(|a| a.ip().to_canonical())
+                .filter(|ip| !ip.is_unspecified() && !ip.is_loopback())
+                .unwrap_or(local_client_ip)
+        } else {
+            local_client_ip
+        };
         let req = encode_pcp_map_request(
-            self.local_client_ip,
+            client_ip,
             nonce,
             proto,
             internal_port,
             internal_port,
             lifetime_secs,
         );
-        let sock = self.transport.bind_udp(0).await?;
         let target = TargetEndpoint::SocketAddr(gw_ep);
         let _ = sock.send_to(&req, &target).await?;
         let mut buf = [0_u8; 256];
@@ -821,11 +909,13 @@ impl NatMapper {
         let desc_xml = self
             .http_local_no_redirect(&validated_loc, "GET", None, None)
             .await?;
-        let control_rel = extract_upnp_control_url(&desc_xml).ok_or_else(|| {
-            CoreError::Net(NetError::InvalidEndpoint(
-                "UPnP description missing WANIPConnection/WANPPPConnection controlURL".to_owned(),
-            ))
-        })?;
+        let (control_rel, service_urn) =
+            extract_upnp_service_control(&desc_xml).ok_or_else(|| {
+                CoreError::Net(NetError::InvalidEndpoint(
+                    "UPnP description missing WANIPConnection/WANPPPConnection controlURL"
+                        .to_owned(),
+                ))
+            })?;
         let control_url = validate_upnp_gateway_url(&control_rel, Some(&validated_loc), gw_ip)?;
 
         let desc_label = if self.stealth_mode {
@@ -833,13 +923,22 @@ impl NatMapper {
         } else {
             "Diskrete"
         };
-        let client_ip_str = self.local_client_ip.to_string();
+        let mut local_ip = self.effective_local_client_ip().await;
+        if (local_ip.is_loopback() || local_ip.is_unspecified())
+            && let Ok(addr) = sock.local_addr()
+        {
+            let cand = addr.ip().to_canonical();
+            if !cand.is_unspecified() && !cand.is_loopback() {
+                local_ip = cand;
+            }
+        }
+        let client_ip_str = local_ip.to_string();
         let proto_str = proto.upnp_str();
         let soap = format!(
             "<?xml version=\"1.0\"?>\
              <s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" \
              s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">\
-             <s:Body><u:AddPortMapping xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\">\
+             <s:Body><u:AddPortMapping xmlns:u=\"{service_urn}\">\
              <NewRemoteHost></NewRemoteHost>\
              <NewExternalPort>{internal_port}</NewExternalPort>\
              <NewProtocol>{proto_str}</NewProtocol>\
@@ -850,11 +949,12 @@ impl NatMapper {
              <NewLeaseDuration>{lifetime_secs}</NewLeaseDuration>\
              </u:AddPortMapping></s:Body></s:Envelope>"
         );
+        let soap_action = format!("\"{service_urn}#AddPortMapping\"");
         let _soap_resp = self
             .http_local_no_redirect(
                 &control_url,
                 "POST",
-                Some("\"urn:schemas-upnp-org:service:WANIPConnection:1#AddPortMapping\""),
+                Some(&soap_action),
                 Some(soap.as_bytes()),
             )
             .await?;
@@ -907,28 +1007,30 @@ impl NatMapper {
         let desc_xml = self
             .http_local_no_redirect(&validated_loc, "GET", None, None)
             .await?;
-        let control_rel = extract_upnp_control_url(&desc_xml).ok_or_else(|| {
-            CoreError::Net(NetError::InvalidEndpoint(
-                "UPnP description missing controlURL".to_owned(),
-            ))
-        })?;
+        let (control_rel, service_urn) =
+            extract_upnp_service_control(&desc_xml).ok_or_else(|| {
+                CoreError::Net(NetError::InvalidEndpoint(
+                    "UPnP description missing controlURL".to_owned(),
+                ))
+            })?;
         let control_url = validate_upnp_gateway_url(&control_rel, Some(&validated_loc), gw_ip)?;
         let proto_str = proto.upnp_str();
         let soap = format!(
             "<?xml version=\"1.0\"?>\
              <s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" \
              s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">\
-             <s:Body><u:DeletePortMapping xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\">\
+             <s:Body><u:DeletePortMapping xmlns:u=\"{service_urn}\">\
              <NewRemoteHost></NewRemoteHost>\
              <NewExternalPort>{external_port}</NewExternalPort>\
              <NewProtocol>{proto_str}</NewProtocol>\
              </u:DeletePortMapping></s:Body></s:Envelope>"
         );
+        let soap_action = format!("\"{service_urn}#DeletePortMapping\"");
         let _ = self
             .http_local_no_redirect(
                 &control_url,
                 "POST",
-                Some("\"urn:schemas-upnp-org:service:WANIPConnection:1#DeletePortMapping\""),
+                Some(&soap_action),
                 Some(soap.as_bytes()),
             )
             .await?;
@@ -1037,20 +1139,75 @@ fn extract_header_ci(text: &str, name: &str) -> Option<String> {
     None
 }
 
+/// Extracts `(control_url, service_urn)` for `WANIPConnection` or `WANPPPConnection`
+/// from UPnP IGD XML, preserving the exact `<serviceType>` URN (`WANIPConnection:1`,
+/// `WANIPConnection:2`, `WANPPPConnection:1`, etc.).
+#[must_use]
+pub fn extract_upnp_service_control(xml: &str) -> Option<(String, String)> {
+    let mut rest = xml;
+    while let Some(s_idx) = find_ascii_ci(rest, "<service>") {
+        let after_start = rest.get(s_idx.saturating_add("<service>".len())..)?;
+        let Some(e_idx) = find_ascii_ci(after_start, "</service>") else {
+            break;
+        };
+        let block = after_start.get(..e_idx)?;
+        if let Some(pair) = parse_upnp_service_block(block) {
+            return Some(pair);
+        }
+        rest = after_start.get(e_idx.saturating_add("</service>".len())..)?;
+    }
+    parse_upnp_service_block(xml)
+}
+
+fn parse_upnp_service_block(block: &str) -> Option<(String, String)> {
+    let service_urn = if let Some(st) = extract_xml_tag_ci(block, "serviceType") {
+        let trimmed = st.trim();
+        let valid_prefix = trimmed.starts_with("urn:schemas-upnp-org:service:WANIPConnection:")
+            || trimmed.starts_with("urn:schemas-upnp-org:service:WANPPPConnection:");
+        let safe_chars = trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'-' | b'.' | b'_'));
+        if !valid_prefix || !safe_chars {
+            return None;
+        }
+        trimmed.to_owned()
+    } else if block.contains("WANPPPConnection") {
+        "urn:schemas-upnp-org:service:WANPPPConnection:1".to_owned()
+    } else if block.contains("WANIPConnection") {
+        "urn:schemas-upnp-org:service:WANIPConnection:1".to_owned()
+    } else {
+        return None;
+    };
+    let control = extract_xml_tag_ci(block, "controlURL")?;
+    let trimmed = control.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some((trimmed.to_owned(), service_urn))
+}
+
+fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return Some(0);
+    }
+    h.windows(n.len()).position(|w| w.eq_ignore_ascii_case(n))
+}
+
+fn extract_xml_tag_ci(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let s = find_ascii_ci(xml, &open)?.saturating_add(open.len());
+    let after = xml.get(s..)?;
+    let e = find_ascii_ci(after, &close)?;
+    after.get(..e).map(|v| v.trim().to_owned())
+}
+
 /// Extracts the `<controlURL>` element for `WANIPConnection` or `WANPPPConnection` from UPnP IGD XML.
 #[must_use]
 pub fn extract_upnp_control_url(xml: &str) -> Option<String> {
-    // Minimal clean-room XML scan for WANIPConnection / WANPPPConnection service block.
-    let idx = xml
-        .find("WANIPConnection")
-        .or_else(|| xml.find("WANPPPConnection"))?;
-    let tail = xml.get(idx..)?;
-    let start_tag = "<controlURL>";
-    let end_tag = "</controlURL>";
-    let s = tail.find(start_tag)?.saturating_add(start_tag.len());
-    let after = tail.get(s..)?;
-    let e = after.find(end_tag)?;
-    after.get(..e).map(|v| v.trim().to_owned())
+    extract_upnp_service_control(xml).map(|(url, _)| url)
 }
 
 /// Decoded BEP 14 Local Service Discovery (`BT-SEARCH`) announcement.
@@ -1255,5 +1412,248 @@ const fn hex_nibble(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b.saturating_sub(b'a').saturating_add(10)),
         b'A'..=b'F' => Some(b.saturating_sub(b'A').saturating_add(10)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod m23_tests {
+    use super::*;
+    use bt_net::{CompartmentPolicy, DnsPolicy, SimNetHarness, StrictTlsConfig, TargetEndpoint};
+    use bt_sim::SimRng;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn extract_upnp_service_control_matches_wanppp_and_wanip2_blocks() {
+        let ppp_xml = r#"
+<root>
+  <serviceList>
+    <service>
+      <serviceType>urn:schemas-upnp-org:service:Layer3Forwarding:1</serviceType>
+      <controlURL>/ctl/L3F</controlURL>
+    </service>
+    <service>
+      <serviceType>urn:schemas-upnp-org:service:WANPPPConnection:1</serviceType>
+      <controlURL>/ctl/WANPPP</controlURL>
+    </service>
+  </serviceList>
+</root>"#;
+        assert_eq!(
+            extract_upnp_service_control(ppp_xml),
+            Some((
+                "/ctl/WANPPP".to_owned(),
+                "urn:schemas-upnp-org:service:WANPPPConnection:1".to_owned()
+            ))
+        );
+
+        let ip2_xml = r#"
+<service>
+  <serviceType>urn:schemas-upnp-org:service:WANIPConnection:2</serviceType>
+  <controlURL>/ctl/IPConn2</controlURL>
+</service>"#;
+        assert_eq!(
+            extract_upnp_service_control(ip2_xml),
+            Some((
+                "/ctl/IPConn2".to_owned(),
+                "urn:schemas-upnp-org:service:WANIPConnection:2".to_owned()
+            ))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn upnp_wanpppconnection_uses_matched_service_urn_in_soap_and_action() {
+        let harness = SimNetHarness::new(0x4D23);
+        let gw_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1));
+        let client_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50));
+        harness.add_interface("eth0", vec![client_ip]);
+        harness.add_interface("gw0", vec![gw_ip]);
+        harness.add_interface(
+            "mcast0",
+            vec![IpAddr::V4(Ipv4Addr::new(239, 255, 255, 250))],
+        );
+        let tls = StrictTlsConfig::with_custom_roots(std::iter::empty())
+            .unwrap_or_else(|e| panic!("tls init failed: {e}"));
+        let clearnet = CompartmentPolicy::Clearnet {
+            dns_policy: DnsPolicy::InterfaceDnsOnly,
+        };
+        let client_tr: Arc<dyn NetTransport> =
+            Arc::new(harness.transport(clearnet.clone(), "eth0", tls.clone()));
+        let gw_tr = harness.transport(clearnet.clone(), "gw0", tls.clone());
+        let mcast_tr = harness.transport(clearnet, "mcast0", tls);
+
+        let mcast_sock = mcast_tr
+            .bind_udp(1900)
+            .await
+            .unwrap_or_else(|e| panic!("ssdp bind: {e}"));
+        let gw_reply_sock = gw_tr
+            .bind_udp(0)
+            .await
+            .unwrap_or_else(|e| panic!("gw reply bind: {e}"));
+        let mut http_listener = gw_tr
+            .listen_tcp(49152)
+            .await
+            .unwrap_or_else(|e| panic!("http listen: {e}"));
+
+        let ssdp_task = tokio::spawn(async move {
+            let mut buf = [0_u8; 1024];
+            if let Ok((_, from)) = mcast_sock.recv_from(&mut buf).await {
+                let reply =
+                    b"HTTP/1.1 200 OK\r\nLOCATION: http://192.168.1.1:49152/rootDesc.xml\r\n\r\n";
+                let _ = gw_reply_sock
+                    .send_to(reply, &TargetEndpoint::SocketAddr(from))
+                    .await;
+            }
+        });
+
+        let captured_requests = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let captured_clone = Arc::clone(&captured_requests);
+        let http_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = http_listener.accept().await else {
+                    break;
+                };
+                let mut req_buf = vec![0_u8; 4096];
+                let n = stream.read(&mut req_buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(req_buf.get(..n).unwrap_or(&[])).into_owned();
+                captured_clone.lock().push(req_str.clone());
+                let body = if req_str.starts_with("GET /rootDesc.xml") {
+                    "<root><serviceList><service>\
+                     <serviceType>urn:schemas-upnp-org:service:WANPPPConnection:1</serviceType>\
+                     <controlURL>/ctl/PPPConn</controlURL>\
+                     </service></serviceList></root>"
+                } else {
+                    "<s:Envelope><s:Body><u:AddPortMappingResponse/></s:Body></s:Envelope>"
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = write_all_stream(&mut *stream, resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let mapper = NatMapper::new(client_tr, true, false, Some(gw_ip), client_ip);
+        let rng = SimRng::from_seed(0x4D23);
+        let mapped = mapper
+            .try_upnp(gw_ip, NatProtocol::Tcp, 51413, 60)
+            .await
+            .unwrap_or_else(|e| panic!("try_upnp failed: {e}"));
+        assert_eq!(mapped.backend, NatBackendKind::UpnpIgd);
+        assert_eq!(mapped.external_port, 51413);
+        let _ = (ssdp_task.await, http_task.await, rng);
+
+        let reqs = captured_requests.lock();
+        let post_req = reqs
+            .iter()
+            .find(|r| r.starts_with("POST /ctl/PPPConn"))
+            .unwrap_or_else(|| panic!("expected POST /ctl/PPPConn, got {reqs:?}"));
+        assert!(
+            post_req.contains(
+                "SOAPAction: \"urn:schemas-upnp-org:service:WANPPPConnection:1#AddPortMapping\""
+            ),
+            "SOAPAction header must use WANPPPConnection:1: {post_req}"
+        );
+        assert!(
+            post_req.contains("xmlns:u=\"urn:schemas-upnp-org:service:WANPPPConnection:1\""),
+            "SOAP body must use WANPPPConnection:1: {post_req}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn upnp_resolves_bound_non_loopback_client_ip_when_constructed_with_loopback() {
+        let harness = SimNetHarness::new(0x4D24);
+        let gw_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1));
+        let client_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50));
+        harness.add_interface("eth0", vec![client_ip]);
+        harness.add_interface("gw0", vec![gw_ip]);
+        harness.add_interface(
+            "mcast0",
+            vec![IpAddr::V4(Ipv4Addr::new(239, 255, 255, 250))],
+        );
+        let tls = StrictTlsConfig::with_custom_roots(std::iter::empty())
+            .unwrap_or_else(|e| panic!("tls init failed: {e}"));
+        let clearnet = CompartmentPolicy::Clearnet {
+            dns_policy: DnsPolicy::InterfaceDnsOnly,
+        };
+        let client_tr: Arc<dyn NetTransport> =
+            Arc::new(harness.transport(clearnet.clone(), "eth0", tls.clone()));
+        let gw_tr = harness.transport(clearnet.clone(), "gw0", tls.clone());
+        let mcast_tr = harness.transport(clearnet, "mcast0", tls);
+
+        let mcast_sock = mcast_tr
+            .bind_udp(1900)
+            .await
+            .unwrap_or_else(|e| panic!("ssdp bind: {e}"));
+        let gw_reply_sock = gw_tr
+            .bind_udp(0)
+            .await
+            .unwrap_or_else(|e| panic!("gw reply bind: {e}"));
+        let mut http_listener = gw_tr
+            .listen_tcp(49152)
+            .await
+            .unwrap_or_else(|e| panic!("http listen: {e}"));
+
+        let ssdp_task = tokio::spawn(async move {
+            let mut buf = [0_u8; 1024];
+            if let Ok((_, from)) = mcast_sock.recv_from(&mut buf).await {
+                let reply =
+                    b"HTTP/1.1 200 OK\r\nLOCATION: http://192.168.1.1:49152/rootDesc.xml\r\n\r\n";
+                let _ = gw_reply_sock
+                    .send_to(reply, &TargetEndpoint::SocketAddr(from))
+                    .await;
+            }
+        });
+
+        let captured_requests = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let captured_clone = Arc::clone(&captured_requests);
+        let http_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = http_listener.accept().await else {
+                    break;
+                };
+                let mut req_buf = vec![0_u8; 4096];
+                let n = stream.read(&mut req_buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(req_buf.get(..n).unwrap_or(&[])).into_owned();
+                captured_clone.lock().push(req_str.clone());
+                let body = if req_str.starts_with("GET /rootDesc.xml") {
+                    "<root><serviceList><service>\
+                     <serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType>\
+                     <controlURL>/ctl/IPConn</controlURL>\
+                     </service></serviceList></root>"
+                } else {
+                    "<s:Envelope><s:Body><u:AddPortMappingResponse/></s:Body></s:Envelope>"
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = write_all_stream(&mut *stream, resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let mapper = NatMapper::new(
+            client_tr,
+            true,
+            false,
+            Some(gw_ip),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        );
+        let mapped = mapper
+            .try_upnp(gw_ip, NatProtocol::Tcp, 51413, 60)
+            .await
+            .unwrap_or_else(|e| panic!("try_upnp failed: {e}"));
+        assert_eq!(mapped.backend, NatBackendKind::UpnpIgd);
+        let _ = (ssdp_task.await, http_task.await);
+
+        let reqs = captured_requests.lock();
+        let post_req = reqs
+            .iter()
+            .find(|r| r.starts_with("POST /ctl/IPConn"))
+            .unwrap_or_else(|| panic!("expected POST /ctl/IPConn, got {reqs:?}"));
+        assert!(
+            post_req.contains("<NewInternalClient>192.168.1.50</NewInternalClient>"),
+            "UPnP must send resolved bound non-loopback client IP instead of 127.0.0.1: {post_req}"
+        );
     }
 }

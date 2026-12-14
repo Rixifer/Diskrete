@@ -498,8 +498,26 @@ fn open_resolved_confined_file_with_root(
             target_path.display()
         )));
     }
+    if write || create {
+        #[cfg(any(unix, windows))]
+        {
+            let id = bt_sys::query_file_identity_from_file(&file).map_err(map_open_err)?;
+            if id.is_hardlinked() {
+                return Err(DiskError::PathConfinementViolation(format!(
+                    "refusing mutating open on hardlinked file (nlink={}): {}",
+                    id.link_count,
+                    target_path.display()
+                )));
+            }
+        }
+    }
 
     Ok((file, created))
+}
+
+#[cfg(any(windows, test))]
+fn normalize_windows_symlink_target(target: &str) -> String {
+    target.replace('/', "\\")
 }
 
 /// Validates and creates a confined relative symlink inside `root`, rejecting escapes or multi-hop chains.
@@ -617,12 +635,95 @@ pub fn create_confined_symlink(root: &Path, link_rel: &str, target: &str) -> Res
     }
     #[cfg(windows)]
     {
-        let target_path = Path::new(target);
+        // Re-verify parent confinement and target chain right before symlink creation to narrow
+        // race windows against symlink/junction swaps.
+        let link_parent = link_full.parent().ok_or_else(|| {
+            DiskError::PathConfinementViolation(format!(
+                "symlink has no parent: {}",
+                link_full.display()
+            ))
+        })?;
+        let parent_meta = std::fs::symlink_metadata(link_parent).map_err(io_to_disk)?;
+        if is_symlink_or_reparse(&parent_meta, link_parent) || !parent_meta.is_dir() {
+            return Err(DiskError::PathConfinementViolation(format!(
+                "symlink parent is symlink/reparse or not a directory: {}",
+                link_parent.display()
+            )));
+        }
+        let canon_parent = std::fs::canonicalize(link_parent).map_err(io_to_disk)?;
+        if !canon_parent.starts_with(&canon_root) {
+            return Err(DiskError::PathConfinementViolation(format!(
+                "symlink parent escaped canon_root: {}",
+                canon_parent.display()
+            )));
+        }
+        match std::fs::symlink_metadata(&link_full) {
+            Ok(existing) => {
+                if is_symlink_or_reparse(&existing, &link_full) {
+                    return Err(DiskError::PathConfinementViolation(format!(
+                        "symlink destination already exists as symlink/reparse: {}",
+                        link_full.display()
+                    )));
+                }
+                return Err(io_to_disk(std::io::Error::new(
+                    ErrorKind::AlreadyExists,
+                    format!(
+                        "symlink destination already exists: {}",
+                        link_full.display()
+                    ),
+                )));
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(io_to_disk(err)),
+        }
+
+        let win_target = normalize_windows_symlink_target(target);
+        let target_path = Path::new(&win_target);
         let is_dir_target = std::fs::symlink_metadata(&walk).is_ok_and(|m| m.is_dir());
         if is_dir_target {
             std::os::windows::fs::symlink_dir(target_path, &link_full).map_err(io_to_disk)?;
         } else {
             std::os::windows::fs::symlink_file(target_path, &link_full).map_err(io_to_disk)?;
+        }
+
+        // Post-creation verification: ensure the link parent and resolved target (when present)
+        // remain strictly inside `canon_root`, rolling back the symlink on any race escape.
+        let remove_created_link = || {
+            if is_dir_target {
+                let _ = std::fs::remove_dir(&link_full);
+            } else {
+                let _ = std::fs::remove_file(&link_full);
+            }
+        };
+        let post_parent = match std::fs::canonicalize(link_parent) {
+            Ok(p) => p,
+            Err(err) => {
+                remove_created_link();
+                return Err(io_to_disk(err));
+            }
+        };
+        if !post_parent.starts_with(&canon_root) {
+            remove_created_link();
+            return Err(DiskError::PathConfinementViolation(format!(
+                "symlink parent escaped canon_root after creation: {}",
+                post_parent.display()
+            )));
+        }
+        match std::fs::canonicalize(&link_full) {
+            Ok(canon_target) => {
+                if !canon_target.starts_with(&canon_root) {
+                    remove_created_link();
+                    return Err(DiskError::PathConfinementViolation(format!(
+                        "symlink target escaped canon_root after creation: {}",
+                        canon_target.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => {
+                remove_created_link();
+                return Err(io_to_disk(err));
+            }
         }
     }
     Ok(())
@@ -892,6 +993,75 @@ mod tests {
             ),
             Ok(true) | Ok(false)
         ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_resolved_confined_file_enforces_hardlink_write_guard_and_windows_symlink_target_normalizes()
+     {
+        assert_eq!(
+            normalize_windows_symlink_target("../sub/file.bin"),
+            r"..\sub\file.bin"
+        );
+        assert_eq!(normalize_windows_symlink_target("plain.bin"), "plain.bin");
+
+        let dir = std::env::temp_dir().join(format!(
+            "bt-disk-l19-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let root = dir.join("root");
+        let outside = dir.join("outside.bin");
+        std::fs::create_dir_all(&root).unwrap_or_else(|e| panic!("mkdir root: {e}"));
+        std::fs::write(&outside, b"external-intact")
+            .unwrap_or_else(|e| panic!("write outside: {e}"));
+
+        let linked = root.join("linked.bin");
+        if std::fs::hard_link(&outside, &linked).is_ok() {
+            // Read-only open of hardlinked file remains allowed.
+            assert!(
+                open_resolved_confined_file(&linked, false, false).is_ok(),
+                "read-only open_resolved_confined_file on hardlink must succeed"
+            );
+            // Any mutating open (`write=true` or `create=true`) must refuse `nlink > 1`.
+            for (write, create) in [(true, false), (false, true), (true, true)] {
+                assert!(
+                    matches!(
+                        open_resolved_confined_file(&linked, write, create),
+                        Err(DiskError::PathConfinementViolation(_))
+                    ),
+                    "write={write} create={create} open_resolved_confined_file must reject hardlink"
+                );
+            }
+            assert_eq!(
+                std::fs::read(&outside).ok().as_deref(),
+                Some(b"external-intact".as_slice())
+            );
+        }
+
+        // Test confined relative symlink creation (including `/` -> `\` on Windows when privileged).
+        let target_file = root.join("sub").join("data.bin");
+        std::fs::create_dir_all(root.join("sub")).unwrap_or_else(|e| panic!("mkdir sub: {e}"));
+        std::fs::write(&target_file, b"ok").unwrap_or_else(|e| panic!("write target: {e}"));
+        match create_confined_symlink(&root, "alias/link.bin", "../sub/data.bin") {
+            Ok(()) => {
+                let raw_target = std::fs::read_link(root.join("alias").join("link.bin"))
+                    .unwrap_or_else(|e| panic!("read_link: {e}"));
+                #[cfg(windows)]
+                assert_eq!(raw_target, Path::new(r"..\sub\data.bin"));
+                #[cfg(unix)]
+                assert_eq!(raw_target, Path::new("../sub/data.bin"));
+            }
+            #[cfg(windows)]
+            Err(DiskError::Io { .. }) => {
+                // Unprivileged Windows without Developer Mode returns ERROR_PRIVILEGE_NOT_HELD (1314).
+            }
+            Err(other) => panic!("unexpected create_confined_symlink failure: {other:?}"),
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

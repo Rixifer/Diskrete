@@ -394,3 +394,81 @@ pub fn compartment_policy_from_persisted(
         _ => None,
     }
 }
+
+fn dns_policy_snapshot_fields(dns: &DnsPolicy) -> (String, String) {
+    match dns {
+        DnsPolicy::BoundDoH { endpoints } => ("bound_doh".to_owned(), endpoints.join(",")),
+        DnsPolicy::BoundDoT { endpoints } => ("bound_dot".to_owned(), endpoints.join(",")),
+        DnsPolicy::InterfaceDnsOnly => ("interface_dns_only".to_owned(), String::new()),
+        DnsPolicy::ProxyRemoteOnly => ("proxy_remote_only".to_owned(), String::new()),
+    }
+}
+
+const fn address_family_snapshot_str(af: AddressFamilyPolicy) -> &'static str {
+    match af {
+        AddressFamilyPolicy::AutoFromInterface => "auto",
+        AddressFamilyPolicy::Ipv4Only => "ipv4_only",
+        AddressFamilyPolicy::Ipv6Only => "ipv6_only",
+    }
+}
+
+/// Builds a [`bt_core::NetworkSettingsSnapshot`] patch covering only the
+/// active launch `CompartmentPolicy`, or `None` when unconfigured so persisted
+/// non-policy settings remain intact.
+#[must_use]
+pub fn compartment_policy_snapshot_overlay(
+    policy: &CompartmentPolicy,
+) -> Option<bt_core::NetworkSettingsSnapshot> {
+    let mut snap = bt_core::NetworkSettingsSnapshot::default();
+
+    match policy {
+        CompartmentPolicy::Unconfigured => return None,
+        CompartmentPolicy::Clearnet { dns_policy } => {
+            snap.compartment_mode = Some("clearnet".to_owned());
+            let (dns_mode, endpoints) = dns_policy_snapshot_fields(dns_policy);
+            snap.dns_policy = Some(dns_mode);
+            snap.doh_or_dot_endpoints = Some(endpoints);
+        }
+        CompartmentPolicy::VpnInterface {
+            if_name,
+            address_family,
+            strict_kill_switch,
+            suppress_v6_if_v4_only,
+            dns_policy,
+        } => {
+            snap.compartment_mode = Some("vpn_interface".to_owned());
+            snap.vpn_interface_name = Some(if_name.clone());
+            snap.address_family = Some(address_family_snapshot_str(*address_family).to_owned());
+            snap.strict_kill_switch = Some(*strict_kill_switch);
+            snap.suppress_v6_if_v4_only = Some(*suppress_v6_if_v4_only);
+            let (dns_mode, endpoints) = dns_policy_snapshot_fields(dns_policy);
+            snap.dns_policy = Some(dns_mode);
+            snap.doh_or_dot_endpoints = Some(endpoints);
+        }
+        CompartmentPolicy::Proxy {
+            kind,
+            host,
+            port,
+            proxy_hostnames,
+            udp_mode,
+            bind_interface,
+            ..
+        } => {
+            snap.compartment_mode = Some(match kind {
+                ProxyKind::Socks5 => "socks5_proxy".to_owned(),
+                ProxyKind::HttpConnect => "http_connect".to_owned(),
+            });
+            snap.socks5_host = Some(host.clone());
+            snap.socks5_port = Some(*port);
+            snap.socks5_proxy_hostnames = Some(*proxy_hostnames);
+            snap.socks5_udp_associate = Some(matches!(udp_mode, ProxyUdpMode::Socks5UdpAssociate));
+            snap.socks5_bind_interface = Some(bind_interface.clone().unwrap_or_default());
+        }
+        CompartmentPolicy::I2pSam { sam_endpoint } => {
+            snap.compartment_mode = Some("i2p_sam".to_owned());
+            snap.i2p_sam_endpoint = Some(sam_endpoint.to_string());
+        }
+    }
+
+    Some(snap)
+}

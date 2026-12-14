@@ -488,6 +488,13 @@ pub(crate) fn engine_cli_args_from_config(
     if cfg.prefer_persisted_network {
         args.push("--prefer-persisted-network".to_owned());
     }
+    if cfg.vpn_nat_pmp_enabled {
+        args.push("--vpn-nat-pmp".to_owned());
+    }
+    if let Some(gw) = cfg.vpn_nat_pmp_gateway {
+        args.push("--vpn-nat-pmp-gateway".to_owned());
+        args.push(gw.to_string());
+    }
     if cfg.enable_qbt_compat {
         args.push("--enable-qbt-compat".to_owned());
     }
@@ -662,6 +669,20 @@ where
             idx = idx.saturating_add(1);
             continue;
         }
+        if let Some(gw_val) = flag.strip_prefix("--vpn-nat-pmp-gateway=") {
+            let ip: IpAddr = gw_val
+                .trim()
+                .parse()
+                .map_err(|e| format!("invalid --vpn-nat-pmp-gateway: {e}"))?;
+            if ip.is_unspecified() {
+                return Err(
+                    "invalid --vpn-nat-pmp-gateway: cannot be unspecified address".to_owned(),
+                );
+            }
+            cfg.vpn_nat_pmp_gateway = Some(ip);
+            idx = idx.saturating_add(1);
+            continue;
+        }
         match flag.as_str() {
             "--role" => {
                 idx = idx.saturating_add(1);
@@ -711,6 +732,25 @@ where
             }
             "--prefer-persisted-network" => {
                 cfg.prefer_persisted_network = true;
+                idx = idx.saturating_add(1);
+            }
+            "--vpn-nat-pmp" => {
+                cfg.vpn_nat_pmp_enabled = true;
+                idx = idx.saturating_add(1);
+            }
+            "--vpn-nat-pmp-gateway" => {
+                idx = idx.saturating_add(1);
+                let v = args.get(idx).ok_or("--vpn-nat-pmp-gateway missing value")?;
+                let ip: IpAddr = v
+                    .trim()
+                    .parse()
+                    .map_err(|e| format!("invalid --vpn-nat-pmp-gateway: {e}"))?;
+                if ip.is_unspecified() {
+                    return Err(
+                        "invalid --vpn-nat-pmp-gateway: cannot be unspecified address".to_owned(),
+                    );
+                }
+                cfg.vpn_nat_pmp_gateway = Some(ip);
                 idx = idx.saturating_add(1);
             }
             "--enable-qbt-compat" => {
@@ -921,4 +961,56 @@ where
         cfg.compartment_policy = comp_acc.into_policy()?;
     }
     Ok(cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr};
+
+    use super::*;
+
+    #[test]
+    fn vpn_nat_pmp_cli_flags_round_trip_and_reject_invalid_gateway() {
+        let cfg = DaemonConfig {
+            vpn_nat_pmp_enabled: true,
+            vpn_nat_pmp_gateway: Some(IpAddr::V4(Ipv4Addr::new(10, 2, 0, 1))),
+            compartment_policy: CompartmentPolicy::VpnInterface {
+                if_name: "wg0".to_owned(),
+                address_family: AddressFamilyPolicy::AutoFromInterface,
+                strict_kill_switch: true,
+                suppress_v6_if_v4_only: true,
+                dns_policy: DnsPolicy::InterfaceDnsOnly,
+            },
+            ..DaemonConfig::default()
+        };
+
+        let argv = engine_cli_args_from_config(&cfg, None);
+        assert!(argv.iter().any(|a| a == "--vpn-nat-pmp"));
+        assert!(argv.windows(2).any(|w| {
+            w.first().map(String::as_str) == Some("--vpn-nat-pmp-gateway")
+                && w.get(1).map(String::as_str) == Some("10.2.0.1")
+        }));
+
+        let parsed = parse_daemon_args_from(argv)
+            .unwrap_or_else(|e| panic!("round-trip parse_daemon_args_from failed: {e}"));
+        assert!(parsed.vpn_nat_pmp_enabled);
+        assert_eq!(
+            parsed.vpn_nat_pmp_gateway,
+            Some(IpAddr::V4(Ipv4Addr::new(10, 2, 0, 1)))
+        );
+
+        let eq_parsed =
+            parse_daemon_args_from(["--vpn-nat-pmp", "--vpn-nat-pmp-gateway=10.64.0.1"])
+                .unwrap_or_else(|e| panic!("--vpn-nat-pmp-gateway= parse failed: {e}"));
+        assert!(eq_parsed.vpn_nat_pmp_enabled);
+        assert_eq!(
+            eq_parsed.vpn_nat_pmp_gateway,
+            Some(IpAddr::V4(Ipv4Addr::new(10, 64, 0, 1)))
+        );
+
+        assert!(parse_daemon_args_from(["--vpn-nat-pmp-gateway"]).is_err());
+        assert!(parse_daemon_args_from(["--vpn-nat-pmp-gateway", "not-an-ip"]).is_err());
+        assert!(parse_daemon_args_from(["--vpn-nat-pmp-gateway", "0.0.0.0"]).is_err());
+        assert!(parse_daemon_args_from(["--vpn-nat-pmp-gateway=::"]).is_err());
+    }
 }

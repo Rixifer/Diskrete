@@ -170,6 +170,9 @@ pub struct QueueManager {
     config: QueueConfig,
     default_share_limit: Option<ShareLimitPolicy>,
     hysteresis: HashMap<TorrentId, HysteresisEntry>,
+    /// Torrents that were queue-paused by the previous evaluation cycle (so their 0 B/s
+    /// throttled state does not advance slow-torrent hysteresis and falsely promote them).
+    prev_queued_paused: HashSet<TorrentId>,
 }
 
 impl QueueManager {
@@ -180,6 +183,7 @@ impl QueueManager {
             config,
             default_share_limit,
             hysteresis: HashMap::new(),
+            prev_queued_paused: HashSet::new(),
         }
     }
 
@@ -192,6 +196,7 @@ impl QueueManager {
     /// Removes hysteresis tracking for a deleted torrent.
     pub fn remove_torrent(&mut self, id: TorrentId) {
         self.hysteresis.remove(&id);
+        self.prev_queued_paused.remove(&id);
     }
 
     /// Evaluates active queue slots, slow-torrent hysteresis, low-seed priority boost,
@@ -204,6 +209,8 @@ impl QueueManager {
         let mut result = QueueScheduleResult::default();
         let present_ids: HashSet<TorrentId> = torrents.iter().map(|t| t.id).collect();
         self.hysteresis.retain(|id, _| present_ids.contains(id));
+        self.prev_queued_paused
+            .retain(|id| present_ids.contains(id));
 
         let mut checking_list: Vec<&QueuedTorrentSnapshot> = Vec::new();
         let mut download_list: Vec<&QueuedTorrentSnapshot> = Vec::new();
@@ -213,18 +220,24 @@ impl QueueManager {
             match t.kind {
                 TorrentQueueKind::Paused => {
                     self.hysteresis.remove(&t.id);
+                    self.prev_queued_paused.remove(&t.id);
                 }
                 TorrentQueueKind::Checking => {
+                    self.prev_queued_paused.remove(&t.id);
                     checking_list.push(t);
                 }
                 TorrentQueueKind::Downloading => {
-                    let is_slow = self.update_hysteresis(
-                        t.id,
-                        t.download_rate_bps < self.config.slow_download_threshold_bps,
-                        now_ms,
-                    );
-                    if is_slow && !t.force_start {
-                        result.slow_inactive.insert(t.id);
+                    if self.prev_queued_paused.contains(&t.id) && !t.force_start {
+                        self.hysteresis.remove(&t.id);
+                    } else {
+                        let is_slow = self.update_hysteresis(
+                            t.id,
+                            t.download_rate_bps < self.config.slow_download_threshold_bps,
+                            now_ms,
+                        );
+                        if is_slow && !t.force_start {
+                            result.slow_inactive.insert(t.id);
+                        }
                     }
                     download_list.push(t);
                 }
@@ -240,15 +253,20 @@ impl QueueManager {
                         )
                     {
                         result.share_limit_triggered.push((t.id, policy.action));
+                        self.prev_queued_paused.remove(&t.id);
                         continue;
                     }
-                    let is_slow = self.update_hysteresis(
-                        t.id,
-                        t.upload_rate_bps < self.config.slow_upload_threshold_bps,
-                        now_ms,
-                    );
-                    if is_slow && !t.force_start {
-                        result.slow_inactive.insert(t.id);
+                    if self.prev_queued_paused.contains(&t.id) && !t.force_start {
+                        self.hysteresis.remove(&t.id);
+                    } else {
+                        let is_slow = self.update_hysteresis(
+                            t.id,
+                            t.upload_rate_bps < self.config.slow_upload_threshold_bps,
+                            now_ms,
+                        );
+                        if is_slow && !t.force_start {
+                            result.slow_inactive.insert(t.id);
+                        }
                     }
                     seed_list.push(t);
                 }
@@ -256,6 +274,7 @@ impl QueueManager {
         }
 
         // Checking queue
+        let mut next_queued_paused = HashSet::new();
         checking_list.sort_by_key(|t| (t.queue_position, t.id.0));
         let mut check_slots_used = 0_usize;
         for t in checking_list {
@@ -264,6 +283,8 @@ impl QueueManager {
                 if !t.force_start {
                     check_slots_used = check_slots_used.saturating_add(1);
                 }
+            } else {
+                next_queued_paused.insert(t.id);
             }
         }
 
@@ -281,6 +302,8 @@ impl QueueManager {
             if dl_slots_used < self.config.max_active_downloads {
                 result.active_downloads.insert(t.id);
                 dl_slots_used = dl_slots_used.saturating_add(1);
+            } else {
+                next_queued_paused.insert(t.id);
             }
         }
 
@@ -302,9 +325,12 @@ impl QueueManager {
             if seed_slots_used < self.config.max_active_seeds {
                 result.active_seeds.insert(t.id);
                 seed_slots_used = seed_slots_used.saturating_add(1);
+            } else {
+                next_queued_paused.insert(t.id);
             }
         }
 
+        self.prev_queued_paused = next_queued_paused;
         result
     }
 

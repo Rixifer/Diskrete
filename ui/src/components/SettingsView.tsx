@@ -63,6 +63,8 @@ export interface SettingsViewProps {
   onApply: () => Promise<void>;
   onOpenPhonePairing: () => void;
   onOpenLeakSelfTest: () => void;
+  onOpenDebugLogs?: () => void;
+  debugModeEnabled?: boolean;
   onOpenMigration?: () => void;
   onOpenOrphanSweeper?: () => void;
   onShutdownDaemon: () => Promise<void>;
@@ -451,6 +453,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onApply,
   onOpenPhonePairing,
   onOpenLeakSelfTest,
+  onOpenDebugLogs,
+  debugModeEnabled = false,
   onOpenMigration,
   onOpenOrphanSweeper,
   onShutdownDaemon,
@@ -475,6 +479,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setSearchQuery("");
   }, [requestedTab, setSearchQuery]);
 
+  useEffect(() => {
+    if (activeTab !== "remote") {
+      setConfirmShutdown(false);
+    }
+  }, [activeTab]);
+
   const isSearchingAll = searchQuery.trim() !== "";
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [secretsStatus, setSecretsStatus] = useState<string | null>(null);
@@ -486,6 +496,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [altUlDraft, setAltUlDraft] = useState(128);
   const [localGridDraft, setLocalGridDraft] = useState<boolean[]>(() => buildEmptyGrid());
   const [savingSchedule, setSavingSchedule] = useState(false);
+  const [scheduleError, setScheduleError] = useState<string | null>(null);
+  const [confirmShutdown, setConfirmShutdown] = useState(false);
+  const [shuttingDown, setShuttingDown] = useState(false);
   const feedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const tabRefs = useRef<Partial<Record<SettingsTabId, HTMLButtonElement | null>>>({});
 
@@ -671,6 +684,21 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       onNotify?.("Network adapters refreshed", "info");
     } finally {
       setRescanning(false);
+    }
+  };
+
+  const applySchedulePatch = async (patch: AutomationSchedulePatch) => {
+    if (!onSaveSchedule || savingSchedule) return;
+    setScheduleError(null);
+    setSavingSchedule(true);
+    try {
+      await Promise.resolve(onSaveSchedule(patch));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to update speed schedule";
+      setScheduleError(msg);
+      onNotify?.(msg, "warn");
+    } finally {
+      setSavingSchedule(false);
     }
   };
 
@@ -970,6 +998,25 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   data-testid="settings-tool-orphan-sweeper-btn"
                 >
                   <span>Orphan Sweeper</span>
+                  <span className="settings-tool-chevron" aria-hidden="true">
+                    ›
+                  </span>
+                </button>
+              )}
+
+              {capabilities.canManageAdminSettings && onOpenDebugLogs && (
+                <button
+                  type="button"
+                  className="settings-tool-btn is-compact"
+                  onClick={onOpenDebugLogs}
+                  data-testid="open-debug-logs-btn"
+                >
+                  <span className="btn-with-badge">
+                    <span>Debug Mode &amp; Logs</span>
+                    <span className={`mini-badge ${debugModeEnabled ? "badge-pass" : ""}`}>
+                      {debugModeEnabled ? "ON" : "OFF"}
+                    </span>
+                  </span>
                   <span className="settings-tool-chevron" aria-hidden="true">
                     ›
                   </span>
@@ -1544,14 +1591,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     type="button"
                     className="btn-xs"
                     data-testid="speed-preset-unlimited"
-                    disabled={savingSchedule}
+                    disabled={savingSchedule || !onSaveSchedule}
                     onClick={() =>
-                      void Promise.resolve(
-                        onSaveSchedule?.({
-                          manual_override: false,
-                          normal_limits: { download_kib_s: 0, upload_kib_s: 0 },
-                        }),
-                      )
+                      void applySchedulePatch({
+                        manual_override: false,
+                        normal_limits: { download_kib_s: 0, upload_kib_s: 0 },
+                      })
                     }
                   >
                     Unlimited
@@ -1560,14 +1605,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     type="button"
                     className="btn-xs"
                     data-testid="speed-preset-balanced"
-                    disabled={savingSchedule}
+                    disabled={savingSchedule || !onSaveSchedule}
                     onClick={() =>
-                      void Promise.resolve(
-                        onSaveSchedule?.({
-                          manual_override: false,
-                          normal_limits: { download_kib_s: 5120, upload_kib_s: 1024 },
-                        }),
-                      )
+                      void applySchedulePatch({
+                        manual_override: false,
+                        normal_limits: { download_kib_s: 5120, upload_kib_s: 1024 },
+                      })
                     }
                   >
                     Balanced (5 / 1 MiB/s)
@@ -1576,10 +1619,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     type="button"
                     className={`btn-xs ${scheduleInfo?.alt_active_now ? "is-active-preset" : ""}`}
                     data-testid="speed-preset-alt"
-                    disabled={savingSchedule}
-                    onClick={() =>
-                      void Promise.resolve(onSaveSchedule?.({ manual_override: true }))
-                    }
+                    disabled={savingSchedule || !onSaveSchedule}
+                    onClick={() => void applySchedulePatch({ manual_override: true })}
                   >
                     Quiet (Alt-Speed)
                   </button>
@@ -1587,15 +1628,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     type="button"
                     className="btn-xs"
                     data-testid="speed-preset-follow"
-                    disabled={savingSchedule}
-                    onClick={() =>
-                      void Promise.resolve(onSaveSchedule?.({ clear_manual_override: true }))
-                    }
+                    disabled={savingSchedule || !onSaveSchedule}
+                    onClick={() => void applySchedulePatch({ clear_manual_override: true })}
                   >
                     Follow Schedule
                   </button>
                 </div>
               </div>
+
+              {scheduleError && (
+                <div role="alert" className="error-banner" data-testid="schedule-error-banner">
+                  {scheduleError}
+                </div>
+              )}
 
               <div className="schedule-controls-row">
                 <label className="inline-check">
@@ -1724,20 +1769,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   className="btn-compact btn-primary"
                   data-testid="save-schedule-btn"
                   disabled={savingSchedule || !onSaveSchedule}
-                  onClick={() => {
-                    if (!onSaveSchedule) return;
-                    setSavingSchedule(true);
-                    void Promise.resolve(
-                      onSaveSchedule({
-                        enabled: scheduleEnabledDraft,
-                        alt_limits: {
-                          download_kib_s: altDlDraft,
-                          upload_kib_s: altUlDraft,
-                        },
-                        hour_grid_utc: localHourGridToUtc(localGridDraft),
-                      }),
-                    ).finally(() => setSavingSchedule(false));
-                  }}
+                  onClick={() =>
+                    void applySchedulePatch({
+                      enabled: scheduleEnabledDraft,
+                      alt_limits: {
+                        download_kib_s: altDlDraft,
+                        upload_kib_s: altUlDraft,
+                      },
+                      hour_grid_utc: localHourGridToUtc(localGridDraft),
+                    })
+                  }
                 >
                   {savingSchedule ? "Saving..." : "Save Schedule"}
                 </button>
@@ -1803,13 +1844,53 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <button type="button" className="btn-compact" onClick={() => void handleInspectVault()}>
                   Check Credentials Vault
                 </button>
-                <button
-                  type="button"
-                  className="btn-compact btn-danger"
-                  onClick={() => void onShutdownDaemon()}
-                >
-                  Stop Background Service
-                </button>
+                {!confirmShutdown ? (
+                  <button
+                    type="button"
+                    className="btn-compact btn-danger"
+                    data-testid="shutdown-daemon-btn"
+                    onClick={() => setConfirmShutdown(true)}
+                  >
+                    Stop Background Service
+                  </button>
+                ) : (
+                  <div className="admin-confirm-row" role="alert" data-testid="shutdown-confirm-box">
+                    <span className="muted-text">
+                      Stop the background service? Active transfers will pause until restarted.
+                    </span>
+                    <button
+                      type="button"
+                      className="btn-compact btn-danger"
+                      disabled={shuttingDown}
+                      data-testid="confirm-shutdown-daemon-btn"
+                      onClick={async () => {
+                        setShuttingDown(true);
+                        try {
+                          await Promise.resolve(onShutdownDaemon());
+                        } catch (err) {
+                          const msg =
+                            err instanceof Error ? err.message : "Failed to stop background service";
+                          setSecretsStatus(msg);
+                          onNotify?.(msg, "warn");
+                        } finally {
+                          setShuttingDown(false);
+                          setConfirmShutdown(false);
+                        }
+                      }}
+                    >
+                      {shuttingDown ? "Stopping..." : "Confirm Stop Service"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-compact"
+                      disabled={shuttingDown}
+                      data-testid="cancel-shutdown-daemon-btn"
+                      onClick={() => setConfirmShutdown(false)}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                )}
               </div>
               {secretsStatus && <p className="muted-text">{secretsStatus}</p>}
             </div>

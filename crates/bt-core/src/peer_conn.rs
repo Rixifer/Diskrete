@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bt_disk::PooledBlock;
 use bt_metainfo::{InfoHashV1, PeerId, TorrentId};
-use bt_net::{NetError, TransportStream};
+use bt_net::{NetError, TransportReadHalf, TransportStream, TransportWriteHalf};
 use bt_sim::Clock;
 use bt_utp::{UtpActorHandle, UtpConnId, UtpError};
 use bt_wire::codec::{DEFAULT_MAX_EXTENDED_SIZE, DecodedWireFrame};
@@ -56,8 +56,12 @@ pub const MAX_PEER_OUTBOUND_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 pub const PEER_UPLOAD_PIPELINE_WATERMARK_BYTES: u64 = 512 * 1024;
 /// Write-stall disconnect timeout when queued outbound bytes fail to advance (`30 s`).
 pub const PEER_WRITE_STALL_TIMEOUT_MS: u64 = 30_000;
-/// Bounded TCP write attempt slice before yielding to read polling to avoid bidirectional deadlock.
-const TCP_WRITE_SLICE_TIMEOUT_MS: u64 = 25;
+/// Maximum number of write slabs preallocated per peer loop iteration (`4 * 16 KiB = 64 KiB`).
+const MAX_PREALLOCATED_SLABS: usize = 4;
+/// Interval between non-blocking write-slab retries while download reads are backpressured (`25 ms`).
+const SLAB_RETRY_INTERVAL_MS: u64 = 25;
+/// Maximum number of `tx_rx` control/upload commands drained per wakeup.
+const MAX_TX_CMD_BATCH: usize = 64;
 
 /// Decoded block payload backed directly by a disk [`PooledBlock`] slab when available.
 #[derive(Clone, Debug)]
@@ -924,9 +928,9 @@ impl PeerWireDriver {
         bytes: &mut [u8],
         now_ms: u64,
     ) -> Result<Vec<PeerWireEvent>, WireError> {
-        let mut dummy_slab = None;
+        let mut slabs = SlabSource::None;
         let (events, _blocks) =
-            self.on_bytes_in_place_internal(bytes, now_ms, false, &mut dummy_slab)?;
+            self.on_bytes_in_place_internal(bytes, now_ms, false, &mut slabs)?;
         Ok(events)
     }
 
@@ -938,7 +942,21 @@ impl PeerWireDriver {
         now_ms: u64,
         slab: &mut Option<PooledBlock>,
     ) -> Result<(Vec<PeerWireEvent>, Vec<ReceivedBlock>), WireError> {
-        self.on_bytes_in_place_internal(bytes, now_ms, true, slab)
+        let mut slabs = SlabSource::Single(slab);
+        self.on_bytes_in_place_internal(bytes, now_ms, true, &mut slabs)
+    }
+
+    /// Feeds incoming bytes IN PLACE and decodes `Piece` frames directly from a queue of
+    /// preallocated write slabs (`VecDeque<PooledBlock>`), avoiding heap fallback across multi-block
+    /// TCP reads.
+    pub fn on_bytes_in_place_with_slabs(
+        &mut self,
+        bytes: &mut [u8],
+        now_ms: u64,
+        slabs: &mut VecDeque<PooledBlock>,
+    ) -> Result<(Vec<PeerWireEvent>, Vec<ReceivedBlock>), WireError> {
+        let mut src = SlabSource::Queue(slabs);
+        self.on_bytes_in_place_internal(bytes, now_ms, true, &mut src)
     }
 
     fn on_bytes_in_place_internal(
@@ -946,7 +964,7 @@ impl PeerWireDriver {
         bytes: &mut [u8],
         now_ms: u64,
         direct_slab_mode: bool,
-        slab: &mut Option<PooledBlock>,
+        slab: &mut SlabSource<'_>,
     ) -> Result<(Vec<PeerWireEvent>, Vec<ReceivedBlock>), WireError> {
         self.on_tick(now_ms)?;
 
@@ -1025,7 +1043,7 @@ impl PeerWireDriver {
         app_bytes: &[u8],
         now_ms: u64,
         direct_slab_mode: bool,
-        slab: &mut Option<PooledBlock>,
+        slab: &mut SlabSource<'_>,
     ) -> Result<(Vec<PeerWireEvent>, Vec<ReceivedBlock>), WireError> {
         let mut events = Vec::new();
         let mut blocks = Vec::new();
@@ -1059,7 +1077,7 @@ impl PeerWireDriver {
 
         if direct_slab_mode {
             let mut decoded: Vec<DecodedWireFrame> = Vec::new();
-            let mut decoded_blocks: Vec<(u32, u32, BlockPayload)> = Vec::new();
+            let mut decoded_blocks: Vec<Option<(u32, u32, BlockPayload)>> = Vec::new();
             let mut piece_err: Option<WireError> = None;
             {
                 let metadata_known = self.config.metadata_known;
@@ -1106,11 +1124,12 @@ impl PeerWireDriver {
                             return Err(err);
                         };
                         if !accepted {
+                            // Keep `decoded_blocks` 1:1 with `DecodedWireFrame::PieceHandled`
+                            // so subsequent valid blocks in the same TCP read batch stay aligned.
+                            decoded_blocks.push(None);
                             return Ok(());
                         }
-                        let payload = if let Some(mut s) = slab.take()
-                            && data.len() <= s.as_slice().len()
-                        {
+                        let payload = if let Some(mut s) = slab.take_fitting(data.len()) {
                             if let Some(dst) = s.as_mut_slice().get_mut(..data.len()) {
                                 dst.copy_from_slice(data);
                             }
@@ -1121,7 +1140,7 @@ impl PeerWireDriver {
                         } else {
                             BlockPayload::Owned(data.to_vec())
                         };
-                        decoded_blocks.push((index, begin, payload));
+                        decoded_blocks.push(Some((index, begin, payload)));
                         Ok(())
                     },
                 )?;
@@ -1139,7 +1158,7 @@ impl PeerWireDriver {
                         }
                     }
                     DecodedWireFrame::PieceHandled { index, begin, .. } => {
-                        if let Some((b_idx, b_begin, payload)) = blk_iter.next()
+                        if let Some(Some((b_idx, b_begin, payload))) = blk_iter.next()
                             && b_idx == index
                             && b_begin == begin
                         {
@@ -1601,6 +1620,22 @@ pub enum PeerInboundMsg {
     },
 }
 
+pub struct AbortOnDropHandle(Option<tokio::task::JoinHandle<()>>);
+
+impl AbortOnDropHandle {
+    fn abort_now(&mut self) {
+        if let Some(jh) = self.0.take() {
+            jh.abort();
+        }
+    }
+}
+
+impl Drop for AbortOnDropHandle {
+    fn drop(&mut self) {
+        self.abort_now();
+    }
+}
+
 /// Unified stream wrapper abstracting TCP (`TransportStream`) and uTP (`UtpActorHandle`).
 pub enum PeerStream {
     Tcp(Box<dyn TransportStream>),
@@ -1608,18 +1643,8 @@ pub enum PeerStream {
         handle: UtpActorHandle,
         conn: UtpConnId,
         rx_channel: mpsc::Receiver<Result<Vec<u8>, UtpError>>,
-        reader_task: Option<tokio::task::JoinHandle<()>>,
+        reader_task: AbortOnDropHandle,
     },
-}
-
-impl Drop for PeerStream {
-    fn drop(&mut self) {
-        if let Self::Utp { reader_task, .. } = self
-            && let Some(jh) = reader_task.take()
-        {
-            jh.abort();
-        }
-    }
 }
 
 impl PeerStream {
@@ -1654,7 +1679,7 @@ impl PeerStream {
             handle,
             conn,
             rx_channel,
-            reader_task: Some(jh),
+            reader_task: AbortOnDropHandle(Some(jh)),
         }
     }
 
@@ -1681,25 +1706,6 @@ impl PeerStream {
         }
     }
 
-    async fn shutdown(&mut self) {
-        match self {
-            Self::Tcp(stream) => {
-                let _ = stream.shutdown().await;
-            }
-            Self::Utp {
-                handle,
-                conn,
-                reader_task,
-                ..
-            } => {
-                if let Some(jh) = reader_task.take() {
-                    jh.abort();
-                }
-                let _ = handle.close(*conn).await;
-            }
-        }
-    }
-
     /// Drops the stream locally without emitting TCP FIN (`shutdown`) or uTP `ST_FIN`/`ST_RESET`.
     pub async fn abort_local(&mut self) {
         match self {
@@ -1710,9 +1716,7 @@ impl PeerStream {
                 reader_task,
                 ..
             } => {
-                if let Some(jh) = reader_task.take() {
-                    jh.abort();
-                }
+                reader_task.abort_now();
                 let _ = handle.forget(*conn).await;
             }
         }
@@ -1729,7 +1733,132 @@ pub struct BoundPeerContext {
     pub transport_kind: PeerTransportKind,
 }
 
+enum SlabSource<'a> {
+    None,
+    Single(&'a mut Option<PooledBlock>),
+    Queue(&'a mut VecDeque<PooledBlock>),
+}
+
+impl SlabSource<'_> {
+    fn take_fitting(&mut self, len: usize) -> Option<PooledBlock> {
+        match self {
+            Self::None => None,
+            Self::Single(opt) => {
+                if opt.as_ref().is_some_and(|s| len <= s.as_slice().len()) {
+                    opt.take()
+                } else {
+                    None
+                }
+            }
+            Self::Queue(q) => {
+                if q.front().is_some_and(|s| len <= s.as_slice().len()) {
+                    q.pop_front()
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
 type UtpSendFuture = Pin<Box<dyn Future<Output = (usize, Result<(), String>)> + Send>>;
+
+enum ActivePeerStream {
+    TcpSplit {
+        rd: Box<dyn TransportReadHalf>,
+        wr: Box<dyn TransportWriteHalf>,
+    },
+    TcpUnsplit(Box<dyn TransportStream>),
+    Utp {
+        handle: UtpActorHandle,
+        conn: UtpConnId,
+        rx_channel: mpsc::Receiver<Result<Vec<u8>, UtpError>>,
+        reader_task: AbortOnDropHandle,
+    },
+}
+
+impl ActivePeerStream {
+    fn from_peer_stream(stream: PeerStream) -> Self {
+        match stream {
+            PeerStream::Tcp(boxed) => match boxed.into_split() {
+                Ok((rd, wr)) => Self::TcpSplit { rd, wr },
+                Err(orig) => Self::TcpUnsplit(orig),
+            },
+            PeerStream::Utp {
+                handle,
+                conn,
+                rx_channel,
+                reader_task,
+            } => Self::Utp {
+                handle,
+                conn,
+                rx_channel,
+                reader_task,
+            },
+        }
+    }
+
+    async fn shutdown(&mut self) {
+        match self {
+            Self::TcpSplit { wr, .. } => {
+                let _ = wr.shutdown().await;
+            }
+            Self::TcpUnsplit(stream) => {
+                let _ = stream.shutdown().await;
+            }
+            Self::Utp {
+                handle,
+                conn,
+                reader_task,
+                ..
+            } => {
+                reader_task.abort_now();
+                let _ = handle.close(*conn).await;
+            }
+        }
+    }
+
+    async fn abort_local(&mut self) {
+        match self {
+            Self::TcpSplit { .. } | Self::TcpUnsplit(_) => {}
+            Self::Utp {
+                handle,
+                conn,
+                reader_task,
+                ..
+            } => {
+                reader_task.abort_now();
+                let _ = handle.forget(*conn).await;
+            }
+        }
+    }
+}
+
+enum TcpSplitAction {
+    Cmd(Option<PeerTxCmd>),
+    Write(Result<usize, NetError>),
+    Read(Result<usize, NetError>),
+    Wake,
+}
+
+enum TcpUnsplitAction {
+    Cmd(Option<PeerTxCmd>),
+    Write(Result<usize, NetError>),
+    Read(Result<usize, NetError>),
+    Wake,
+}
+
+enum TxBatchOutcome {
+    Continue,
+    Close,
+    AbortLocal,
+    Disconnect,
+}
+
+enum InboundOutcome {
+    KeepGoing { used_owned_piece: bool },
+    Disconnect,
+}
 
 fn queue_outbound_bytes(
     outbound_buf: &mut VecDeque<u8>,
@@ -1831,7 +1960,7 @@ pub async fn run_bound_peer_loop(
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub async fn run_bound_peer_loop_with_services(
     ctx: BoundPeerContext,
-    mut stream: PeerStream,
+    stream: PeerStream,
     mut driver: PeerWireDriver,
     mut tx_rx: mpsc::Receiver<PeerTxCmd>,
     inbound_tx: mpsc::Sender<PeerInboundMsg>,
@@ -1848,6 +1977,7 @@ pub async fn run_bound_peer_loop_with_services(
         transport_kind,
     } = ctx;
 
+    let mut stream = ActivePeerStream::from_peer_stream(stream);
     let mut outbound_buf: VecDeque<u8> = VecDeque::new();
     let mut last_write_progress_ms = clock.now_ms();
     let initial = driver.take_outbound();
@@ -1871,8 +2001,8 @@ pub async fn run_bound_peer_loop_with_services(
     let mut tcp_buf = vec![0_u8; 64 * 1024];
     let mut disconnect_reason: Option<String> = None;
     let mut abort_local = false;
-    let mut prefer_tcp_read = false;
-    let mut pending_slab: Option<PooledBlock> = None;
+    let mut pending_slabs: VecDeque<PooledBlock> = VecDeque::with_capacity(MAX_PREALLOCATED_SLABS);
+    let mut slab_backpressure = false;
     let mut utp_tx_fut: Option<UtpSendFuture> = None;
     let mut upload_flush = UploadFlushTracker::default();
     // uTP chunk received from the reader task but not yet (fully) admitted by the download
@@ -1890,6 +2020,30 @@ pub async fn run_bound_peer_loop_with_services(
         {
             disconnect_reason = Some("peer outbound write stall timeout expired".to_owned());
             break;
+        }
+        match drain_pending_tx_cmds(
+            torrent,
+            generation,
+            peer_key,
+            addr,
+            transport_kind,
+            &mut tx_rx,
+            &mut driver,
+            &mut outbound_buf,
+            &mut upload_flush,
+            &inbound_tx,
+            &clock,
+            &mut last_write_progress_ms,
+            &mut disconnect_reason,
+        )
+        .await
+        {
+            TxBatchOutcome::Continue => {}
+            TxBatchOutcome::Close | TxBatchOutcome::Disconnect => break,
+            TxBatchOutcome::AbortLocal => {
+                abort_local = true;
+                break;
+            }
         }
         if upload_flush.unreported_payload > 0 {
             // Credit the swarm for `Piece` replies that reached the transport so it can release
@@ -1912,29 +2066,261 @@ pub async fn run_bound_peer_loop_with_services(
             }
         }
 
+        // H1/H2: Refill up to 4 preallocated slabs non-blockingly via `try_allocate_write_slab()`.
+        // Never block the I/O loop awaiting `allocate_write_slab()`, so outbound writes and `tx_rx`
+        // control commands continue unimpeded even when disk write slabs are exhausted.
         if !driver.has_outbound_requests() {
-            pending_slab = None;
-        } else if pending_slab.is_none()
-            && let Some(ref disk_eng) = disk
-        {
-            let alloc_fut = disk_eng.allocate_write_slab();
-            tokio::select! {
-                biased;
-                cmd_opt = tx_rx.recv() => {
-                    match cmd_opt {
-                        None | Some(PeerTxCmd::Close) => break,
-                        Some(PeerTxCmd::AbortLocal) => {
-                            abort_local = true;
-                            break;
+            pending_slabs.clear();
+            slab_backpressure = false;
+        } else if let Some(ref disk_eng) = disk {
+            while pending_slabs.len() < MAX_PREALLOCATED_SLABS {
+                match disk_eng.try_allocate_write_slab() {
+                    Some(blk) => pending_slabs.push_back(blk),
+                    None => break,
+                }
+            }
+            if !pending_slabs.is_empty() {
+                slab_backpressure = false;
+            }
+        } else {
+            slab_backpressure = false;
+        }
+
+        let wake_at_ms = if slab_backpressure {
+            now_ms.saturating_add(SLAB_RETRY_INTERVAL_MS)
+        } else {
+            now_ms.saturating_add(2_000)
+        };
+        match &mut stream {
+            ActivePeerStream::TcpSplit { rd, wr } => {
+                if outbound_buf.as_slices().0.is_empty() && !outbound_buf.is_empty() {
+                    outbound_buf.make_contiguous();
+                }
+                let front_len = outbound_buf.as_slices().0.len();
+                let want_ul = front_len.min(32 * 1024);
+                let (ul_cap, ul_wait_ms) = if want_ul > 0 {
+                    match rate_limiter.as_ref() {
+                        Some(rl) => match rl.try_acquire_ul(want_ul) {
+                            Ok(grant) => (grant.min(want_ul).max(1), None),
+                            Err(wait) => (0, Some(wait.max(1))),
+                        },
+                        None => (want_ul, None),
+                    }
+                } else {
+                    (0, None)
+                };
+
+                let want_dl = if slab_backpressure { 0 } else { tcp_buf.len() };
+                let (dl_cap, dl_wait_ms) = if want_dl > 0 {
+                    match acquire_dl_budget(rate_limiter.as_ref(), want_dl) {
+                        Ok(grant) => (grant.min(want_dl).max(1), None),
+                        Err(wait) => (0, Some(wait.max(1))),
+                    }
+                } else {
+                    (0, None)
+                };
+
+                let rate_wait_ms = match (dl_wait_ms, ul_wait_ms) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+
+                let ul_slice = outbound_buf.as_slices().0.get(..ul_cap).unwrap_or(&[]);
+                let dl_slice = tcp_buf.get_mut(..dl_cap).unwrap_or(&mut []);
+
+                let action = tokio::select! {
+                    cmd_opt = tx_rx.recv() => TcpSplitAction::Cmd(cmd_opt),
+                    write_res = wr.write(ul_slice), if ul_cap > 0 => TcpSplitAction::Write(write_res),
+                    read_res = rd.read(dl_slice), if dl_cap > 0 => TcpSplitAction::Read(read_res),
+                    () = async {
+                        if let Some(w) = rate_wait_ms {
+                            clock.sleep_ms(w).await;
+                        } else {
+                            clock.sleep_until_ms(wake_at_ms).await;
                         }
-                        Some(cmd) => {
-                            if !handle_peer_tx_cmd(
+                    } => TcpSplitAction::Wake,
+                };
+
+                match action {
+                    TcpSplitAction::Cmd(cmd_opt) => {
+                        if let Some(rl) = rate_limiter.as_ref() {
+                            if ul_cap > 0 {
+                                rl.refund_ul(ul_cap);
+                            }
+                            if dl_cap > 0 {
+                                rl.refund_dl(dl_cap);
+                            }
+                        }
+                        match handle_tx_cmd_batch(
+                            torrent,
+                            generation,
+                            peer_key,
+                            addr,
+                            transport_kind,
+                            cmd_opt,
+                            &mut tx_rx,
+                            &mut driver,
+                            &mut outbound_buf,
+                            &mut upload_flush,
+                            &inbound_tx,
+                            &clock,
+                            &mut last_write_progress_ms,
+                            &mut disconnect_reason,
+                        )
+                        .await
+                        {
+                            TxBatchOutcome::Continue => {}
+                            TxBatchOutcome::Close | TxBatchOutcome::Disconnect => break,
+                            TxBatchOutcome::AbortLocal => {
+                                abort_local = true;
+                                break;
+                            }
+                        }
+                    }
+                    TcpSplitAction::Write(write_res) => {
+                        if let Some(rl) = rate_limiter.as_ref()
+                            && dl_cap > 0
+                        {
+                            rl.refund_dl(dl_cap);
+                        }
+                        match write_res {
+                            Ok(0) => {
+                                if let Some(rl) = rate_limiter.as_ref() {
+                                    rl.refund_ul(ul_cap);
+                                }
+                                disconnect_reason = Some(NetError::BrokenPipe.to_string());
+                                break;
+                            }
+                            Ok(n) => {
+                                if let Some(rl) = rate_limiter.as_ref() {
+                                    rl.refund_ul(ul_cap.saturating_sub(n));
+                                }
+                                let take = n.min(outbound_buf.len());
+                                outbound_buf.drain(..take);
+                                upload_flush.on_written(take);
+                                last_write_progress_ms = clock.now_ms();
+                                if outbound_buf.is_empty() {
+                                    let _ = wr.flush().await;
+                                }
+                            }
+                            Err(e) => {
+                                if let Some(rl) = rate_limiter.as_ref() {
+                                    rl.refund_ul(ul_cap);
+                                }
+                                disconnect_reason = Some(e.to_string());
+                                break;
+                            }
+                        }
+                    }
+                    TcpSplitAction::Read(read_res) => {
+                        if let Some(rl) = rate_limiter.as_ref()
+                            && ul_cap > 0
+                        {
+                            rl.refund_ul(ul_cap);
+                        }
+                        match read_res {
+                            Ok(0) => {
+                                if let Some(rl) = rate_limiter.as_ref() {
+                                    rl.refund_dl(dl_cap);
+                                }
+                                break;
+                            }
+                            Ok(n) => {
+                                if let Some(rl) = rate_limiter.as_ref() {
+                                    rl.refund_dl(dl_cap.saturating_sub(n));
+                                }
+                                let slice = tcp_buf.get_mut(..n).unwrap_or(&mut []);
+                                match handle_inbound_bytes(
+                                    torrent,
+                                    generation,
+                                    peer_key,
+                                    addr,
+                                    transport_kind,
+                                    slice,
+                                    &mut driver,
+                                    &mut pending_slabs,
+                                    &mut outbound_buf,
+                                    &inbound_tx,
+                                    &clock,
+                                    &mut last_write_progress_ms,
+                                    &mut disconnect_reason,
+                                )
+                                .await
+                                {
+                                    InboundOutcome::KeepGoing { used_owned_piece } => {
+                                        if used_owned_piece
+                                            && disk.is_some()
+                                            && driver.has_outbound_requests()
+                                            && pending_slabs.is_empty()
+                                        {
+                                            slab_backpressure = true;
+                                        }
+                                    }
+                                    InboundOutcome::Disconnect => break,
+                                }
+                            }
+                            Err(e) => {
+                                if let Some(rl) = rate_limiter.as_ref() {
+                                    rl.refund_dl(dl_cap);
+                                }
+                                disconnect_reason = Some(e.to_string());
+                                break;
+                            }
+                        }
+                    }
+                    TcpSplitAction::Wake => {
+                        if let Some(rl) = rate_limiter.as_ref() {
+                            if ul_cap > 0 {
+                                rl.refund_ul(ul_cap);
+                            }
+                            if dl_cap > 0 {
+                                rl.refund_dl(dl_cap);
+                            }
+                        }
+                    }
+                }
+            }
+            ActivePeerStream::TcpUnsplit(tcp) => {
+                if outbound_buf.as_slices().0.is_empty() && !outbound_buf.is_empty() {
+                    outbound_buf.make_contiguous();
+                }
+                let front_len = outbound_buf.as_slices().0.len();
+                let want_ul = front_len.min(32 * 1024);
+                let (ul_cap, ul_wait_ms) = if want_ul > 0 {
+                    match rate_limiter.as_ref() {
+                        Some(rl) => match rl.try_acquire_ul(want_ul) {
+                            Ok(grant) => (grant.min(want_ul).max(1), None),
+                            Err(wait) => (0, Some(wait.max(1))),
+                        },
+                        None => (want_ul, None),
+                    }
+                } else {
+                    (0, None)
+                };
+
+                if ul_cap > 0 {
+                    let ul_slice = outbound_buf.as_slices().0.get(..ul_cap).unwrap_or(&[]);
+                    let action = tokio::select! {
+                        biased;
+                        cmd_opt = tx_rx.recv() => TcpUnsplitAction::Cmd(cmd_opt),
+                        write_res = tcp.write(ul_slice) => TcpUnsplitAction::Write(write_res),
+                        () = clock.sleep_until_ms(wake_at_ms) => TcpUnsplitAction::Wake,
+                    };
+                    match action {
+                        TcpUnsplitAction::Cmd(cmd_opt) => {
+                            if let Some(rl) = rate_limiter.as_ref() {
+                                rl.refund_ul(ul_cap);
+                            }
+                            match handle_tx_cmd_batch(
                                 torrent,
                                 generation,
                                 peer_key,
                                 addr,
                                 transport_kind,
-                                cmd,
+                                cmd_opt,
+                                &mut tx_rx,
                                 &mut driver,
                                 &mut outbound_buf,
                                 &mut upload_flush,
@@ -1942,382 +2328,170 @@ pub async fn run_bound_peer_loop_with_services(
                                 &clock,
                                 &mut last_write_progress_ms,
                                 &mut disconnect_reason,
-                            ).await {
+                            )
+                            .await
+                            {
+                                TxBatchOutcome::Continue => {}
+                                TxBatchOutcome::Close | TxBatchOutcome::Disconnect => break,
+                                TxBatchOutcome::AbortLocal => {
+                                    abort_local = true;
+                                    break;
+                                }
+                            }
+                        }
+                        TcpUnsplitAction::Write(Ok(0)) => {
+                            if let Some(rl) = rate_limiter.as_ref() {
+                                rl.refund_ul(ul_cap);
+                            }
+                            disconnect_reason = Some(NetError::BrokenPipe.to_string());
+                            break;
+                        }
+                        TcpUnsplitAction::Write(Ok(n)) => {
+                            if let Some(rl) = rate_limiter.as_ref() {
+                                rl.refund_ul(ul_cap.saturating_sub(n));
+                            }
+                            let take = n.min(outbound_buf.len());
+                            outbound_buf.drain(..take);
+                            upload_flush.on_written(take);
+                            last_write_progress_ms = clock.now_ms();
+                            if outbound_buf.is_empty() {
+                                let _ = tcp.flush().await;
+                            }
+                        }
+                        TcpUnsplitAction::Write(Err(e)) => {
+                            if let Some(rl) = rate_limiter.as_ref() {
+                                rl.refund_ul(ul_cap);
+                            }
+                            disconnect_reason = Some(e.to_string());
+                            break;
+                        }
+                        TcpUnsplitAction::Wake | TcpUnsplitAction::Read(_) => {
+                            if let Some(rl) = rate_limiter.as_ref() {
+                                rl.refund_ul(ul_cap);
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                let want_dl = if slab_backpressure { 0 } else { tcp_buf.len() };
+                let (dl_cap, dl_wait_ms) = if want_dl > 0 {
+                    match acquire_dl_budget(rate_limiter.as_ref(), want_dl) {
+                        Ok(grant) => (grant.min(want_dl).max(1), None),
+                        Err(wait) => (0, Some(wait.max(1))),
+                    }
+                } else {
+                    (0, None)
+                };
+                let rate_wait_ms = match (dl_wait_ms, ul_wait_ms) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+                let dl_slice = tcp_buf.get_mut(..dl_cap).unwrap_or(&mut []);
+                let action = tokio::select! {
+                    biased;
+                    cmd_opt = tx_rx.recv() => TcpUnsplitAction::Cmd(cmd_opt),
+                    read_res = tcp.read(dl_slice), if dl_cap > 0 => TcpUnsplitAction::Read(read_res),
+                    () = async {
+                        if let Some(w) = rate_wait_ms {
+                            clock.sleep_ms(w).await;
+                        } else {
+                            clock.sleep_until_ms(wake_at_ms).await;
+                        }
+                    } => TcpUnsplitAction::Wake,
+                };
+                match action {
+                    TcpUnsplitAction::Cmd(cmd_opt) => {
+                        if let Some(rl) = rate_limiter.as_ref()
+                            && dl_cap > 0
+                        {
+                            rl.refund_dl(dl_cap);
+                        }
+                        match handle_tx_cmd_batch(
+                            torrent,
+                            generation,
+                            peer_key,
+                            addr,
+                            transport_kind,
+                            cmd_opt,
+                            &mut tx_rx,
+                            &mut driver,
+                            &mut outbound_buf,
+                            &mut upload_flush,
+                            &inbound_tx,
+                            &clock,
+                            &mut last_write_progress_ms,
+                            &mut disconnect_reason,
+                        )
+                        .await
+                        {
+                            TxBatchOutcome::Continue => {}
+                            TxBatchOutcome::Close | TxBatchOutcome::Disconnect => break,
+                            TxBatchOutcome::AbortLocal => {
+                                abort_local = true;
                                 break;
                             }
                         }
                     }
-                    continue;
-                }
-                res = alloc_fut => {
-                    match res {
-                        Ok(blk) => pending_slab = Some(blk),
-                        Err(e) => {
-                            disconnect_reason = Some(e.to_string());
-                            break;
+                    TcpUnsplitAction::Read(Ok(0)) => {
+                        if let Some(rl) = rate_limiter.as_ref() {
+                            rl.refund_dl(dl_cap);
+                        }
+                        break;
+                    }
+                    TcpUnsplitAction::Read(Ok(n)) => {
+                        if let Some(rl) = rate_limiter.as_ref() {
+                            rl.refund_dl(dl_cap.saturating_sub(n));
+                        }
+                        let slice = tcp_buf.get_mut(..n).unwrap_or(&mut []);
+                        match handle_inbound_bytes(
+                            torrent,
+                            generation,
+                            peer_key,
+                            addr,
+                            transport_kind,
+                            slice,
+                            &mut driver,
+                            &mut pending_slabs,
+                            &mut outbound_buf,
+                            &inbound_tx,
+                            &clock,
+                            &mut last_write_progress_ms,
+                            &mut disconnect_reason,
+                        )
+                        .await
+                        {
+                            InboundOutcome::KeepGoing { used_owned_piece } => {
+                                if used_owned_piece
+                                    && disk.is_some()
+                                    && driver.has_outbound_requests()
+                                    && pending_slabs.is_empty()
+                                {
+                                    slab_backpressure = true;
+                                }
+                            }
+                            InboundOutcome::Disconnect => break,
+                        }
+                    }
+                    TcpUnsplitAction::Read(Err(e)) => {
+                        if let Some(rl) = rate_limiter.as_ref() {
+                            rl.refund_dl(dl_cap);
+                        }
+                        disconnect_reason = Some(e.to_string());
+                        break;
+                    }
+                    TcpUnsplitAction::Wake | TcpUnsplitAction::Write(_) => {
+                        if let Some(rl) = rate_limiter.as_ref()
+                            && dl_cap > 0
+                        {
+                            rl.refund_dl(dl_cap);
                         }
                     }
                 }
             }
-        }
-
-        let wake_at_ms = now_ms.saturating_add(2_000);
-        match &mut stream {
-            PeerStream::Tcp(tcp) => {
-                // Download tokens are reserved only on the way into a socket read. Reserving them
-                // at the top of every iteration leaked up to 32 KiB of global/torrent/peer budget
-                // each time a write-only iteration `continue`d, which throttled downloads to a
-                // fraction of the configured limit whenever the peer loop was also uploading.
-                let mut dl_budget: Option<Result<usize, u64>> = None;
-                if !outbound_buf.is_empty() && !prefer_tcp_read {
-                    let ul_budget = match rate_limiter.as_ref() {
-                        Some(rl) => rl.try_acquire_ul(outbound_buf.len().min(32 * 1024)),
-                        None => Ok(outbound_buf.len().min(32 * 1024)),
-                    };
-                    match ul_budget {
-                        Ok(grant) => {
-                            let front_len = outbound_buf.make_contiguous().len();
-                            let chunk_len = grant.min(front_len).max(1);
-                            let slice = outbound_buf.as_slices().0.get(..chunk_len).unwrap_or(&[]);
-                            let write_res = tokio::select! {
-                                biased;
-                                cmd_opt = tx_rx.recv() => {
-                                    if let Some(rl) = rate_limiter.as_ref() {
-                                        rl.refund_ul(chunk_len);
-                                    }
-                                    match cmd_opt {
-                                        None | Some(PeerTxCmd::Close) => break,
-                                        Some(PeerTxCmd::AbortLocal) => {
-                                            abort_local = true;
-                                            break;
-                                        }
-                                        Some(cmd) => {
-                                            if !handle_peer_tx_cmd(
-                                                torrent,
-                                                generation,
-                                                peer_key,
-                                                addr,
-                                                transport_kind,
-                                                cmd,
-                                                &mut driver,
-                                                &mut outbound_buf,
-                                                &mut upload_flush,
-                                                &inbound_tx,
-                                                &clock,
-                                                &mut last_write_progress_ms,
-                                                &mut disconnect_reason,
-                                            ).await {
-                                                break;
-                                            }
-                                            continue;
-                                        }
-                                    }
-                                }
-                                res = tcp.write(slice) => Some(res),
-                                () = clock.sleep_ms(TCP_WRITE_SLICE_TIMEOUT_MS) => None,
-                                () = tokio::time::sleep(std::time::Duration::from_millis(TCP_WRITE_SLICE_TIMEOUT_MS)) => None,
-                            };
-                            match write_res {
-                                Some(Ok(0)) => {
-                                    if let Some(rl) = rate_limiter.as_ref() {
-                                        rl.refund_ul(chunk_len);
-                                    }
-                                    disconnect_reason = Some(NetError::BrokenPipe.to_string());
-                                    break;
-                                }
-                                Some(Ok(n)) => {
-                                    if let Some(rl) = rate_limiter.as_ref() {
-                                        rl.refund_ul(chunk_len.saturating_sub(n));
-                                    }
-                                    let take = n.min(outbound_buf.len());
-                                    outbound_buf.drain(..take);
-                                    upload_flush.on_written(take);
-                                    last_write_progress_ms = clock.now_ms();
-                                    if outbound_buf.is_empty() {
-                                        let _ = tcp.flush().await;
-                                        prefer_tcp_read = false;
-                                    } else {
-                                        prefer_tcp_read = true;
-                                    }
-                                }
-                                Some(Err(e)) => {
-                                    if let Some(rl) = rate_limiter.as_ref() {
-                                        rl.refund_ul(chunk_len);
-                                    }
-                                    disconnect_reason = Some(e.to_string());
-                                    break;
-                                }
-                                None => {
-                                    if let Some(rl) = rate_limiter.as_ref() {
-                                        rl.refund_ul(chunk_len);
-                                    }
-                                    prefer_tcp_read = true;
-                                }
-                            }
-                            continue;
-                        }
-                        Err(ul_wait) => {
-                            // Upload bucket exhausted: poll read/commands briefly until upload refills.
-                            prefer_tcp_read = true;
-                            let budget = acquire_dl_budget(rate_limiter.as_ref(), tcp_buf.len());
-                            dl_budget = Some(budget);
-                            if let Err(dl_wait) = budget {
-                                // Both directions are out of tokens (nothing was reserved).
-                                let wait = dl_wait.min(ul_wait).max(1);
-                                tokio::select! {
-                                    biased;
-                                    cmd_opt = tx_rx.recv() => {
-                                        match cmd_opt {
-                                            None | Some(PeerTxCmd::Close) => break,
-                                            Some(PeerTxCmd::AbortLocal) => {
-                                                abort_local = true;
-                                                break;
-                                            }
-                                            Some(cmd) => {
-                                                if !handle_peer_tx_cmd(
-                                                    torrent,
-                                                    generation,
-                                                    peer_key,
-                                                    addr,
-                                                    transport_kind,
-                                                    cmd,
-                                                    &mut driver,
-                                                    &mut outbound_buf,
-                                                    &mut upload_flush,
-                                                    &inbound_tx,
-                                                    &clock,
-                                                    &mut last_write_progress_ms,
-                                                    &mut disconnect_reason,
-                                                ).await {
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                    }
-                                    () = clock.sleep_ms(wait) => {
-                                        prefer_tcp_read = false;
-                                    }
-                                    () = tokio::time::sleep(std::time::Duration::from_millis(wait)) => {
-                                        prefer_tcp_read = false;
-                                    }
-                                }
-                                continue;
-                            }
-                        }
-                    }
-                }
-
-                prefer_tcp_read = false;
-                let dl_budget = dl_budget
-                    .unwrap_or_else(|| acquire_dl_budget(rate_limiter.as_ref(), tcp_buf.len()));
-                let dl_max = dl_budget.unwrap_or(0);
-                if let Err(wait) = dl_budget {
-                    tokio::select! {
-                        biased;
-                        cmd_opt = tx_rx.recv() => {
-                            match cmd_opt {
-                                None | Some(PeerTxCmd::Close) => break,
-                                Some(PeerTxCmd::AbortLocal) => {
-                                    abort_local = true;
-                                    break;
-                                }
-                                Some(cmd) => {
-                                    if !handle_peer_tx_cmd(
-                                        torrent,
-                                        generation,
-                                        peer_key,
-                                        addr,
-                                        transport_kind,
-                                        cmd,
-                                        &mut driver,
-                                        &mut outbound_buf,
-                                        &mut upload_flush,
-                                        &inbound_tx,
-                                        &clock,
-                                        &mut last_write_progress_ms,
-                                        &mut disconnect_reason,
-                                    ).await {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        () = clock.sleep_ms(wait) => {}
-                        () = tokio::time::sleep(std::time::Duration::from_millis(wait)) => {}
-                    }
-                    continue;
-                }
-
-                let read_cap = dl_max.min(tcp_buf.len()).max(1);
-                let slice_buf = tcp_buf.get_mut(..read_cap).unwrap_or(&mut []);
-                if !outbound_buf.is_empty() {
-                    tokio::select! {
-                        biased;
-                        cmd_opt = tx_rx.recv() => {
-                            if let Some(rl) = rate_limiter.as_ref() {
-                                rl.refund_dl(read_cap);
-                            }
-                            match cmd_opt {
-                                None | Some(PeerTxCmd::Close) => break,
-                                Some(PeerTxCmd::AbortLocal) => {
-                                    abort_local = true;
-                                    break;
-                                }
-                                Some(cmd) => {
-                                    if !handle_peer_tx_cmd(
-                                        torrent,
-                                        generation,
-                                        peer_key,
-                                        addr,
-                                        transport_kind,
-                                        cmd,
-                                        &mut driver,
-                                        &mut outbound_buf,
-                                        &mut upload_flush,
-                                        &inbound_tx,
-                                        &clock,
-                                        &mut last_write_progress_ms,
-                                        &mut disconnect_reason,
-                                    ).await {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        read_res = tcp.read(slice_buf) => {
-                            match read_res {
-                                Ok(0) => {
-                                    if let Some(rl) = rate_limiter.as_ref() {
-                                        rl.refund_dl(read_cap);
-                                    }
-                                    break;
-                                }
-                                Ok(n) => {
-                                    if let Some(rl) = rate_limiter.as_ref() {
-                                        rl.refund_dl(read_cap.saturating_sub(n));
-                                    }
-                                    let slice = slice_buf.get_mut(..n).unwrap_or(&mut []);
-                                    if !handle_inbound_bytes(
-                                        torrent,
-                                        generation,
-                                        peer_key,
-                                        addr,
-                                        transport_kind,
-                                        slice,
-                                        &mut driver,
-                                        &mut pending_slab,
-                                        &mut outbound_buf,
-                                        &inbound_tx,
-                                        &clock,
-                                        &mut last_write_progress_ms,
-                                        &mut disconnect_reason,
-                                    ).await {
-                                        break;
-                                    }
-                                }
-                                Err(e) => {
-                                    if let Some(rl) = rate_limiter.as_ref() {
-                                        rl.refund_dl(read_cap);
-                                    }
-                                    disconnect_reason = Some(e.to_string());
-                                    break;
-                                }
-                            }
-                        }
-                        () = clock.sleep_ms(TCP_WRITE_SLICE_TIMEOUT_MS) => {
-                            if let Some(rl) = rate_limiter.as_ref() {
-                                rl.refund_dl(read_cap);
-                            }
-                        }
-                        () = tokio::time::sleep(std::time::Duration::from_millis(TCP_WRITE_SLICE_TIMEOUT_MS)) => {
-                            if let Some(rl) = rate_limiter.as_ref() {
-                                rl.refund_dl(read_cap);
-                            }
-                        }
-                    }
-                } else {
-                    tokio::select! {
-                        biased;
-                        cmd_opt = tx_rx.recv() => {
-                            if let Some(rl) = rate_limiter.as_ref() {
-                                rl.refund_dl(read_cap);
-                            }
-                            match cmd_opt {
-                                None | Some(PeerTxCmd::Close) => break,
-                                Some(PeerTxCmd::AbortLocal) => {
-                                    abort_local = true;
-                                    break;
-                                }
-                                Some(cmd) => {
-                                    if !handle_peer_tx_cmd(
-                                        torrent,
-                                        generation,
-                                        peer_key,
-                                        addr,
-                                        transport_kind,
-                                        cmd,
-                                        &mut driver,
-                                        &mut outbound_buf,
-                                        &mut upload_flush,
-                                        &inbound_tx,
-                                        &clock,
-                                        &mut last_write_progress_ms,
-                                        &mut disconnect_reason,
-                                    ).await {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        read_res = tcp.read(slice_buf) => {
-                            match read_res {
-                                Ok(0) => {
-                                    if let Some(rl) = rate_limiter.as_ref() {
-                                        rl.refund_dl(read_cap);
-                                    }
-                                    break;
-                                }
-                                Ok(n) => {
-                                    if let Some(rl) = rate_limiter.as_ref() {
-                                        rl.refund_dl(read_cap.saturating_sub(n));
-                                    }
-                                    let slice = slice_buf.get_mut(..n).unwrap_or(&mut []);
-                                    if !handle_inbound_bytes(
-                                        torrent,
-                                        generation,
-                                        peer_key,
-                                        addr,
-                                        transport_kind,
-                                        slice,
-                                        &mut driver,
-                                        &mut pending_slab,
-                                        &mut outbound_buf,
-                                        &inbound_tx,
-                                        &clock,
-                                        &mut last_write_progress_ms,
-                                        &mut disconnect_reason,
-                                    ).await {
-                                        break;
-                                    }
-                                }
-                                Err(e) => {
-                                    if let Some(rl) = rate_limiter.as_ref() {
-                                        rl.refund_dl(read_cap);
-                                    }
-                                    disconnect_reason = Some(e.to_string());
-                                    break;
-                                }
-                            }
-                        }
-                        _ = clock.sleep_until_ms(wake_at_ms) => {
-                            if let Some(rl) = rate_limiter.as_ref() {
-                                rl.refund_dl(read_cap);
-                            }
-                        }
-                    }
-                }
-            }
-            PeerStream::Utp {
+            ActivePeerStream::Utp {
                 handle,
                 conn,
                 rx_channel,
@@ -2326,11 +2500,10 @@ pub async fn run_bound_peer_loop_with_services(
                 // Admit a received uTP chunk only as far as the download limiter grants it. The
                 // remainder stays in `utp_rx_pending` and no further chunk is pulled from the
                 // reader task until it is delivered, so the bounded forward queue and the uTP
-                // receive window push the limit back to the sender. (The old code asked the
-                // limiter and then ignored the answer, so uTP downloads were never throttled.)
+                // receive window push the limit back to the sender.
                 let mut dl_wait_ms: Option<u64> = None;
                 let mut inbound_ok = true;
-                while let Some((chunk, offset)) = utp_rx_pending.as_mut() {
+                while !slab_backpressure && let Some((chunk, offset)) = utp_rx_pending.as_mut() {
                     let remaining = chunk.len().saturating_sub(*offset);
                     if remaining == 0 {
                         utp_rx_pending = None;
@@ -2341,7 +2514,7 @@ pub async fn run_bound_peer_loop_with_services(
                             let end = offset.saturating_add(grant.min(remaining));
                             let slice = chunk.get_mut(*offset..end).unwrap_or(&mut []);
                             *offset = end;
-                            if !handle_inbound_bytes(
+                            match handle_inbound_bytes(
                                 torrent,
                                 generation,
                                 peer_key,
@@ -2349,7 +2522,7 @@ pub async fn run_bound_peer_loop_with_services(
                                 transport_kind,
                                 slice,
                                 &mut driver,
-                                &mut pending_slab,
+                                &mut pending_slabs,
                                 &mut outbound_buf,
                                 &inbound_tx,
                                 &clock,
@@ -2358,8 +2531,20 @@ pub async fn run_bound_peer_loop_with_services(
                             )
                             .await
                             {
-                                inbound_ok = false;
-                                break;
+                                InboundOutcome::KeepGoing { used_owned_piece } => {
+                                    if used_owned_piece
+                                        && disk.is_some()
+                                        && driver.has_outbound_requests()
+                                        && pending_slabs.is_empty()
+                                    {
+                                        slab_backpressure = true;
+                                        break;
+                                    }
+                                }
+                                InboundOutcome::Disconnect => {
+                                    inbound_ok = false;
+                                    break;
+                                }
                             }
                         }
                         Err(wait) => {
@@ -2373,16 +2558,24 @@ pub async fn run_bound_peer_loop_with_services(
                 }
                 let mut ul_wait_ms: Option<u64> = None;
                 if utp_tx_fut.is_none() && !outbound_buf.is_empty() {
-                    let want = outbound_buf.len().min(16 * 1024);
+                    if outbound_buf.as_slices().0.is_empty() {
+                        outbound_buf.make_contiguous();
+                    }
+                    let front_len = outbound_buf.as_slices().0.len();
+                    let want = front_len.min(16 * 1024);
                     let ul_grant = match rate_limiter.as_ref() {
                         Some(rl) => rl.try_acquire_ul(want),
                         None => Ok(want),
                     };
                     match ul_grant {
                         Ok(grant) => {
-                            let front = outbound_buf.make_contiguous();
-                            let chunk_len = grant.min(front.len()).max(1);
-                            let owned = front.get(..chunk_len).unwrap_or(&[]).to_vec();
+                            let chunk_len = grant.min(front_len).max(1);
+                            let owned = outbound_buf
+                                .as_slices()
+                                .0
+                                .get(..chunk_len)
+                                .unwrap_or(&[])
+                                .to_vec();
                             outbound_buf.drain(..chunk_len);
                             upload_flush.in_transit = chunk_len;
                             let h_w = handle.clone();
@@ -2399,7 +2592,7 @@ pub async fn run_bound_peer_loop_with_services(
                     }
                 }
 
-                let dl_blocked = utp_rx_pending.is_some();
+                let dl_blocked = utp_rx_pending.is_some() || slab_backpressure;
                 let rate_wait_ms = match (dl_wait_ms, ul_wait_ms) {
                     (Some(a), Some(b)) => Some(a.min(b)),
                     (Some(a), None) => Some(a),
@@ -2410,30 +2603,29 @@ pub async fn run_bound_peer_loop_with_services(
                 tokio::select! {
                     biased;
                     cmd_opt = tx_rx.recv() => {
-                        match cmd_opt {
-                            None | Some(PeerTxCmd::Close) => break,
-                            Some(PeerTxCmd::AbortLocal) => {
+                        match handle_tx_cmd_batch(
+                            torrent,
+                            generation,
+                            peer_key,
+                            addr,
+                            transport_kind,
+                            cmd_opt,
+                            &mut tx_rx,
+                            &mut driver,
+                            &mut outbound_buf,
+                            &mut upload_flush,
+                            &inbound_tx,
+                            &clock,
+                            &mut last_write_progress_ms,
+                            &mut disconnect_reason,
+                        )
+                        .await
+                        {
+                            TxBatchOutcome::Continue => {}
+                            TxBatchOutcome::Close | TxBatchOutcome::Disconnect => break,
+                            TxBatchOutcome::AbortLocal => {
                                 abort_local = true;
                                 break;
-                            }
-                            Some(cmd) => {
-                                if !handle_peer_tx_cmd(
-                                    torrent,
-                                    generation,
-                                    peer_key,
-                                    addr,
-                                    transport_kind,
-                                    cmd,
-                                    &mut driver,
-                                    &mut outbound_buf,
-                                    &mut upload_flush,
-                                    &inbound_tx,
-                                    &clock,
-                                    &mut last_write_progress_ms,
-                                    &mut disconnect_reason,
-                                ).await {
-                                    break;
-                                }
                             }
                         }
                     }
@@ -2467,7 +2659,7 @@ pub async fn run_bound_peer_loop_with_services(
                             }
                         }
                     }
-                    _ = async {
+                    () = async {
                         if let Some(w) = rate_wait_ms {
                             clock.sleep_ms(w).await;
                         } else {
@@ -2493,6 +2685,115 @@ pub async fn run_bound_peer_loop_with_services(
             reason: disconnect_reason,
         })
         .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drain_pending_tx_cmds(
+    torrent: TorrentId,
+    generation: u64,
+    peer_key: PeerKey,
+    addr: SocketAddr,
+    transport_kind: PeerTransportKind,
+    tx_rx: &mut mpsc::Receiver<PeerTxCmd>,
+    driver: &mut PeerWireDriver,
+    outbound_buf: &mut VecDeque<u8>,
+    upload_flush: &mut UploadFlushTracker,
+    inbound_tx: &mpsc::Sender<PeerInboundMsg>,
+    clock: &Arc<dyn Clock>,
+    last_write_progress_ms: &mut u64,
+    disconnect_reason: &mut Option<String>,
+) -> TxBatchOutcome {
+    for _ in 0..MAX_TX_CMD_BATCH {
+        match tx_rx.try_recv() {
+            Ok(PeerTxCmd::Close) | Err(mpsc::error::TryRecvError::Disconnected) => {
+                return TxBatchOutcome::Close;
+            }
+            Ok(PeerTxCmd::AbortLocal) => return TxBatchOutcome::AbortLocal,
+            Ok(cmd) => {
+                if !handle_peer_tx_cmd(
+                    torrent,
+                    generation,
+                    peer_key,
+                    addr,
+                    transport_kind,
+                    cmd,
+                    driver,
+                    outbound_buf,
+                    upload_flush,
+                    inbound_tx,
+                    clock,
+                    last_write_progress_ms,
+                    disconnect_reason,
+                )
+                .await
+                {
+                    return TxBatchOutcome::Disconnect;
+                }
+            }
+            Err(mpsc::error::TryRecvError::Empty) => break,
+        }
+    }
+    TxBatchOutcome::Continue
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_tx_cmd_batch(
+    torrent: TorrentId,
+    generation: u64,
+    peer_key: PeerKey,
+    addr: SocketAddr,
+    transport_kind: PeerTransportKind,
+    first: Option<PeerTxCmd>,
+    tx_rx: &mut mpsc::Receiver<PeerTxCmd>,
+    driver: &mut PeerWireDriver,
+    outbound_buf: &mut VecDeque<u8>,
+    upload_flush: &mut UploadFlushTracker,
+    inbound_tx: &mpsc::Sender<PeerInboundMsg>,
+    clock: &Arc<dyn Clock>,
+    last_write_progress_ms: &mut u64,
+    disconnect_reason: &mut Option<String>,
+) -> TxBatchOutcome {
+    match first {
+        None | Some(PeerTxCmd::Close) => return TxBatchOutcome::Close,
+        Some(PeerTxCmd::AbortLocal) => return TxBatchOutcome::AbortLocal,
+        Some(cmd) => {
+            if !handle_peer_tx_cmd(
+                torrent,
+                generation,
+                peer_key,
+                addr,
+                transport_kind,
+                cmd,
+                driver,
+                outbound_buf,
+                upload_flush,
+                inbound_tx,
+                clock,
+                last_write_progress_ms,
+                disconnect_reason,
+            )
+            .await
+            {
+                return TxBatchOutcome::Disconnect;
+            }
+        }
+    }
+    drain_pending_tx_cmds(
+        torrent,
+        generation,
+        peer_key,
+        addr,
+        transport_kind,
+        tx_rx,
+        driver,
+        outbound_buf,
+        upload_flush,
+        inbound_tx,
+        clock,
+        last_write_progress_ms,
+        disconnect_reason,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2560,21 +2861,24 @@ async fn handle_inbound_bytes(
     transport_kind: PeerTransportKind,
     slice: &mut [u8],
     driver: &mut PeerWireDriver,
-    pending_slab: &mut Option<PooledBlock>,
+    pending_slabs: &mut VecDeque<PooledBlock>,
     outbound_buf: &mut VecDeque<u8>,
     inbound_tx: &mpsc::Sender<PeerInboundMsg>,
     clock: &Arc<dyn Clock>,
     last_write_progress_ms: &mut u64,
     disconnect_reason: &mut Option<String>,
-) -> bool {
+) -> InboundOutcome {
     let now_ms = clock.now_ms();
-    match driver.on_bytes_in_place_with_slab(slice, now_ms, pending_slab) {
+    match driver.on_bytes_in_place_with_slabs(slice, now_ms, pending_slabs) {
         Ok((events, blocks)) => {
+            let used_owned_piece = blocks
+                .iter()
+                .any(|b| matches!(b.payload, BlockPayload::Owned(_)));
             let out = driver.take_outbound();
             if let Err(e) = queue_outbound_bytes(outbound_buf, &out, now_ms, last_write_progress_ms)
             {
                 *disconnect_reason = Some(e);
-                return false;
+                return InboundOutcome::Disconnect;
             }
             if !events.is_empty() || !blocks.is_empty() {
                 let bf = if events
@@ -2600,14 +2904,14 @@ async fn handle_inbound_bytes(
                     .await
                     .is_err()
                 {
-                    return false;
+                    return InboundOutcome::Disconnect;
                 }
             }
-            true
+            InboundOutcome::KeepGoing { used_owned_piece }
         }
         Err(e) => {
             *disconnect_reason = Some(e.to_string());
-            false
+            InboundOutcome::Disconnect
         }
     }
 }

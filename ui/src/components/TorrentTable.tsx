@@ -226,6 +226,15 @@ export const TorrentTable: React.FC<TorrentTableProps> = ({
   const [columnsMenuOpen, setColumnsMenuOpen] = useState(false);
   const [openMenuTorrentId, setOpenMenuTorrentId] = useState<number | null>(null);
   const [collapsedGroups, setCollapsedGroups] = useState<ReadonlySet<QueueGroupId>>(() => new Set());
+  const scrolledForIdRef = useRef<number | null>(null);
+  const colResizeCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      colResizeCleanupRef.current?.();
+      colResizeCleanupRef.current = null;
+    };
+  }, []);
 
   const toggleGroup = useCallback((groupId: QueueGroupId) => {
     setCollapsedGroups((prev) => {
@@ -429,7 +438,11 @@ export const TorrentTable: React.FC<TorrentTableProps> = ({
   }, [isGroupedCompact, torrents, rowHeight, collapsedGroups, downloadRatesById, uploadRatesById]);
 
   useEffect(() => {
-    if (selectedTorrentId === null) return;
+    if (selectedTorrentId === null) {
+      scrolledForIdRef.current = null;
+      return;
+    }
+    if (scrolledForIdRef.current === selectedTorrentId) return;
     const vp = viewportRef.current;
     if (!vp || vp.clientHeight <= 0) return;
     const target = displayItems.find(
@@ -437,6 +450,7 @@ export const TorrentTable: React.FC<TorrentTableProps> = ({
         item.kind === "row" && item.torrent.id === selectedTorrentId,
     );
     if (!target) return;
+    scrolledForIdRef.current = selectedTorrentId;
     const headerPad = !isMobileLayout && density === "compact" ? 32 : 0;
     const rowTop = target.topOffset;
     const rowBottom = target.topOffset + target.height;
@@ -565,15 +579,23 @@ export const TorrentTable: React.FC<TorrentTableProps> = ({
       DEFAULT_COMPACT_COLUMN_WIDTHS[col.id];
     const startX = e.clientX;
 
+    colResizeCleanupRef.current?.();
     const onMove = (ev: PointerEvent) => {
       const delta = ev.clientX - startX;
       const clamped = Math.max(col.minWidth, Math.min(560, Math.round(startWidth + delta)));
       onUpdateColumnWidth(col.id, clamped);
     };
-    const onUp = () => {
+    const cleanup = () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
+      if (colResizeCleanupRef.current === cleanup) {
+        colResizeCleanupRef.current = null;
+      }
     };
+    const onUp = () => {
+      cleanup();
+    };
+    colResizeCleanupRef.current = cleanup;
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
   };

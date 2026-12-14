@@ -19,7 +19,7 @@ use bt_app::{
     build_client, read_desktop_ui_token,
 };
 use bt_bencode::BencodeValue;
-use bt_net::{CompartmentPolicy, DnsPolicy};
+use bt_net::{CompartmentPolicy, DnsPolicy, ProxyKind, ProxyUdpMode};
 use bt_sys::ipc::LocalIpcEndpoint;
 use sha1::{Digest as _, Sha1};
 
@@ -658,5 +658,234 @@ async fn unconfigured_boot_wizard_respawn_cold_reload_and_trusted_folder_picker(
     );
 
     let _ = restarted.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn supervisor_respawn_honors_persisted_network_even_when_initial_flag_false() {
+    let root = make_temp_dir("respawn_net");
+    let data_dir = root.join("data");
+    let save_root = root.join("downloads");
+    must(std::fs::create_dir_all(&save_root), "mkdir save");
+    let vault_pass = write_test_passphrase_file(&root, "vault.pass", "test-vault-passphrase");
+    let admin_pw = write_test_passphrase_file(&root, "admin.pass", "RespawnPersistPass1!");
+
+    let mut cfg = supervised_daemon_cfg(&data_dir, &save_root, &vault_pass);
+    cfg.prefer_persisted_network = false;
+    cfg.compartment_policy = CompartmentPolicy::Clearnet {
+        dns_policy: DnsPolicy::InterfaceDnsOnly,
+    };
+    cfg.remote_password_file = Some(admin_pw);
+    cfg.remote_password = Some("RespawnPersistPass1!".to_owned());
+
+    let handle = must(
+        SupervisorHandle::start(SupervisorConfig::from_daemon_config(
+            cfg,
+            diskreted_bin(),
+            true,
+        ))
+        .await,
+        "SupervisorHandle::start",
+    );
+
+    let ipc = handle.local_ipc_endpoint().clone();
+    let ui_client =
+        ControlClient::for_local_ipc(ipc.clone()).with_bearer_token(handle.desktop_token());
+    let initial_status = must(ui_client.status().await, "initial status");
+    assert_eq!(initial_status.compartment_policy, "clearnet");
+
+    let anon = ControlClient::for_local_ipc(ipc.clone());
+    let login_resp = must(
+        anon.request_json(
+            "POST",
+            "/api/v1/auth/login",
+            &LoginRequest {
+                password: "RespawnPersistPass1!".to_owned(),
+                ttl_ms: Some(60_000),
+            },
+        )
+        .await,
+        "admin login",
+    );
+    assert_eq!(login_resp.status, 200);
+    let admin_cred: bt_api::IssuedCredential = must(login_resp.json(), "decode admin cred");
+    let admin_client = ControlClient::for_local_ipc(ipc).with_bearer_token(&admin_cred.raw_token);
+
+    let net_patch = AdminNetworkUpdateRequest {
+        compartment_mode: Some("socks5_proxy".to_owned()),
+        socks5_host: Some("127.0.0.1".to_owned()),
+        socks5_port: Some(1080),
+        ..AdminNetworkUpdateRequest::default()
+    };
+    let net_resp: AdminNetworkUpdateResponse = must(
+        must(
+            admin_client
+                .request_json("PUT", "/api/v1/admin/network", &net_patch)
+                .await,
+            "put network socks5_proxy",
+        )
+        .json(),
+        "decode net update",
+    );
+    assert!(net_resp.respawn_required);
+
+    let wait_start = Instant::now();
+    let mut adopted_policy = None;
+    while wait_start.elapsed() < Duration::from_secs(12) {
+        if let Ok(st) = ui_client.status().await
+            && !st.respawn_required
+            && st.compartment_policy != "clearnet"
+        {
+            adopted_policy = Some(st.compartment_policy);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        adopted_policy
+            .as_deref()
+            .is_some_and(|p| p != "clearnet" && (p.contains("socks5") || p.contains("proxy"))),
+        "expected respawned engine to adopt persisted socks5_proxy instead of reverting to clearnet, got {adopted_policy:?}"
+    );
+
+    let report = handle.shutdown().await;
+    assert!(report.within_3s_budget);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn supervisor_respawn_without_restart_required_preserves_explicit_policy_override() {
+    let root = make_temp_dir("respawn_override");
+    let data_dir = root.join("data");
+    let save_root = root.join("downloads");
+    let extra_dir = root.join("downloads_extra");
+    must(std::fs::create_dir_all(&save_root), "mkdir save");
+    must(std::fs::create_dir_all(&extra_dir), "mkdir extra");
+    let vault_pass = write_test_passphrase_file(&root, "vault.pass", "test-vault-passphrase");
+    let admin_pw = write_test_passphrase_file(&root, "admin.pass", "RespawnOverridePass1!");
+
+    // 1. Seed `state.db` with a persisted `clearnet` network_settings row.
+    let mut seed_cfg = supervised_daemon_cfg(&data_dir, &save_root, &vault_pass);
+    seed_cfg.remote_password_file = Some(admin_pw.clone());
+    seed_cfg.remote_password = Some("RespawnOverridePass1!".to_owned());
+    let seed_handle = must(
+        SupervisorHandle::start(SupervisorConfig::from_daemon_config(
+            seed_cfg,
+            diskreted_bin(),
+            true,
+        ))
+        .await,
+        "seed SupervisorHandle::start",
+    );
+    let seed_ipc = seed_handle.local_ipc_endpoint().clone();
+    let seed_anon = ControlClient::for_local_ipc(seed_ipc.clone());
+    let seed_login = must(
+        seed_anon
+            .request_json(
+                "POST",
+                "/api/v1/auth/login",
+                &LoginRequest {
+                    password: "RespawnOverridePass1!".to_owned(),
+                    ttl_ms: Some(60_000),
+                },
+            )
+            .await,
+        "seed admin login",
+    );
+    assert_eq!(seed_login.status, 200);
+    let seed_cred: bt_api::IssuedCredential = must(seed_login.json(), "decode seed cred");
+    let seed_admin = ControlClient::for_local_ipc(seed_ipc).with_bearer_token(&seed_cred.raw_token);
+    let seed_put = must(
+        seed_admin
+            .request_json(
+                "PUT",
+                "/api/v1/admin/network",
+                &AdminNetworkUpdateRequest {
+                    compartment_mode: Some("clearnet".to_owned()),
+                    ..AdminNetworkUpdateRequest::default()
+                },
+            )
+            .await,
+        "seed clearnet network_settings",
+    );
+    assert_eq!(seed_put.status, 200);
+    assert!(seed_handle.shutdown().await.within_3s_budget);
+
+    // 2. Relaunch with explicit SOCKS5 override (`prefer_persisted_network = false`).
+    let mut override_cfg = supervised_daemon_cfg(&data_dir, &save_root, &vault_pass);
+    override_cfg.prefer_persisted_network = false;
+    override_cfg.compartment_policy = CompartmentPolicy::Proxy {
+        kind: ProxyKind::Socks5,
+        host: "127.0.0.1".to_owned(),
+        port: 1080,
+        auth: None,
+        proxy_hostnames: true,
+        udp_mode: ProxyUdpMode::Socks5UdpAssociate,
+        bind_interface: None,
+    };
+    override_cfg.remote_password_file = Some(admin_pw);
+    override_cfg.remote_password = Some("RespawnOverridePass1!".to_owned());
+
+    let mut handle = must(
+        SupervisorHandle::start(SupervisorConfig::from_daemon_config(
+            override_cfg,
+            diskreted_bin(),
+            true,
+        ))
+        .await,
+        "override SupervisorHandle::start",
+    );
+    let ipc = handle.local_ipc_endpoint().clone();
+    let ui_client = ControlClient::for_local_ipc(ipc).with_bearer_token(handle.desktop_token());
+    let initial_status = must(ui_client.status().await, "initial override status");
+    assert!(
+        initial_status.compartment_policy != "clearnet"
+            && (initial_status.compartment_policy.contains("socks5")
+                || initial_status.compartment_policy.contains("proxy")),
+        "expected initial policy to honor SOCKS5 override, got {}",
+        initial_status.compartment_policy
+    );
+
+    // 3. Trigger a non-network respawn (`ApproveSaveRoot` sets respawn_required without restart_required).
+    let approved = must(handle.approve_save_root(&extra_dir), "approve_save_root");
+    assert_eq!(Path::new(&approved), extra_dir.as_path());
+
+    let wait_start = Instant::now();
+    let mut respawned_status: Option<StatusResponse> = None;
+    while wait_start.elapsed() < Duration::from_secs(12) {
+        if let Ok(resp) = ui_client
+            .raw_request("GET", "/api/v1/admin/network", &[], None)
+            .await
+            && resp.status == 200
+            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&resp.body)
+            && val
+                .get("approved_save_roots")
+                .and_then(|v| v.as_array())
+                .is_some_and(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str())
+                        .any(|s| Path::new(s) == extra_dir.as_path())
+                })
+            && let Ok(st) = ui_client.status().await
+            && !st.respawn_required
+        {
+            respawned_status = Some(st);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let st = respawned_status
+        .unwrap_or_else(|| panic!("expected engine respawn after approve_save_root"));
+    assert!(
+        st.compartment_policy != "clearnet"
+            && (st.compartment_policy.contains("socks5")
+                || st.compartment_policy.contains("proxy")),
+        "respawn without restart_required must preserve explicit SOCKS5 override instead of reverting to stale clearnet, got {}",
+        st.compartment_policy
+    );
+
+    let report = handle.shutdown().await;
+    assert!(report.within_3s_budget);
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -365,6 +365,8 @@ pub struct ActivePeerHandle {
     /// Payload bytes of `Piece` replies in flight for this peer: disk read issued and not yet
     /// reported written to the peer's transport.
     pub upload_inflight_bytes: u64,
+    /// Number of bounded critical command sends currently waiting on `tx.send().await`.
+    pub critical_sends_in_flight: Arc<AtomicUsize>,
 }
 
 /// Sidecar persistence record for per-torrent fields beyond [`TorrentResumeRecord`].
@@ -582,6 +584,9 @@ pub struct TorrentSwarm {
     pub save_path: String,
     pub is_private: bool,
     pub paused: bool,
+    pub queue_paused: bool,
+    pub rechecking: bool,
+    deferred_recheck_pending: bool,
     pub paused_for_exit_change: bool,
     exit_rotation_resume_at_ms: Option<u64>,
     pub super_seeding: bool,
@@ -665,6 +670,7 @@ pub struct TorrentSwarm {
     /// Pieces locked by a transient disk `write_block` error, mapped to `(retry_at_ms, attempts)`.
     write_failed_pieces: HashMap<u32, (u64, u8)>,
     rate_trackers: Option<Box<TorrentRateTrackers>>,
+    last_tick_timed_out_requests: usize,
 }
 
 /// Identity & path tuple passed into [`TorrentSwarm`] constructors.
@@ -681,6 +687,101 @@ impl TorrentSwarm {
     #[must_use]
     pub const fn has_active_rate_trackers(&self) -> bool {
         self.rate_trackers.is_some()
+    }
+
+    /// Takes and clears the count of timed-out block requests from the most recent `on_tick`.
+    pub fn take_last_tick_timed_out_requests(&mut self) -> usize {
+        std::mem::take(&mut self.last_tick_timed_out_requests)
+    }
+
+    /// Formats a redacted single-line transfer telemetry summary for runtime Debug Mode logs.
+    #[must_use]
+    pub fn debug_transfer_summary(&self, now_ms: u64) -> String {
+        let mut unchoked = 0_usize;
+        let mut interested = 0_usize;
+        let mut peer_choking = 0_usize;
+        let mut seeds = 0_usize;
+        let mut encrypted = 0_usize;
+        let mut inflight_sum = 0_usize;
+        let mut pipeline_cap_sum = 0_usize;
+        let mut peer_dl_sum = 0_u64;
+        let mut peer_ul_sum = 0_u64;
+        for peer in self.active_peers.values() {
+            if !peer.peer_choking {
+                unchoked = unchoked.saturating_add(1);
+                pipeline_cap_sum = pipeline_cap_sum.saturating_add(peer.max_pipeline);
+            } else {
+                peer_choking = peer_choking.saturating_add(1);
+            }
+            if peer.am_interested {
+                interested = interested.saturating_add(1);
+            }
+            if peer.counted_as_seed_in_picker || peer.upload_only || peer.bitfield.is_seed() {
+                seeds = seeds.saturating_add(1);
+            }
+            if peer.encrypted {
+                encrypted = encrypted.saturating_add(1);
+            }
+            inflight_sum = inflight_sum.saturating_add(peer.in_flight_requests);
+            peer_dl_sum = peer_dl_sum.saturating_add(peer.dl_rate.rate_bps(now_ms));
+            peer_ul_sum = peer_ul_sum.saturating_add(peer.ul_rate.rate_bps(now_ms));
+        }
+        let (dl_bps, ul_bps) = if let Some(ref rt) = self.rate_trackers {
+            (rt.published_dl_bps(), rt.published_ul_bps())
+        } else {
+            (peer_dl_sum, peer_ul_sum)
+        };
+        let (num_have, num_pieces, num_partials, partial_bytes, max_partial_bytes, is_finished) =
+            if let Some(ref picker) = self.picker {
+                (
+                    picker.num_have(),
+                    picker.num_pieces(),
+                    picker.num_partials(),
+                    picker.partial_bytes(),
+                    picker.max_partial_bytes(),
+                    picker.is_finished(),
+                )
+            } else {
+                (0, 0, 0, 0, 0, false)
+            };
+        let state = if !self.metadata_known {
+            "metadata"
+        } else if self.paused {
+            "paused"
+        } else if self.queue_paused {
+            "queued"
+        } else if self.rechecking {
+            "checking"
+        } else if is_finished {
+            "seeding"
+        } else {
+            "downloading"
+        };
+        format!(
+            "transfer tick id={} state={} progress={}/{} left={}B dl={}B/s ul={}B/s peers={}(unchoked={} interested={} choking={} seeds={} enc={}) table={} inflight={}/{} partials={}({}B/{}B) write_retry={} hash_stalled={} metadata={}",
+            self.id.0,
+            state,
+            num_have,
+            num_pieces,
+            self.left_bytes,
+            dl_bps,
+            ul_bps,
+            self.active_peers.len(),
+            unchoked,
+            interested,
+            peer_choking,
+            seeds,
+            encrypted,
+            self.peer_table.len(),
+            inflight_sum,
+            pipeline_cap_sum,
+            num_partials,
+            partial_bytes,
+            max_partial_bytes,
+            self.write_failed_pieces.len(),
+            self.hash_stalled_piece_count(),
+            self.metadata_known,
+        )
     }
 
     /// Returns this swarm's active [`PrivacyPolicy`].
@@ -879,6 +980,9 @@ impl TorrentSwarm {
             paused: resume.is_some_and(|r| r.paused)
                 || config.initial_paused
                 || config.initial_awaiting_file_selection,
+            queue_paused: false,
+            rechecking: false,
+            deferred_recheck_pending: false,
             paused_for_exit_change: false,
             exit_rotation_resume_at_ms: None,
             super_seeding: config.super_seeding,
@@ -954,6 +1058,7 @@ impl TorrentSwarm {
             lazy_upload_waiters: HashMap::new(),
             write_failed_pieces: HashMap::new(),
             rate_trackers: None,
+            last_tick_timed_out_requests: 0,
         };
 
         if has_initial_file_priorities {
@@ -1044,6 +1149,9 @@ impl TorrentSwarm {
             save_path,
             is_private: false,
             paused: config.initial_paused,
+            queue_paused: false,
+            rechecking: false,
+            deferred_recheck_pending: false,
             paused_for_exit_change: false,
             exit_rotation_resume_at_ms: None,
             super_seeding: config.super_seeding,
@@ -1119,6 +1227,7 @@ impl TorrentSwarm {
             lazy_upload_waiters: HashMap::new(),
             write_failed_pieces: HashMap::new(),
             rate_trackers: None,
+            last_tick_timed_out_requests: 0,
         };
 
         if !swarm.paused {
@@ -1144,7 +1253,12 @@ impl TorrentSwarm {
                 });
             }
         }
-        let candidates = self.peer_table.select_connect_candidates(now_ms, 5_000, 16);
+        let candidates = self.peer_table.select_connect_candidates_filtered(
+            now_ms,
+            5_000,
+            16,
+            self.is_full_seed(),
+        );
         if !candidates.is_empty() {
             for &(pk, _) in &candidates {
                 if let Some(entry) = self.peer_table.get_mut(pk) {
@@ -1371,6 +1485,7 @@ impl TorrentSwarm {
                 ul_rate: SlidingRateWindow::new(now_ms),
                 pending_upload_requests: VecDeque::new(),
                 upload_inflight_bytes: 0,
+                critical_sends_in_flight: Arc::new(AtomicUsize::new(0)),
             },
         );
         effects
@@ -1525,6 +1640,10 @@ impl TorrentSwarm {
                         entry.upload_only = uo;
                     }
                 }
+                if ext.upload_only == Some(true) && self.is_full_seed() {
+                    self.disconnect_seed_to_seed_peer(peer_key, effects);
+                    return;
+                }
 
                 if !self.metadata_known
                     && let Some(sz) = ext.metadata_size
@@ -1572,6 +1691,12 @@ impl TorrentSwarm {
                         if (p.flags.0 & bt_wire::PexFlags::ENCRYPTION) != 0 {
                             self.record_peer_mse_advertised(pk);
                         }
+                        if (p.flags.0 & bt_wire::PexFlags::SEED) != 0
+                            && let Some(entry) = self.peer_table.get_mut(pk)
+                            && entry.state == PeerConnState::Candidate
+                        {
+                            entry.pex_seed_hint = true;
+                        }
                         if (p.flags.0 & bt_wire::PexFlags::UTP) != 0
                             && let Some(entry) = self.peer_table.get_mut(pk)
                         {
@@ -1580,7 +1705,7 @@ impl TorrentSwarm {
                     }
                 }
                 let is_finished = self.picker.as_ref().is_some_and(PiecePicker::is_finished);
-                if inserted_any && !self.paused && !is_finished {
+                if inserted_any && !self.paused && !self.queue_paused && !is_finished {
                     let avail = self
                         .config
                         .max_peers_per_torrent
@@ -1607,6 +1732,9 @@ impl TorrentSwarm {
                 }
                 if let Some(e) = self.peer_table.get_mut(peer_key) {
                     e.upload_only = uo;
+                }
+                if uo && self.is_full_seed() {
+                    self.disconnect_seed_to_seed_peer(peer_key, effects);
                 }
             }
             PeerWireEvent::Choke => {
@@ -1825,14 +1953,18 @@ impl TorrentSwarm {
                     && self.metadata_known
                     && self.piece_length > 0
                     && let Some(built) = self.built_layout.as_ref()
-                    && let Some(file_info) = built.v2_files_by_root.get(&pieces_root)
-                    && let Some(mut covered) = bep52_query_covered_pieces(
-                        file_info,
-                        self.piece_length,
-                        self.config.picker_config.block_size.max(1),
-                        query,
-                    )
-                    && covered.all(|gp| self.has_piece(gp))
+                    && built
+                        .v2_files_for_root(&pieces_root)
+                        .iter()
+                        .any(|file_info| {
+                            bep52_query_covered_pieces(
+                                file_info,
+                                self.piece_length,
+                                self.config.picker_config.block_size.max(1),
+                                query,
+                            )
+                            .is_some_and(|mut covered| covered.all(|gp| self.has_piece(gp)))
+                        })
                 {
                     effects.push(SwarmEffect::ServeHashRequest {
                         id: self.id,
@@ -2146,8 +2278,13 @@ impl TorrentSwarm {
         let peer_have_count = p.bitfield.have_count();
         if let Some(entry) = self.peer_table.get_mut(peer_key) {
             entry.is_seed = is_seed;
+            entry.pex_seed_hint = false;
             let total = picker.num_pieces().max(1);
             entry.peer_progress = f64::from(peer_have_count) / f64::from(total);
+        }
+        if is_seed && self.is_full_seed() {
+            self.disconnect_seed_to_seed_peer(peer_key, &mut effects);
+            return effects;
         }
         if let Some(ref mut ss) = self.super_seed
             && let Some(p_ref) = self.active_peers.get(&peer_key)
@@ -2173,12 +2310,29 @@ impl TorrentSwarm {
         now_ms: u64,
         effects: &mut Vec<SwarmEffect>,
     ) {
+        let mut peer_seed_update: Option<(u32, u32, bool)> = None;
         if let Some(p) = self.active_peers.get_mut(&peer_key)
             && self.metadata_known
             && p.bitfield.set_have(piece).unwrap_or(false)
             && let Some(ref mut picker) = self.picker
         {
             picker.inc_refcount(piece);
+            peer_seed_update = Some((
+                p.bitfield.have_count(),
+                picker.num_pieces().max(1),
+                p.bitfield.is_seed(),
+            ));
+        }
+        if let Some((peer_have_count, total, peer_is_seed)) = peer_seed_update {
+            if let Some(entry) = self.peer_table.get_mut(peer_key) {
+                entry.is_seed = peer_is_seed;
+                entry.pex_seed_hint = false;
+                entry.peer_progress = f64::from(peer_have_count) / f64::from(total);
+            }
+            if peer_is_seed && self.is_full_seed() {
+                self.disconnect_seed_to_seed_peer(peer_key, effects);
+                return;
+            }
         }
         if let Some(ref mut ss) = self.super_seed {
             let active = &self.active_peers;
@@ -2753,7 +2907,6 @@ impl TorrentSwarm {
 
         let blk_sz = self.config.picker_config.block_size.max(1);
         let block_idx = begin.checked_div(blk_sz).unwrap_or(0);
-        let digest = smart_ban_block_digest(data.as_slice());
 
         let skip_write = self.verifying_pieces.contains(&index)
             || self.awaiting_v2_isolation.contains(&index)
@@ -2803,6 +2956,14 @@ impl TorrentSwarm {
                 }
             }
         }
+
+        // Only compute SmartBan SHA-256 after `skip_write` & `have_piece` checks, and skip for
+        // pure v2 torrents (which isolate bad blocks via BEP 52 Merkle trees, not v1 SmartBan).
+        let digest = if self.info_hashes.v1().is_some() {
+            smart_ban_block_digest(data.as_slice())
+        } else {
+            [0_u8; 32]
+        };
 
         self.pending_piece_blocks
             .entry(index)
@@ -2888,6 +3049,9 @@ impl TorrentSwarm {
             return self.on_lazy_upload_piece_verified(piece, result, now_ms);
         }
         self.verifying_pieces.remove(&piece);
+        if self.verifying_pieces.is_empty() && !self.deferred_recheck_pending {
+            self.rechecking = false;
+        }
         let mut effects = Vec::new();
 
         match result {
@@ -3255,7 +3419,14 @@ impl TorrentSwarm {
     ) -> Option<PendingHashReqKey> {
         let built = self.built_layout.as_ref()?;
         let &(pieces_root, fp_idx, v2_data_len, _single) = built.piece_to_v2_file.get(&piece)?;
-        let file_info = built.v2_files_by_root.get(&pieces_root)?;
+        let files_for_root = built.v2_files_for_root(&pieces_root);
+        let file_info = files_for_root
+            .iter()
+            .find(|info| {
+                let end = info.first_global_piece.saturating_add(info.num_file_pieces);
+                piece >= info.first_global_piece && piece < end
+            })
+            .or_else(|| files_for_root.first())?;
         let blk_sz = self.config.picker_config.block_size.max(1);
         let piece_len = self
             .picker
@@ -3572,17 +3743,22 @@ impl TorrentSwarm {
             peer_key,
             (pieces_root, base_layer, index, length, proof_layers),
         ));
-        let Some(file_info) = self
+        let Some(file_infos) = self
             .built_layout
             .as_ref()
-            .and_then(|built| built.v2_files_by_root.get(&pieces_root).cloned())
+            .map(|built| built.v2_files_for_root(&pieces_root).to_vec())
+            .filter(|infos| !infos.is_empty())
         else {
+            self.redrive_unattached_hash_recovery(now_ms, effects);
+            return;
+        };
+        let Some(primary_info) = file_infos.first() else {
             self.redrive_unattached_hash_recovery(now_ms, effects);
             return;
         };
         let Ok(verified_nodes) = verify_bep52_hashes_proof(
             &pieces_root,
-            file_info.file_length,
+            primary_info.file_length,
             base_layer,
             index,
             length,
@@ -3609,40 +3785,76 @@ impl TorrentSwarm {
         let is_piece_layer = base_layer == piece_layer_level(piece_len);
         if base_layer == 0 {
             let fp_idx = index.checked_div(blocks_per_piece).unwrap_or(0);
-            let global_piece = file_info.first_global_piece.saturating_add(fp_idx);
             let node_vec = verified_nodes.to_vec();
             if blocks_per_piece > 1 || node_vec.len() == 1 {
-                self.v2_block_hashes_cache
-                    .insert(global_piece, node_vec.clone());
-                self.hash_recovery
-                    .remove(&(global_piece, HashRecoveryKind::BlockHashes));
-                if self.awaiting_v2_isolation.remove(&global_piece)
-                    && self.reading_v2_isolation.insert(global_piece)
-                {
-                    effects.push(SwarmEffect::ReadBlocksForV2Isolation {
-                        id: self.id,
-                        generation: self.generation,
-                        piece: global_piece,
-                        expected_hashes: node_vec,
-                    });
+                for file_info in &file_infos {
+                    if file_info.file_length != primary_info.file_length
+                        && verify_bep52_hashes_proof(
+                            &pieces_root,
+                            file_info.file_length,
+                            base_layer,
+                            index,
+                            length,
+                            proof_layers,
+                            &hashes,
+                        )
+                        .is_err()
+                    {
+                        continue;
+                    }
+                    if fp_idx >= file_info.num_file_pieces {
+                        continue;
+                    }
+                    let global_piece = file_info.first_global_piece.saturating_add(fp_idx);
+                    self.v2_block_hashes_cache
+                        .insert(global_piece, node_vec.clone());
+                    self.hash_recovery
+                        .remove(&(global_piece, HashRecoveryKind::BlockHashes));
+                    if self.awaiting_v2_isolation.remove(&global_piece)
+                        && self.reading_v2_isolation.insert(global_piece)
+                    {
+                        effects.push(SwarmEffect::ReadBlocksForV2Isolation {
+                            id: self.id,
+                            generation: self.generation,
+                            piece: global_piece,
+                            expected_hashes: node_vec.clone(),
+                        });
+                    }
                 }
             }
         }
         if is_piece_layer {
             let mut updated_roots = Vec::new();
             let mut verify_pieces = Vec::new();
-            for (off, &root) in verified_nodes.iter().enumerate() {
-                let fp = index.saturating_add(u32::try_from(off).unwrap_or(0));
-                if fp >= file_info.num_file_pieces {
-                    break;
+            for file_info in &file_infos {
+                if file_info.file_length != primary_info.file_length
+                    && verify_bep52_hashes_proof(
+                        &pieces_root,
+                        file_info.file_length,
+                        base_layer,
+                        index,
+                        length,
+                        proof_layers,
+                        &hashes,
+                    )
+                    .is_err()
+                {
+                    continue;
                 }
-                let gp = file_info.first_global_piece.saturating_add(fp);
-                self.v2_piece_roots_cache.insert(gp, root);
-                updated_roots.push((gp, root));
-                self.hash_recovery
-                    .remove(&(gp, HashRecoveryKind::PieceRoots));
-                if self.awaiting_v2_piece_roots.remove(&gp) && self.verifying_pieces.insert(gp) {
-                    verify_pieces.push(gp);
+                for (off, &root) in verified_nodes.iter().enumerate() {
+                    let fp = index.saturating_add(u32::try_from(off).unwrap_or(0));
+                    if fp >= file_info.num_file_pieces {
+                        break;
+                    }
+                    let gp = file_info.first_global_piece.saturating_add(fp);
+                    self.v2_piece_roots_cache.insert(gp, root);
+                    updated_roots.push((gp, root));
+                    self.hash_recovery
+                        .remove(&(gp, HashRecoveryKind::PieceRoots));
+                    if self.awaiting_v2_piece_roots.remove(&gp) && self.verifying_pieces.insert(gp)
+                    {
+                        verify_pieces.push(gp);
+                    }
                 }
             }
             if !updated_roots.is_empty() {
@@ -3713,6 +3925,49 @@ impl TorrentSwarm {
         }
 
         let finished = self.picker.as_ref().is_some_and(PiecePicker::is_finished);
+        let full_seed = self.is_full_seed();
+        if finished {
+            let keys: Vec<PeerKey> = self.active_peers.keys().copied().collect();
+            for pk in keys {
+                let peer_is_seed = self.active_peers.get(&pk).is_some_and(|p| {
+                    p.bitfield.is_seed() || p.counted_as_seed_in_picker || p.upload_only
+                });
+                if full_seed && peer_is_seed {
+                    self.disconnect_seed_to_seed_peer(pk, effects);
+                } else if let Some(p) = self.active_peers.get_mut(&pk)
+                    && p.am_interested
+                {
+                    p.am_interested = false;
+                    effects.push(SwarmEffect::SendPeerCmd(
+                        pk,
+                        PeerTxCmd::SetAmInterested(false),
+                    ));
+                }
+            }
+        } else if let Some(ref picker) = self.picker {
+            for p in self.active_peers.values_mut() {
+                if !p.am_interested || p.counted_as_seed_in_picker || !p.bitfield.has(piece) {
+                    continue;
+                }
+                let mut any_needed = false;
+                for idx in 0..picker.num_pieces() {
+                    if !picker.have_piece(idx)
+                        && picker.piece_priority(idx) > 0
+                        && p.bitfield.has(idx)
+                    {
+                        any_needed = true;
+                        break;
+                    }
+                }
+                if !any_needed {
+                    p.am_interested = false;
+                    effects.push(SwarmEffect::SendPeerCmd(
+                        p.key,
+                        PeerTxCmd::SetAmInterested(false),
+                    ));
+                }
+            }
+        }
         if finished && let Some(ref mut rt) = self.rate_trackers {
             rt.clear_download_on_finish();
         }
@@ -3738,7 +3993,7 @@ impl TorrentSwarm {
             }
         }
         effects.push(SwarmEffect::PersistResume(self.build_resume_record()));
-        if !finished && !self.paused {
+        if !finished && !self.paused && !self.queue_paused {
             self.refill_all_pipelines(now_ms, effects);
         }
     }
@@ -3757,7 +4012,7 @@ impl TorrentSwarm {
                 return;
             };
             let mut any_needed = false;
-            if !self.paused {
+            if !self.paused && !self.queue_paused {
                 for idx in 0..picker.num_pieces() {
                     if !picker.have_piece(idx)
                         && picker.piece_priority(idx) > 0
@@ -3794,7 +4049,7 @@ impl TorrentSwarm {
     /// Collects request pipeline refills across all active peers.
     pub fn refill_all_pipelines_effects(&mut self, now_ms: u64) -> Vec<SwarmEffect> {
         let mut effects = Vec::new();
-        if !self.paused {
+        if !self.paused && !self.queue_paused {
             self.refill_all_pipelines(now_ms, &mut effects);
         }
         effects
@@ -3822,7 +4077,7 @@ impl TorrentSwarm {
         now_ms: u64,
         effects: &mut Vec<SwarmEffect>,
     ) {
-        if self.paused || !self.metadata_known {
+        if self.paused || self.queue_paused || !self.metadata_known {
             return;
         }
         let picked = {
@@ -3848,6 +4103,13 @@ impl TorrentSwarm {
             }
             let choked = peer.peer_choking;
             let allowed_fast = &peer.remote_allowed_fast;
+            if choked
+                && !allowed_fast.iter().any(|&p| {
+                    peer.bitfield.has(p) && !picker.have_piece(p) && picker.piece_priority(p) > 0
+                })
+            {
+                return;
+            }
             let bitfield = &peer.bitfield;
             let suggested = peer.suggested_pieces.as_slice();
             let is_reverse = peer.is_reverse;
@@ -3908,6 +4170,27 @@ impl TorrentSwarm {
         }
     }
 
+    /// Rolls back a `QueueRequest` reservation when the peer's outbound command channel is full
+    /// or closed, releasing the block in [`PiecePicker`] and restoring `in_flight_requests`.
+    pub fn rollback_queued_request(&mut self, peer_key: PeerKey, index: u32, begin: u32) {
+        let blk_sz = self.config.picker_config.block_size.max(1);
+        let block_idx = begin.checked_div(blk_sz).unwrap_or(0);
+        if let Some(ref mut picker) = self.picker {
+            picker.abort_download(index, block_idx, peer_key.0);
+        }
+        let oldest_pending = if let Some(p) = self.active_peers.get_mut(&peer_key) {
+            if p.pending_request_times.remove(&(index, begin)).is_some() {
+                p.in_flight_requests = p.in_flight_requests.saturating_sub(1);
+            }
+            p.pending_request_times.values().copied().min()
+        } else {
+            return;
+        };
+        if let Some(entry) = self.peer_table.get_mut(peer_key) {
+            entry.has_pending_request_since_ms = oldest_pending;
+        }
+    }
+
     /// Handles a peer disconnection, releasing picker requests/refcounts cleanly.
     ///
     /// BEP 52 hash requests outstanding to the peer are forgotten here; the pieces that were
@@ -3950,6 +4233,7 @@ impl TorrentSwarm {
         if let Some(ref mut asm) = self.metadata_assembler {
             asm.release_peer(peer_key.0);
         }
+        self.smart_ban.forget_peer_ephemeral(peer_key.0);
         self.peer_table.on_disconnected(peer_key, failed);
     }
 
@@ -3968,6 +4252,38 @@ impl TorrentSwarm {
             }));
         }
         self.disconnect_peer_internal(peer_key, Some(reason), true, effects);
+    }
+
+    #[must_use]
+    fn is_full_seed(&self) -> bool {
+        self.picker
+            .as_ref()
+            .is_some_and(|p| p.num_pieces() > 0 && p.num_have() == p.num_pieces())
+    }
+
+    fn disconnect_seed_to_seed_peer(&mut self, peer_key: PeerKey, effects: &mut Vec<SwarmEffect>) {
+        if let Some(peer) = self.active_peers.get(&peer_key) {
+            match peer.tx.try_send(PeerTxCmd::Close) {
+                Ok(()) => {}
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                    effects.push(SwarmEffect::ClosePeerChannel(peer.tx.clone()));
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
+            }
+        }
+        self.on_peer_disconnected(peer_key, false);
+        if let Some(entry) = self.peer_table.get_mut(peer_key) {
+            entry.is_seed = true;
+            entry.pex_seed_hint = false;
+        }
+        effects.push(SwarmEffect::DisconnectPeer {
+            peer_key,
+            reason: Some("seed-to-seed disconnect".to_owned()),
+            ban: false,
+        });
+        if !self.paused && !self.queue_paused {
+            self.redrive_unattached_hash_recovery(self.last_clock_ms, effects);
+        }
     }
 
     fn disconnect_peer_internal(
@@ -3998,7 +4314,7 @@ impl TorrentSwarm {
             ban,
         });
         // Pieces that were waiting on a BEP 52 hash request to this peer move to another peer.
-        if !self.paused {
+        if !self.paused && !self.queue_paused {
             self.redrive_unattached_hash_recovery(self.last_clock_ms, effects);
         }
     }
@@ -4019,15 +4335,18 @@ impl TorrentSwarm {
         for addr in addrs {
             let _ = self.peer_table.insert_or_get(addr, source, blocklist);
         }
-        if !self.paused {
+        if !self.paused && !self.queue_paused {
             let avail_slots = self
                 .config
                 .max_peers_per_torrent
                 .saturating_sub(self.active_peers.len());
             if avail_slots > 0 {
-                let candidates =
-                    self.peer_table
-                        .select_connect_candidates(now_ms, 5_000, avail_slots.min(16));
+                let candidates = self.peer_table.select_connect_candidates_filtered(
+                    now_ms,
+                    5_000,
+                    avail_slots.min(16),
+                    self.is_full_seed(),
+                );
                 if !candidates.is_empty() {
                     for &(pk, _) in &candidates {
                         if let Some(e) = self.peer_table.get_mut(pk) {
@@ -4052,8 +4371,9 @@ impl TorrentSwarm {
         tracker_client: Option<&CompartmentTrackerClient>,
     ) -> Vec<SwarmEffect> {
         self.last_clock_ms = self.last_clock_ms.max(now_ms);
+        self.last_tick_timed_out_requests = 0;
         let mut effects = Vec::new();
-        if self.paused {
+        if self.paused || self.queue_paused {
             return effects;
         }
         if let Some(resume_at) = self.exit_rotation_resume_at_ms {
@@ -4172,6 +4492,7 @@ impl TorrentSwarm {
             peer_rate_updates.push((p.key, dl_bps, ul_bps, oldest_pending));
         }
 
+        self.last_tick_timed_out_requests = timed_out_requests.len();
         for (pk, piece, begin) in timed_out_requests {
             let block_idx = begin.checked_div(blk_sz).unwrap_or(0);
             let (off, len) = self
@@ -4362,7 +4683,7 @@ impl TorrentSwarm {
         tracker_backend: Option<&dyn TrackerBackend>,
         tracker_client: Option<&CompartmentTrackerClient>,
     ) -> Option<u64> {
-        if self.paused {
+        if self.paused || self.queue_paused {
             return None;
         }
         if let Some(resume_at) = self.exit_rotation_resume_at_ms {
@@ -4476,6 +4797,8 @@ impl TorrentSwarm {
         tracker_client: Option<&CompartmentTrackerClient>,
     ) -> (Vec<SwarmEffect>, Vec<ScheduledAnnounceJob>) {
         self.paused = true;
+        self.queue_paused = false;
+        self.rechecking = false;
         self.paused_for_exit_change = false;
         self.exit_rotation_resume_at_ms = None;
         self.rate_trackers = None;
@@ -4507,6 +4830,7 @@ impl TorrentSwarm {
         now_ms: u64,
     ) -> Vec<SwarmEffect> {
         self.paused = false;
+        self.queue_paused = false;
         self.paused_for_exit_change = false;
         self.exit_rotation_resume_at_ms = None;
         self.awaiting_file_selection = false;
@@ -4527,6 +4851,9 @@ impl TorrentSwarm {
             }
         }
         let mut effects = Vec::new();
+        if self.deferred_recheck_pending {
+            self.begin_recheck_now(&mut effects);
+        }
         self.schedule_discovery_on_start(now_ms, &mut effects);
         let peer_keys: Vec<PeerKey> = self.active_peers.keys().copied().collect();
         for pk in &peer_keys {
@@ -4536,10 +4863,78 @@ impl TorrentSwarm {
         effects
     }
 
-    /// Returns `true` when inbound peer handshakes should be rejected (paused or in rotation jitter).
+    /// Toggles queue-enforced pausing without altering the user's explicit `paused` flag
+    /// or persisted resume state (`M26`).
+    pub fn set_queue_paused(
+        &mut self,
+        queue_paused: bool,
+        tracker_client: Option<&CompartmentTrackerClient>,
+        now_ms: u64,
+    ) -> Vec<SwarmEffect> {
+        if self.paused {
+            self.queue_paused = false;
+            return Vec::new();
+        }
+        if self.queue_paused == queue_paused {
+            return Vec::new();
+        }
+        self.queue_paused = queue_paused;
+        let mut effects = Vec::new();
+        if queue_paused {
+            self.exit_rotation_resume_at_ms = None;
+            self.rate_trackers = None;
+            self.peer_table
+                .set_max_entries(self.config.max_peers_paused);
+            let peer_keys: Vec<PeerKey> = self.active_peers.keys().copied().collect();
+            for pk in peer_keys {
+                self.disconnect_peer_internal(
+                    pk,
+                    Some("torrent queued by session limit".to_owned()),
+                    false,
+                    &mut effects,
+                );
+            }
+            if let Some(ts) = self.tracker_state.as_mut() {
+                if let Some(client) = tracker_client {
+                    ts.pause_without_stopped(client);
+                } else {
+                    ts.set_paused_without_client(true);
+                }
+            }
+            effects.push(SwarmEffect::SyncInboundAccept {
+                id: self.id,
+                enabled: false,
+            });
+        } else {
+            self.peer_table
+                .set_max_entries(self.config.max_peers_per_torrent);
+            if let Some(ts) = self.tracker_state.as_mut() {
+                if let Some(client) = tracker_client {
+                    ts.resume(client, now_ms);
+                } else {
+                    ts.set_paused_without_client(false);
+                }
+            }
+            if self.deferred_recheck_pending {
+                self.begin_recheck_now(&mut effects);
+            }
+            self.schedule_discovery_on_start(now_ms, &mut effects);
+            let peer_keys: Vec<PeerKey> = self.active_peers.keys().copied().collect();
+            for pk in peer_keys {
+                self.refresh_peer_interested_and_pipeline(pk, now_ms, &mut effects);
+            }
+            effects.push(SwarmEffect::SyncInboundAccept {
+                id: self.id,
+                enabled: true,
+            });
+        }
+        effects
+    }
+
+    /// Returns `true` when inbound peer handshakes should be rejected (paused, queue-paused, or in rotation jitter).
     #[must_use]
     pub(crate) const fn blocks_inbound(&self) -> bool {
-        self.paused || self.exit_rotation_resume_at_ms.is_some()
+        self.paused || self.queue_paused || self.exit_rotation_resume_at_ms.is_some()
     }
 
     /// Aborts active public peers/lookups silently on an exit-IP/compartment transition,
@@ -4691,11 +5086,11 @@ impl TorrentSwarm {
                 }
             }
         }
-        for (idx, &is_wanted) in wanted.iter().enumerate() {
-            if let Ok(p) = u32::try_from(idx) {
-                let _ = picker.set_piece_priority(p, if is_wanted { 4 } else { 0 });
-            }
-        }
+        let priorities: Vec<u8> = wanted
+            .iter()
+            .map(|&is_wanted| if is_wanted { 4 } else { 0 })
+            .collect();
+        picker.set_piece_priorities_bulk(&priorities);
         if self.config.prioritize_container_headers {
             picker.set_header_pieces(compute_container_header_pieces(
                 &built.storage,
@@ -4872,14 +5267,15 @@ impl TorrentSwarm {
         }
     }
 
-    /// Initiates full on-disk verification (`recheck`) across all non-full-pad pieces.
-    pub fn recheck(&mut self) -> Vec<SwarmEffect> {
-        let mut effects = Vec::new();
+    fn begin_recheck_now(&mut self, effects: &mut Vec<SwarmEffect>) {
+        self.deferred_recheck_pending = false;
         let Some(ref mut picker) = self.picker else {
-            return effects;
+            self.rechecking = false;
+            return;
         };
         if !self.disk_registered {
-            return effects;
+            self.rechecking = false;
+            return;
         }
         let num_pieces = picker.num_pieces();
         let total_size = picker.total_size();
@@ -4900,6 +5296,7 @@ impl TorrentSwarm {
         let had_lazy_bits = self.unverified_upload_bits.take().is_some();
         self.lazy_verifying_pieces.clear();
         self.lazy_upload_waiters.clear();
+        self.rechecking = !verify_list.is_empty();
         for piece in verify_list {
             if self.verifying_pieces.insert(piece) {
                 effects.push(SwarmEffect::VerifyPieceOnDisk {
@@ -4913,6 +5310,24 @@ impl TorrentSwarm {
         if had_lazy_bits {
             effects.push(SwarmEffect::PersistExtras(self.id));
         }
+    }
+
+    /// Initiates full on-disk verification (`recheck`) across all non-full-pad pieces.
+    pub fn recheck(&mut self) -> Vec<SwarmEffect> {
+        let mut effects = Vec::new();
+        if self.picker.is_none() || !self.disk_registered {
+            return effects;
+        }
+        if self.queue_paused {
+            let has_real_pieces = self
+                .picker
+                .as_ref()
+                .is_some_and(|p| (0..p.num_pieces()).any(|piece| p.real_piece_bytes(piece) > 0));
+            self.deferred_recheck_pending = has_real_pieces;
+            self.rechecking = has_real_pieces;
+            return effects;
+        }
+        self.begin_recheck_now(&mut effects);
         effects
     }
 
@@ -5302,7 +5717,7 @@ impl TorrentSwarm {
             } else {
                 (0, 0, 0, 0, false, false, false)
             };
-        let (download_rate_bps, upload_rate_bps, eta_secs) = if self.paused {
+        let (download_rate_bps, upload_rate_bps, eta_secs) = if self.paused || self.queue_paused {
             (0, 0, None)
         } else if let Some(ref rt) = self.rate_trackers {
             (
@@ -5412,6 +5827,8 @@ pub fn swarm_to_queue_snapshot(
     let is_finished = swarm.picker.as_ref().is_some_and(PiecePicker::is_finished);
     let kind = if swarm.paused {
         crate::queue::TorrentQueueKind::Paused
+    } else if swarm.rechecking {
+        crate::queue::TorrentQueueKind::Checking
     } else if is_finished {
         crate::queue::TorrentQueueKind::Seeding
     } else {

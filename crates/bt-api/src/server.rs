@@ -327,6 +327,11 @@ impl ControlPlaneServer {
         self.runtime.set_update_service(service);
     }
 
+    /// Registers the runtime [`DebugLogService`] on the underlying [`ApiRuntime`].
+    pub fn set_debug_log_service(&self, service: Arc<dyn crate::http::DebugLogService>) {
+        self.runtime.set_debug_log_service(service);
+    }
+
     /// Subscribes to daemon shutdown notifications (triggered by `/api/v1/admin/shutdown` or
     /// programmatic [`Self::shutdown`]).
     #[must_use]

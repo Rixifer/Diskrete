@@ -1,7 +1,7 @@
 //! Zero-copy iterative flat-token bencode decoder.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use crate::{BencodeError, BencodeValue, DecodeLimits, DecodeMode};
@@ -21,19 +21,20 @@ struct Token {
     kind: TokenKind,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ContainerKind {
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ContainerKind<'a> {
     List,
     Dict {
         expect_key: bool,
         prev_key: Option<(usize, usize)>,
+        seen_keys: Option<BTreeSet<&'a [u8]>>,
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ContainerFrame {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ContainerFrame<'a> {
     token_idx: usize,
-    kind: ContainerKind,
+    kind: ContainerKind<'a>,
 }
 
 /// Decoded zero-copy flat-token bencode document.
@@ -154,6 +155,7 @@ pub fn decode_prefix(
             }
             ensure_token_capacity(&tokens, limits)?;
             let (data_start, data_len, next_pos) = parse_bytes_header_and_advance(input, pos)?;
+            let curr_key_token_idx = tokens.len();
             tokens.push(Token {
                 start_byte: pos,
                 end_byte: next_pos,
@@ -173,14 +175,16 @@ pub fn decode_prefix(
                 .ok_or(BencodeError::UnexpectedEof)?;
 
             if let Some(ContainerFrame {
+                token_idx: dict_token_idx,
                 kind:
                     ContainerKind::Dict {
                         expect_key,
                         prev_key,
+                        seen_keys,
                     },
-                ..
             }) = stack.last_mut()
             {
+                let dict_tok = *dict_token_idx;
                 if let Some((prev_start, prev_end)) = *prev_key {
                     let prev_slice = input
                         .get(prev_start..prev_end)
@@ -191,6 +195,14 @@ pub fn decode_prefix(
                             if mode == DecodeMode::StrictCanonical {
                                 return Err(BencodeError::UnsortedDictKeys);
                             }
+                            if seen_keys.is_none() {
+                                *seen_keys = Some(backfill_dict_keys(
+                                    input,
+                                    &tokens,
+                                    dict_tok,
+                                    curr_key_token_idx,
+                                ));
+                            }
                         }
                         Ordering::Equal => {
                             duplicate_keys = true;
@@ -200,6 +212,11 @@ pub fn decode_prefix(
                         }
                         Ordering::Greater => {}
                     }
+                }
+                if let Some(set) = seen_keys
+                    && !set.insert(curr_key)
+                {
+                    duplicate_keys = true;
                 }
                 *prev_key = Some(curr_key_span);
                 *expect_key = false;
@@ -255,6 +272,7 @@ pub fn decode_prefix(
                 ContainerKind::Dict {
                     expect_key: true,
                     prev_key: None,
+                    seen_keys: None,
                 }
             };
             stack.push(ContainerFrame {
@@ -320,6 +338,37 @@ pub fn decode_prefix(
     ))
 }
 
+fn backfill_dict_keys<'a>(
+    input: &'a [u8],
+    tokens: &[Token],
+    dict_token_idx: usize,
+    limit_token_idx: usize,
+) -> BTreeSet<&'a [u8]> {
+    let mut seen = BTreeSet::new();
+    let mut cursor = dict_token_idx.saturating_add(1);
+    while cursor < limit_token_idx {
+        let Some(key_tok) = tokens.get(cursor) else {
+            break;
+        };
+        if let TokenKind::Bytes {
+            data_start,
+            data_len,
+        } = key_tok.kind
+            && let Some(end) = data_start.checked_add(data_len)
+            && let Some(key_slice) = input.get(data_start..end)
+        {
+            seen.insert(key_slice);
+        }
+        let val_idx = cursor.saturating_add(1);
+        cursor = match tokens.get(val_idx).map(|t| t.kind) {
+            Some(TokenKind::List { end_token } | TokenKind::Dict { end_token }) => end_token,
+            Some(_) => val_idx.saturating_add(1),
+            None => break,
+        };
+    }
+    seen
+}
+
 fn ensure_token_capacity(tokens: &[Token], limits: DecodeLimits) -> Result<(), BencodeError> {
     if tokens.len() >= limits.max_tokens {
         return Err(BencodeError::TokenLimitExceeded {
@@ -329,7 +378,7 @@ fn ensure_token_capacity(tokens: &[Token], limits: DecodeLimits) -> Result<(), B
     Ok(())
 }
 
-fn mark_parent_value_done(stack: &mut [ContainerFrame]) {
+fn mark_parent_value_done(stack: &mut [ContainerFrame<'_>]) {
     if let Some(ContainerFrame {
         kind: ContainerKind::Dict { expect_key, .. },
         ..
@@ -340,7 +389,7 @@ fn mark_parent_value_done(stack: &mut [ContainerFrame]) {
 }
 
 fn close_container(
-    stack: &mut Vec<ContainerFrame>,
+    stack: &mut Vec<ContainerFrame<'_>>,
     tokens: &mut [Token],
     pos: usize,
 ) -> Result<usize, BencodeError> {
@@ -941,5 +990,41 @@ impl<'a, 'doc> Iterator for BencodeDictIter<'a, 'doc> {
                 idx: val_idx,
             },
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lenient_v1_detects_non_adjacent_duplicate_dict_keys() {
+        // Non-adjacent duplicate `"a"` after unsorted `"b"` inside nested and root dicts.
+        let raw = b"d1:ai1e1:cd1:xi10ee1:bi2e1:ai3ee";
+        let doc = match decode(raw, DecodeMode::LenientV1, DecodeLimits::default()) {
+            Ok(d) => d,
+            Err(e) => panic!("lenient decode failed: {e}"),
+        };
+        assert!(doc.has_unsorted_keys());
+        assert!(doc.has_duplicate_keys());
+        assert!(!doc.is_canonical());
+
+        // Non-adjacent duplicate `"b"` when first pair was already unsorted (`b`, `a`, `b`).
+        let raw2 = b"d1:bi1e1:ai2e1:bi3ee";
+        let doc2 = match decode(raw2, DecodeMode::LenientV1, DecodeLimits::default()) {
+            Ok(d) => d,
+            Err(e) => panic!("lenient decode failed: {e}"),
+        };
+        assert!(doc2.has_unsorted_keys());
+        assert!(doc2.has_duplicate_keys());
+
+        // Unsorted without duplicates must NOT falsely set duplicate_keys.
+        let raw3 = b"d1:bi1e1:ai2e1:ci3ee";
+        let doc3 = match decode(raw3, DecodeMode::LenientV1, DecodeLimits::default()) {
+            Ok(d) => d,
+            Err(e) => panic!("lenient decode failed: {e}"),
+        };
+        assert!(doc3.has_unsorted_keys());
+        assert!(!doc3.has_duplicate_keys());
     }
 }

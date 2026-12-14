@@ -41,6 +41,7 @@ pub use args::{
 };
 pub use config_types::{
     AppError, BootstrapTokens, DaemonConfig, DiskretedRole, compartment_policy_from_persisted,
+    compartment_policy_snapshot_overlay,
 };
 pub(crate) use config_types::{format_lifecycle_toml_section, format_updates_toml_section};
 pub use sandbox::{
@@ -151,9 +152,10 @@ impl DaemonInstance {
         };
         if cfg.prefer_persisted_network
             && let Some(ref net) = persisted_net
-            && let Some(policy) = compartment_policy_from_persisted(net)
         {
-            cfg.compartment_policy = policy;
+            if let Some(policy) = compartment_policy_from_persisted(net) {
+                cfg.compartment_policy = policy;
+            }
             if let Some(port) = net.listen_port {
                 cfg.listen_port = port;
             }
@@ -165,6 +167,17 @@ impl DaemonInstance {
             }
             if let Some(v) = net.enable_dht {
                 cfg.enable_dht = v;
+            }
+            if let Some(v) = net.vpn_nat_pmp_enabled {
+                cfg.vpn_nat_pmp_enabled = v;
+            }
+            if let Some(ref raw_gw) = net.vpn_nat_pmp_gateway {
+                let trimmed = raw_gw.trim();
+                if trimmed.is_empty() {
+                    cfg.vpn_nat_pmp_gateway = None;
+                } else if let Ok(ip) = trimmed.parse::<IpAddr>() {
+                    cfg.vpn_nat_pmp_gateway = Some(ip);
+                }
             }
         }
         if matches!(cfg.compartment_policy, CompartmentPolicy::Unconfigured) {
@@ -257,14 +270,23 @@ impl DaemonInstance {
         // Fail closed before anything reads or rewrites secrets with a wrong / changed vault key.
         verify_or_init_vault_canary(&*state).await?;
 
-        let logger = if let Some(ref log_path) = cfg.debug_log_path {
-            Some(crate::debug_log::DebugLogger::open(
-                log_path.clone(),
-                cfg.debug_log_stderr,
-            )?)
-        } else {
-            None
-        };
+        let persisted_debug_mode =
+            match state.load_meta(crate::debug_log::DEBUG_MODE_META_KEY).await {
+                Ok(Some(bytes)) => Some(bytes.as_slice() == b"1"),
+                _ => None,
+            };
+        let initial_debug_enabled =
+            cfg.debug_log_path.is_some() || persisted_debug_mode == Some(true);
+        let resolved_log_path = cfg
+            .debug_log_path
+            .clone()
+            .unwrap_or_else(|| cfg.data_dir.join("logs").join("diskrete-debug.log"));
+        let debug_controller = Arc::new(crate::debug_log::DebugLogController::new(
+            resolved_log_path,
+            cfg.debug_log_stderr,
+            initial_debug_enabled,
+            Some(Arc::clone(&state)),
+        )?);
 
         let persisted_net = match state.load_meta("network_settings").await {
             Ok(Some(bytes)) => {
@@ -287,6 +309,35 @@ impl DaemonInstance {
             Ok(Some(bytes)) => serde_json::from_slice::<bt_core::LifecycleConfig>(&bytes)
                 .ok()
                 .and_then(|c| c.validate_and_normalize().ok()),
+            _ => None,
+        };
+        #[derive(serde::Deserialize)]
+        struct PersistedRssConfig {
+            #[serde(default)]
+            feeds: Vec<bt_core::RssFeedConfig>,
+            #[serde(default)]
+            rules: Vec<bt_core::RssRule>,
+        }
+        let persisted_categories = match state.load_meta("automation_categories").await {
+            Ok(Some(bytes)) => serde_json::from_slice::<Vec<bt_core::CategoryConfig>>(&bytes).ok(),
+            _ => None,
+        };
+        let persisted_watch_folders = match state.load_meta("automation_watch_folders").await {
+            Ok(Some(bytes)) => serde_json::from_slice::<Vec<bt_core::WatchFolderRule>>(&bytes).ok(),
+            _ => None,
+        };
+        let persisted_rss = match state.load_meta("automation_rss").await {
+            Ok(Some(bytes)) => serde_json::from_slice::<PersistedRssConfig>(&bytes).ok(),
+            _ => None,
+        };
+        let persisted_hooks = match state.load_meta("automation_hooks").await {
+            Ok(Some(bytes)) => {
+                serde_json::from_slice::<Vec<bt_core::ExternalHookConfig>>(&bytes).ok()
+            }
+            _ => None,
+        };
+        let persisted_webhooks = match state.load_meta("automation_webhooks").await {
+            Ok(Some(bytes)) => serde_json::from_slice::<Vec<bt_core::WebhookConfig>>(&bytes).ok(),
             _ => None,
         };
         let persisted_updates = match state
@@ -362,25 +413,14 @@ impl DaemonInstance {
         session_opts.enable_utp = !unconfigured && cfg.enable_utp;
         session_opts.enable_dht = !unconfigured && cfg.enable_dht;
         session_opts.enable_dht_socket = !unconfigured && cfg.enable_dht;
-        session_opts.vpn_nat_pmp_enabled = if cfg.vpn_nat_pmp_enabled {
-            true
-        } else {
-            persisted_net
-                .as_ref()
-                .and_then(|n| n.vpn_nat_pmp_enabled)
-                .unwrap_or(false)
-        };
-        session_opts.gateway_ip = cfg.vpn_nat_pmp_gateway.or_else(|| {
-            persisted_net
-                .as_ref()
-                .and_then(|n| n.vpn_nat_pmp_gateway.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .and_then(|s| s.parse::<IpAddr>().ok())
-        });
-        session_opts.debug_log = logger
-            .as_ref()
-            .map(crate::debug_log::DebugLogger::as_core_hook);
+        let (vpn_nat_pmp_enabled, gateway_ip) =
+            resolve_vpn_nat_pmp_options(&cfg, persisted_net.as_ref());
+        session_opts.vpn_nat_pmp_enabled = vpn_nat_pmp_enabled;
+        session_opts.gateway_ip = gateway_ip;
+        if let Some(local_ip) = resolve_initial_local_client_ip(transport.as_ref()).await {
+            session_opts.local_client_ip = local_ip;
+        }
+        session_opts.debug_log = Some(debug_controller.as_core_hook());
 
         let (parser_worker, pw_warm_join, el_warm_join, wfp_probe_join) = if apply_engine_sandbox
             && cfg.role == DiskretedRole::Engine
@@ -414,6 +454,7 @@ impl DaemonInstance {
             Arc::clone(&state),
         )
         .await?;
+        debug_controller.attach_session(session.clone());
 
         let pw_status = if let Some(pw_join) = pw_warm_join {
             let pw_res = pw_join.await.map_err(|e| {
@@ -430,7 +471,8 @@ impl DaemonInstance {
             None
         };
 
-        let restored_meta = restore_persisted_torrents(&session, &*state, logger.as_ref()).await;
+        let restored_meta =
+            restore_persisted_torrents(&session, &*state, Some(debug_controller.as_ref())).await;
 
         if cfg.tls_cert_file.is_some() ^ cfg.tls_key_file.is_some() {
             return Err(AppError::InvalidArgs(
@@ -507,6 +549,10 @@ impl DaemonInstance {
             enable_qbt_compat: cfg.enable_qbt_compat,
             overlay_authorities: cfg.remote_authorities.clone(),
         };
+
+        let launch_network_snapshot = (!cfg.prefer_persisted_network)
+            .then(|| compartment_policy_snapshot_overlay(&cfg.compartment_policy))
+            .flatten();
 
         let local_ipc = cfg
             .local_ipc
@@ -610,11 +656,25 @@ impl DaemonInstance {
             },
             |runtime| {
                 runtime.set_webhook_dispatcher(dispatcher);
-                if !cfg.webhooks.is_empty() {
+                if let Some(webhooks) = persisted_webhooks {
+                    let _ = runtime.automation().set_webhooks(webhooks);
+                } else if !cfg.webhooks.is_empty() {
                     runtime
                         .automation()
                         .set_webhooks(cfg.webhooks.clone())
                         .map_err(ControlError::Automation)?;
+                }
+                if let Some(cats) = persisted_categories {
+                    let _ = runtime.automation().replace_categories(cats);
+                }
+                if let Some(watch_rules) = persisted_watch_folders {
+                    let _ = runtime.automation().set_watch_rules(watch_rules);
+                }
+                if let Some(rss) = persisted_rss {
+                    let _ = runtime.automation().set_rss_config(rss.feeds, rss.rules);
+                }
+                if let Some(hooks) = persisted_hooks {
+                    let _ = runtime.automation().set_hooks(hooks);
                 }
                 if let Some(policies) = persisted_tracker_policies {
                     let _ = runtime.automation().set_tracker_domain_policies(policies);
@@ -627,6 +687,9 @@ impl DaemonInstance {
 
                 if let Some(ref net) = persisted_net {
                     runtime.automation().update_network_settings(net.clone());
+                }
+                if let Some(launch_net) = launch_network_snapshot {
+                    runtime.automation().update_network_settings(launch_net);
                 }
                 if let Some(sched) = persisted_schedule {
                     runtime.automation().set_scheduler(sched);
@@ -647,12 +710,13 @@ impl DaemonInstance {
                 if let Ok(mut slot) = updater_slot_ref.lock() {
                     *slot = Some(updater);
                 }
-                if let Some(ref log) = logger {
-                    let log_clone = log.clone();
-                    runtime.set_diagnostics_log_tail(Some(Arc::new(move || {
-                        log_clone.read_redacted_tail(200, 64 * 1024)
-                    })));
-                }
+                let tail_ctrl = Arc::clone(&debug_controller);
+                runtime.set_diagnostics_log_tail(Some(Arc::new(move || {
+                    tail_ctrl.read_redacted_tail(200, 64 * 1024)
+                })));
+                runtime.set_debug_log_service(
+                    Arc::clone(&debug_controller) as Arc<dyn bt_api::DebugLogService>
+                );
                 for (tid, cat, tags, save_path) in restored_meta {
                     let _ = runtime
                         .automation()
@@ -725,6 +789,7 @@ impl DaemonInstance {
         {
             let refresh_runtime = Arc::clone(control.runtime());
             let mut refresh_shutdown = control.subscribe_shutdown();
+            let wfp_in_flight = Arc::new(std::sync::atomic::AtomicBool::new(false));
             Some(tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(Duration::from_secs(15));
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -739,8 +804,13 @@ impl DaemonInstance {
                             }
                         }
                         _ = ticker.tick() => {
-                            let status = probe_optional_wfp_helper_status().await;
-                            refresh_runtime.set_wfp_helper_sandbox_status(status);
+                            if let Some(status) = sandbox::probe_optional_wfp_helper_status_guarded(
+                                Some(&wfp_in_flight),
+                            )
+                            .await
+                            {
+                                refresh_runtime.set_wfp_helper_sandbox_status(status);
+                            }
                         }
                     }
                 }
@@ -760,6 +830,7 @@ impl DaemonInstance {
                 let mut ticker = tokio::time::interval(LIFECYCLE_TICK_INTERVAL);
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 ticker.tick().await;
+                let mut prev_queue_sched: Option<bt_core::QueueScheduleResult> = None;
                 loop {
                     tokio::select! {
                         biased;
@@ -769,19 +840,27 @@ impl DaemonInstance {
                             }
                         }
                         _ = ticker.tick() => {
-                            let mut engine = lc_runtime.lifecycle().lock().await;
-                            if !engine.config().enabled {
-                                continue;
-                            }
-                            let report = lc_session
-                                .evaluate_lifecycle(&mut engine, lc_runtime.automation(), &bt_core::OsDiskSpaceProbe)
-                                .await;
-                            drop(engine);
-                            if !report.paused_for_low_space.is_empty()
-                                || !report.resumed_from_low_space.is_empty()
-                                || !report.tagged_unregistered.is_empty()
-                                || !report.untagged_recovered.is_empty()
-                            {
+                            let queue_sched = lc_session.evaluate_queue_and_share_limits().await;
+                            let queue_changed = prev_queue_sched.as_ref() != Some(&queue_sched)
+                                || !queue_sched.share_limit_triggered.is_empty();
+                            prev_queue_sched = Some(queue_sched);
+
+                            let lifecycle_changed = {
+                                let mut engine = lc_runtime.lifecycle().lock().await;
+                                if engine.config().enabled {
+                                    let report = lc_session
+                                        .evaluate_lifecycle(&mut engine, lc_runtime.automation(), &bt_core::OsDiskSpaceProbe)
+                                        .await;
+                                    !report.paused_for_low_space.is_empty()
+                                        || !report.resumed_from_low_space.is_empty()
+                                        || !report.tagged_unregistered.is_empty()
+                                        || !report.untagged_recovered.is_empty()
+                                } else {
+                                    false
+                                }
+                            };
+
+                            if queue_changed || lifecycle_changed {
                                 let _ = lc_runtime.snapshots.refresh_from_session(&lc_session).await;
                             }
                         }
@@ -793,7 +872,7 @@ impl DaemonInstance {
         // here instead of leaving them in a counter nobody reads.
         let motw_join = motw_source.map(|source| {
             let mut motw_shutdown = control.subscribe_shutdown();
-            let motw_log = logger.clone();
+            let motw_log = Arc::clone(&debug_controller);
             tokio::spawn(async move {
                 let mut reported_failed = 0_u64;
                 loop {
@@ -809,69 +888,70 @@ impl DaemonInstance {
                     let stats = source();
                     if let Some(warning) = motw_failure_warning(reported_failed, &stats) {
                         eprintln!("diskreted WARNING: {warning}");
-                        if let Some(log) = motw_log.as_ref() {
-                            log.log("motw", &warning);
-                        }
+                        motw_log.log("motw", &warning);
                     }
                     reported_failed = stats.failed;
                 }
             })
         });
-        let heartbeat_join = logger.map(|log| {
-            log.log(
-                "daemon",
-                &format!(
-                    "started lan={:?} policy={:?}",
-                    control.lan_listen_addr(),
-                    cfg.compartment_policy,
-                ),
-            );
-            let hb_session = session.clone();
-            let mut hb_shutdown = control.subscribe_shutdown();
-            tokio::spawn(async move {
-                let mut next_wait = Duration::from_secs(5);
-                loop {
-                    tokio::select! {
-                        biased;
-                        res = hb_shutdown.changed() => {
-                            if res.is_err() || *hb_shutdown.borrow() {
-                                break;
-                            }
+        debug_controller.log(
+            "daemon",
+            &format!(
+                "started lan={:?} policy={:?}",
+                control.lan_listen_addr(),
+                cfg.compartment_policy,
+            ),
+        );
+        let hb_log = Arc::clone(&debug_controller);
+        let hb_session = session.clone();
+        let mut hb_shutdown = control.subscribe_shutdown();
+        let heartbeat_join = Some(tokio::spawn(async move {
+            let mut next_wait = Duration::from_secs(5);
+            loop {
+                tokio::select! {
+                    biased;
+                    res = hb_shutdown.changed() => {
+                        if res.is_err() || *hb_shutdown.borrow() {
+                            break;
                         }
-                        () = tokio::time::sleep(next_wait) => {
-                            let snaps = hb_session.list_torrents().await;
-                            if snaps.is_empty() {
-                                log.log("heartbeat", "torrents=0");
-                                next_wait = Duration::from_secs(30);
-                            } else {
-                                next_wait = Duration::from_secs(5);
-                                for s in &snaps {
-                                    log.log(
-                                        "heartbeat",
-                                        &format!(
-                                            "id={} have={}/{} down={} up={} left={} peers={}/{}/{} paused={} meta={} priv={} finished={}",
-                                            s.id.0,
-                                            s.num_have,
-                                            s.num_pieces,
-                                            s.downloaded_delta,
-                                            s.uploaded_delta,
-                                            s.left_bytes,
-                                            s.connected_peers,
-                                            s.known_peers,
-                                            s.banned_peers,
-                                            s.paused,
-                                            s.metadata_known,
-                                            s.is_private,
-                                            s.is_finished,
-                                        ),
-                                    );
-                                }
+                    }
+                    () = tokio::time::sleep(next_wait) => {
+                        if !hb_log.is_enabled() {
+                            next_wait = Duration::from_secs(5);
+                            continue;
+                        }
+                        let snaps = hb_session.list_torrents().await;
+                        if snaps.is_empty() {
+                            hb_log.log("heartbeat", "torrents=0");
+                            next_wait = Duration::from_secs(30);
+                        } else {
+                            next_wait = Duration::from_secs(5);
+                            for s in &snaps {
+                                hb_log.log(
+                                    "heartbeat",
+                                    &format!(
+                                        "id={} have={}/{} down={} up={} left={} peers={}/{}/{} paused={} meta={} priv={} finished={}",
+                                        s.id.0,
+                                        s.num_have,
+                                        s.num_pieces,
+                                        s.downloaded_delta,
+                                        s.uploaded_delta,
+                                        s.left_bytes,
+                                        s.connected_peers,
+                                        s.known_peers,
+                                        s.banned_peers,
+                                        s.paused,
+                                        s.metadata_known,
+                                        s.is_private,
+                                        s.is_finished,
+                                    ),
+                                );
                             }
                         }
                     }
                 }
-            })
-        });
+            }
+        }));
         Ok(Self {
             lock,
             lock_path,
@@ -1033,11 +1113,162 @@ impl DaemonInstance {
     }
 }
 
+/// Resolves the active compartment's initial local IPv4 address for NAT-PMP/PCP
+/// without opening proxy connections when `Proxy` mode is active.
+pub(crate) async fn resolve_initial_local_client_ip(
+    transport: &dyn NetTransport,
+) -> Option<IpAddr> {
+    match transport.policy() {
+        CompartmentPolicy::Unconfigured | CompartmentPolicy::I2pSam { .. } => return None,
+        CompartmentPolicy::VpnInterface { .. } | CompartmentPolicy::Clearnet { .. } => {
+            if let Ok(sock) = transport.bind_udp(0).await
+                && let Ok(local) = sock.local_addr()
+                && let IpAddr::V4(v4) = local.ip()
+                && !v4.is_unspecified()
+                && !v4.is_loopback()
+            {
+                return Some(IpAddr::V4(v4));
+            }
+        }
+        CompartmentPolicy::Proxy { .. } => {}
+    }
+
+    if let CompartmentPolicy::VpnInterface { if_name, .. }
+    | CompartmentPolicy::Proxy {
+        bind_interface: Some(if_name),
+        ..
+    } = transport.policy()
+    {
+        let name = if_name.clone();
+        if let Ok(Ok(Some(iface))) =
+            tokio::task::spawn_blocking(move || bt_sys::find_network_interface(&name)).await
+            && let Some(v4) = iface
+                .ipv4_addrs
+                .iter()
+                .copied()
+                .find(|ip| !ip.is_unspecified() && !ip.is_loopback())
+        {
+            return Some(IpAddr::V4(v4));
+        }
+    }
+
+    None
+}
+
+fn resolve_vpn_nat_pmp_options(
+    cfg: &DaemonConfig,
+    persisted_net: Option<&bt_core::NetworkSettingsSnapshot>,
+) -> (bool, Option<IpAddr>) {
+    if cfg.prefer_persisted_network {
+        let enabled = persisted_net
+            .and_then(|n| n.vpn_nat_pmp_enabled)
+            .unwrap_or(cfg.vpn_nat_pmp_enabled);
+        let gw = match persisted_net.and_then(|n| n.vpn_nat_pmp_gateway.as_deref()) {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    trimmed.parse::<IpAddr>().ok().or(cfg.vpn_nat_pmp_gateway)
+                }
+            }
+            None => cfg.vpn_nat_pmp_gateway,
+        };
+        (enabled, gw)
+    } else {
+        let enabled = if cfg.vpn_nat_pmp_enabled {
+            true
+        } else {
+            persisted_net
+                .and_then(|n| n.vpn_nat_pmp_enabled)
+                .unwrap_or(false)
+        };
+        let gw = cfg.vpn_nat_pmp_gateway.or_else(|| {
+            persisted_net
+                .and_then(|n| n.vpn_nat_pmp_gateway.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|s| s.parse::<IpAddr>().ok())
+        });
+        (enabled, gw)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::net::{IpAddr, Ipv4Addr};
     use std::path::Path;
 
-    use super::{role_sandbox_status_from_wfp_json, role_sandbox_status_from_wfp_json_for_exe};
+    use bt_net::{CompartmentPolicy, DnsPolicy, SimNetHarness, StrictTlsConfig};
+
+    use super::{
+        DaemonConfig, resolve_initial_local_client_ip, resolve_vpn_nat_pmp_options,
+        role_sandbox_status_from_wfp_json, role_sandbox_status_from_wfp_json_for_exe,
+    };
+
+    #[test]
+    fn resolve_vpn_nat_pmp_options_honors_persisted_disable_and_cleared_gateway_on_respawn() {
+        let cli_gw = IpAddr::V4(Ipv4Addr::new(10, 64, 0, 1));
+        let persisted_gw = IpAddr::V4(Ipv4Addr::new(10, 8, 0, 1));
+        let mut cfg = DaemonConfig {
+            vpn_nat_pmp_enabled: true,
+            vpn_nat_pmp_gateway: Some(cli_gw),
+            prefer_persisted_network: true,
+            ..DaemonConfig::default()
+        };
+        let persisted_cleared = bt_core::NetworkSettingsSnapshot {
+            vpn_nat_pmp_enabled: Some(false),
+            vpn_nat_pmp_gateway: Some(String::new()),
+            ..bt_core::NetworkSettingsSnapshot::default()
+        };
+        assert_eq!(
+            resolve_vpn_nat_pmp_options(&cfg, Some(&persisted_cleared)),
+            (false, None)
+        );
+
+        let persisted_override = bt_core::NetworkSettingsSnapshot {
+            vpn_nat_pmp_enabled: Some(true),
+            vpn_nat_pmp_gateway: Some("10.8.0.1".to_owned()),
+            ..bt_core::NetworkSettingsSnapshot::default()
+        };
+        assert_eq!(
+            resolve_vpn_nat_pmp_options(&cfg, Some(&persisted_override)),
+            (true, Some(persisted_gw))
+        );
+
+        cfg.prefer_persisted_network = false;
+        assert_eq!(
+            resolve_vpn_nat_pmp_options(&cfg, Some(&persisted_cleared)),
+            (true, Some(cli_gw))
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_initial_local_client_ip_reads_bound_compartment_ipv4() {
+        let harness = SimNetHarness::new(0x1234_5678);
+        let vpn_ip = IpAddr::V4(Ipv4Addr::new(10, 2, 0, 17));
+        harness.add_interface("wg0", vec![vpn_ip]);
+        let tls = StrictTlsConfig::with_custom_roots(std::iter::empty())
+            .unwrap_or_else(|e| panic!("empty tls failed: {e}"));
+        let vpn_transport = harness.transport(
+            CompartmentPolicy::VpnInterface {
+                if_name: "wg0".to_owned(),
+                address_family: bt_net::AddressFamilyPolicy::Ipv4Only,
+                strict_kill_switch: true,
+                suppress_v6_if_v4_only: true,
+                dns_policy: DnsPolicy::InterfaceDnsOnly,
+            },
+            "wg0",
+            tls.clone(),
+        );
+        assert_eq!(
+            resolve_initial_local_client_ip(&vpn_transport).await,
+            Some(vpn_ip)
+        );
+
+        let unconfigured = harness.transport(CompartmentPolicy::Unconfigured, "wg0", tls);
+        assert_eq!(resolve_initial_local_client_ip(&unconfigured).await, None);
+    }
 
     #[test]
     fn parses_wfp_helper_status_tiers_accurately() {

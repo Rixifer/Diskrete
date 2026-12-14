@@ -62,6 +62,7 @@ export interface TorrentView {
   mse_fallback_peers?: number;
   blocked_internal_peers?: number;
   awaiting_file_selection?: boolean;
+  paused_for_exit_change?: boolean;
   quarantine_reason?: string | null;
   has_unregistered_tracker?: boolean;
   primary_tracker_domain?: string | null;
@@ -95,6 +96,7 @@ export interface TorrentPatch {
   mse_fallback_peers?: number;
   blocked_internal_peers?: number;
   awaiting_file_selection?: boolean;
+  paused_for_exit_change?: boolean;
   quarantine_reason?: string | null;
   quarantine_cleared?: boolean;
   has_unregistered_tracker?: boolean;
@@ -343,7 +345,18 @@ export interface DiagnosticsBundle {
   sandbox_tiers?: SandboxDiagnosticsView | null;
   stats: ServerStatsView;
   bandwidth_schedule: DiagnosticsScheduleSummary;
+  debug_mode_enabled?: boolean;
   recent_log_lines: string[];
+  redaction_notice: string;
+}
+
+export interface DebugLogStatusResponse {
+  enabled: boolean;
+  log_path: string;
+  log_dir: string;
+  file_size_bytes: number;
+  max_bytes: number;
+  lines: string[];
   redaction_notice: string;
 }
 

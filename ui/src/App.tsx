@@ -4,6 +4,7 @@ import { BrandWordmark, useBrandAnimationLatch } from "./components/BrandLogo";
 import { ClusterDeleteModal, formatClusterDeleteToast, isLinkedClusterConflict, type ClusterDeleteTarget } from "./components/ClusterDeleteModal";
 import { CommandPalette, type CommandPaletteAction } from "./components/CommandPalette";
 import { CreateTorrentModal } from "./components/CreateTorrentModal";
+import { DebugLogsModal } from "./components/DebugLogsModal";
 import { FirstRunWizard } from "./components/FirstRunWizard";
 import { InspectorPanel } from "./components/InspectorPanel";
 import { LeakSelfTestModal } from "./components/LeakSelfTestModal";
@@ -212,6 +213,8 @@ export const App: React.FC<AppProps> = ({
   });
   const [leakModalOpen, setLeakModalOpen] = useState(false);
   const [lastLeakReport, setLastLeakReport] = useState<LeakSelfTestReport | null>(null);
+  const [debugLogsOpen, setDebugLogsOpen] = useState(false);
+  const [debugModeEnabled, setDebugModeEnabled] = useState(false);
   const [pairingModalOpen, setPairingModalOpen] = useState(false);
   const [createModalOpen, setCreateModalOpen] = useState(false);
   const [trackerModalOpen, setTrackerModalOpen] = useState(false);
@@ -415,6 +418,7 @@ export const App: React.FC<AppProps> = ({
       setPrivacyHealthStale(false);
       setAdminNetworkHydrated(false);
       setUpdateSnapshot(null);
+      setDebugModeEnabled(false);
       scheduleHydratedRef.current = false;
     }
   }, [sessionCtx.authenticated]);
@@ -424,16 +428,26 @@ export const App: React.FC<AppProps> = ({
   useEffect(() => {
     if (!sessionCtx.authenticated || privacyHealthPollMs <= 0) return;
     let cancelled = false;
+    let inFlight = false;
+    let requestSeq = 0;
     const timer = window.setInterval(() => {
+      if (inFlight) return;
+      inFlight = true;
+      const seq = ++requestSeq;
       transport
         .getStatus()
         .then((resp) => {
-          if (cancelled) return;
+          if (cancelled || seq !== requestSeq) return;
           setStatusInfo(resp);
           setPrivacyHealthStale(false);
         })
         .catch(() => {
-          if (!cancelled) setPrivacyHealthStale(true);
+          if (!cancelled && seq === requestSeq) {
+            setPrivacyHealthStale(true);
+          }
+        })
+        .finally(() => {
+          inFlight = false;
         });
     }, privacyHealthPollMs);
     return () => {
@@ -497,8 +511,25 @@ export const App: React.FC<AppProps> = ({
     capabilities.canManageUpdates,
     transport,
     autoCheckUpdatesEnabled,
-    wsState,
   ]);
+
+  useEffect(() => {
+    if (!sessionCtx.authenticated || !capabilities.canManageAdminSettings || !transport.getDebugLogs) {
+      return;
+    }
+    let cancelled = false;
+    void transport
+      .getDebugLogs(1)
+      .then((snap) => {
+        if (!cancelled) {
+          setDebugModeEnabled(Boolean(snap.enabled));
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [sessionCtx.authenticated, capabilities.canManageAdminSettings, transport]);
 
   const needsStatusHydration = statusInfo === null;
   const needsAdminNetworkHydration =
@@ -929,7 +960,13 @@ export const App: React.FC<AppProps> = ({
           void syncAfterRespawn();
         }
       } else {
+        if (result.nextState) {
+          setSettingsStore(result.nextState);
+        }
         setSettingsErrors(result.errors);
+        if (result.respawnRequired) {
+          void syncAfterRespawn();
+        }
       }
     } catch (err) {
       setSettingsErrors([
@@ -1166,13 +1203,18 @@ export const App: React.FC<AppProps> = ({
         );
       } catch (err) {
         setActionError(err instanceof Error ? err.message : "Failed to update speed schedule");
+        throw err;
       }
     },
     [transport, showToast],
   );
 
   const handleToggleAltSpeed = useCallback(async () => {
-    await handleSaveSchedule({ toggle_manual_override: true });
+    try {
+      await handleSaveSchedule({ toggle_manual_override: true });
+    } catch {
+      // Error surfaced via actionError.
+    }
   }, [handleSaveSchedule]);
 
   const handleBulkPauseOrResume = useCallback(
@@ -1351,7 +1393,7 @@ export const App: React.FC<AppProps> = ({
             void handleSaveSchedule({
               manual_override: false,
               normal_limits: { download_kib_s: 0, upload_kib_s: 0 },
-            }),
+            }).catch(() => undefined),
         },
         {
           id: "speed-balanced",
@@ -1362,7 +1404,7 @@ export const App: React.FC<AppProps> = ({
             void handleSaveSchedule({
               manual_override: false,
               normal_limits: { download_kib_s: 5120, upload_kib_s: 1024 },
-            }),
+            }).catch(() => undefined),
         },
       );
     }
@@ -1373,6 +1415,16 @@ export const App: React.FC<AppProps> = ({
         description: "Verify live VPN/proxy compartment, DNS, and sandbox confinement",
         group: "Privacy & Diagnostics",
         onSelect: () => setLeakModalOpen(true),
+      });
+    }
+    if (capabilities.canManageAdminSettings && transport.getDebugLogs) {
+      list.push({
+        id: "debug-logs",
+        label: "Debug Mode & Live Logs",
+        description: "Toggle live redacted engine transfer trace and inspect recent logs",
+        keywords: "debug log trace peer tracker transfer throughput",
+        group: "Privacy & Diagnostics",
+        onSelect: () => setDebugLogsOpen(true),
       });
     }
     if (capabilities.canManageAdminSettings && transport.getDiagnostics) {
@@ -1752,7 +1804,7 @@ export const App: React.FC<AppProps> = ({
                   type="button"
                   className="topbar-action-pill topbar-live-speed-pill tabular-nums"
                   onClick={() => setActiveView("torrents")}
-                  title="Active transfers — return to Downloads"
+                  title="Active transfers: return to Downloads"
                 >
                   {totalDownloadRateBps > 0
                     ? `↓ ${formatSpeed(totalDownloadRateBps)}`
@@ -1768,7 +1820,7 @@ export const App: React.FC<AppProps> = ({
                     className="topbar-action-pill is-alt-active"
                     onClick={() => void handleToggleAltSpeed()}
                     data-testid="topbar-alt-speed-btn"
-                    title="Alt-Speed limits active — click to disable"
+                    title="Alt-Speed limits active: click to disable"
                   >
                     Alt-Speed On
                   </button>
@@ -2059,6 +2111,12 @@ export const App: React.FC<AppProps> = ({
                     onApply={handleApplySettings}
                     onOpenPhonePairing={() => setPairingModalOpen(true)}
                     onOpenLeakSelfTest={() => setLeakModalOpen(true)}
+                    onOpenDebugLogs={
+                      capabilities.canManageAdminSettings && transport.getDebugLogs
+                        ? () => setDebugLogsOpen(true)
+                        : undefined
+                    }
+                    debugModeEnabled={debugModeEnabled}
                     onOpenMigration={
                       capabilities.canAddTorrent &&
                       capabilities.canManageAdminSettings &&
@@ -2368,6 +2426,12 @@ export const App: React.FC<AppProps> = ({
                   onApply={handleApplySettings}
                   onOpenPhonePairing={() => setPairingModalOpen(true)}
                   onOpenLeakSelfTest={() => setLeakModalOpen(true)}
+                  onOpenDebugLogs={
+                    capabilities.canManageAdminSettings && transport.getDebugLogs
+                      ? () => setDebugLogsOpen(true)
+                      : undefined
+                  }
+                  debugModeEnabled={debugModeEnabled}
                   onOpenMigration={
                     capabilities.canAddTorrent &&
                     capabilities.canManageAdminSettings &&
@@ -2457,6 +2521,16 @@ export const App: React.FC<AppProps> = ({
         probeOverride={leakProbeOverride}
         onReportComplete={setLastLeakReport}
         onClose={() => setLeakModalOpen(false)}
+      />
+
+      <DebugLogsModal
+        open={debugLogsOpen}
+        transport={transport}
+        initialEnabled={debugModeEnabled}
+        onEnabledChange={setDebugModeEnabled}
+        onExportDiagnostics={capabilities.canManageAdminSettings ? handleExportDiagnostics : undefined}
+        onNotify={showToast}
+        onClose={() => setDebugLogsOpen(false)}
       />
 
       <PhonePairingModal

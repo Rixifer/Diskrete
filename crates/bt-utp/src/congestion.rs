@@ -267,11 +267,12 @@ impl CongestionController {
 
     /// Updates MSS after PLPMTUD discovers a larger path MTU without collapsing or corrupting `cwnd`.
     pub fn set_mss(&mut self, new_mss: u32) {
-        let safe_mss = new_mss.max(64);
+        let ceiling = self.max_cwnd_bytes.max(64);
+        let safe_mss = new_mss.max(64).min(ceiling);
         self.mss = safe_mss;
         self.cwnd_bytes = self
             .cwnd_bytes
-            .clamp(f64::from(safe_mss), f64::from(self.max_cwnd_bytes));
+            .clamp(f64::from(safe_mss), f64::from(ceiling));
     }
 
     /// Returns the active congestion window in bytes (always `>= 1 * MSS`).
@@ -300,6 +301,24 @@ impl CongestionController {
     #[must_use]
     pub const fn current_delay_us(&self) -> u32 {
         self.last_queuing_delay_us
+    }
+
+    /// Returns CUBIC `W_max` in bytes.
+    #[must_use]
+    pub const fn cubic_w_max_bytes(&self) -> f64 {
+        self.cubic_w_max_bytes
+    }
+
+    /// Returns CUBIC `W_last_max` in bytes.
+    #[must_use]
+    pub const fn cubic_w_last_max_bytes(&self) -> f64 {
+        self.cubic_w_last_max_bytes
+    }
+
+    /// Returns CUBIC `K` inflection time in seconds.
+    #[must_use]
+    pub const fn cubic_k(&self) -> f64 {
+        self.cubic_k
     }
 
     /// Records an incoming delay sample (`timestamp_diff_us`) and updates `cwnd` on ACK.
@@ -470,8 +489,40 @@ impl CongestionController {
         self.rto_timeouts = self.rto_timeouts.saturating_add(1);
         self.last_loss_us = Some(now_us);
         let mss_f = f64::from(self.mss);
-        self.ssthresh_bytes = (self.cwnd_bytes * 0.5).max(2.0 * mss_f);
+        let ssthresh = (self.cwnd_bytes * 0.5).max(2.0 * mss_f);
+        if self.algorithm == CongestionAlgorithm::Cubic {
+            let mut w_max = self.cwnd_bytes;
+            if w_max < self.cubic_w_last_max_bytes {
+                self.cubic_w_last_max_bytes = w_max;
+                w_max *= 0.85;
+            } else {
+                self.cubic_w_last_max_bytes = w_max;
+            }
+            self.cubic_w_max_bytes = w_max.max(2.0 * mss_f);
+            let c_cubic = 0.4_f64;
+            let w_max_segs = self.cubic_w_max_bytes / mss_f;
+            let ssthresh_segs = ssthresh / mss_f;
+            self.cubic_k = ((w_max_segs - ssthresh_segs).max(0.0) / c_cubic).cbrt();
+        }
+        self.ssthresh_bytes = ssthresh;
         self.cwnd_bytes = mss_f;
         self.cubic_epoch_start_us = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_mss_above_max_cwnd_bytes_does_not_panic_and_respects_ceiling() {
+        let mut cc = CongestionController::new(CongestionAlgorithm::Ledbat, 500, 1_024);
+        cc.set_mss(1_500);
+        assert_eq!(cc.cwnd_bytes(), 1_024);
+        assert!(cc.cwnd_bytes() <= 1_024);
+
+        let mut cc_tiny = CongestionController::new(CongestionAlgorithm::Cubic, 64, 64);
+        cc_tiny.set_mss(1_400);
+        assert_eq!(cc_tiny.cwnd_bytes(), 64);
     }
 }

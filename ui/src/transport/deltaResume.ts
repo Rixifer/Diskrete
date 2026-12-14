@@ -64,6 +64,16 @@ export function advanceDeltaResume(prev: DeltaResumeState, packet: DeltaSyncPack
   const total = chunkField(packet.chunk_total, 1);
   const index = chunkField(packet.chunk_index, 0);
 
+  if (index < 0) {
+    if (prev.series === null && prev.needsFullUpdate) {
+      return { state: prev, accept: false };
+    }
+    return {
+      state: { committedRid: prev.committedRid, series: null, needsFullUpdate: true },
+      accept: false,
+    };
+  }
+
   if (total <= 1) {
     // Unchunked: complete on its own. It only repairs a previously broken list if it replaces
     // that list wholesale.
@@ -79,7 +89,7 @@ export function advanceDeltaResume(prev: DeltaResumeState, packet: DeltaSyncPack
     return { state: { committedRid, series: null, needsFullUpdate }, accept: true };
   }
 
-  if (index <= 0) {
+  if (index === 0) {
     return {
       state: {
         committedRid: prev.committedRid,

@@ -148,6 +148,25 @@ pub struct ClusterRelocateReport {
     pub bytes_copied: u64,
 }
 
+/// Structured detail identifying committed destination files vs. source files whose post-commit
+/// unlink failed during [`relocate_cluster_files`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartialUnlinkFailure {
+    pub committed_destinations: Vec<String>,
+    pub failed_source_unlinks: Vec<(String, String)>,
+}
+
+impl PartialUnlinkFailure {
+    /// Formats a structured diagnostic message listing committed destinations and failed unlinks.
+    #[must_use]
+    pub fn format_message(&self) -> String {
+        format!(
+            "post-commit source unlink failed; committed_destinations={:?}; failed_source_unlinks={:?}",
+            self.committed_destinations, self.failed_source_unlinks
+        )
+    }
+}
+
 /// Queries the local file identity of a regular file strictly confined inside `root`.
 pub fn query_file_identity(root: &Path, rel_path: &str) -> Result<FileIdentity, DiskError> {
     let segments = validate_relative_path(rel_path)?;
@@ -971,22 +990,50 @@ pub(crate) fn relocate_cluster_files_with_hook(
     }
 
     let mut seen_unlinks = BTreeSet::new();
-    let mut first_unlink_err: Option<DiskError> = None;
+    let mut failed_unlinks: Vec<(String, String)> = Vec::new();
+    let mut first_unlink_kind: Option<ErrorKind> = None;
     for (src_root, src_rel) in sources_to_unlink {
         if !seen_unlinks.insert(rel_key(&src_root, &src_rel)) {
             continue;
         }
-        if let Err(err) = remove_confined_file(&src_root, &src_rel)
-            && first_unlink_err.is_none()
-        {
-            first_unlink_err = Some(err);
+        if let Err(err) = remove_confined_file(&src_root, &src_rel) {
+            if first_unlink_kind.is_none() {
+                first_unlink_kind = Some(match &err {
+                    DiskError::Io { kind, .. } if *kind != ErrorKind::AlreadyExists => *kind,
+                    DiskError::PathConfinementViolation(_) => ErrorKind::PermissionDenied,
+                    DiskError::MissingFiles(_) => ErrorKind::NotFound,
+                    _ => ErrorKind::Other,
+                });
+            }
+            let src_display = src_root.join(&src_rel).display().to_string();
+            failed_unlinks.push((src_display, err.to_string()));
         }
         if options.prune_empty_src_dirs {
             prune_empty_parent_dirs(&src_root, &src_rel);
         }
     }
-    if let Some(err) = first_unlink_err {
-        return Err(err);
+    if !failed_unlinks.is_empty() {
+        let mut committed_destinations = Vec::with_capacity(rollback_actions.len());
+        for action in &rollback_actions {
+            match action {
+                RollbackAction::RemoveCreated { root, rel } => {
+                    committed_destinations.push(root.join(rel).display().to_string());
+                }
+                RollbackAction::RenameBack {
+                    dst_root, dst_rel, ..
+                } => {
+                    committed_destinations.push(dst_root.join(dst_rel).display().to_string());
+                }
+            }
+        }
+        let detail = PartialUnlinkFailure {
+            committed_destinations,
+            failed_source_unlinks: failed_unlinks,
+        };
+        return Err(DiskError::Io {
+            kind: first_unlink_kind.unwrap_or(ErrorKind::Other),
+            message: detail.format_message(),
+        });
     }
 
     Ok(report)
@@ -1107,5 +1154,75 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&base);
         }
+    }
+
+    #[test]
+    fn cross_volume_unlink_failure_reports_committed_destinations_and_failed_unlinks() {
+        let base = scratch_dir("partial-unlink");
+        let approved = base.join("approved");
+        let src_dir = approved.join("src");
+        let dst_dir = approved.join("dst");
+        std::fs::create_dir_all(&src_dir).unwrap_or_else(|e| panic!("mkdir src: {e}"));
+        std::fs::write(src_dir.join("movie.bin"), b"committed-payload")
+            .unwrap_or_else(|e| panic!("write src: {e}"));
+
+        let entries = vec![ClusterRelocateEntry {
+            src_root: src_dir.clone(),
+            src_rel_path: "movie.bin".to_owned(),
+            dst_root: dst_dir.clone(),
+            dst_rel_path: "movie.bin".to_owned(),
+        }];
+
+        let err = relocate_cluster_files_with_hook(
+            std::slice::from_ref(&approved),
+            &entries,
+            ClusterRelocateOptions {
+                sparse: true,
+                force_cross_volume_copy: true,
+                prune_empty_src_dirs: true,
+            },
+            |_| {
+                // Replace the source file with a directory after the destination copy is committed
+                // so post-commit `remove_confined_file` fails deterministically on all OSes.
+                let src_file = src_dir.join("movie.bin");
+                std::fs::remove_file(&src_file)
+                    .unwrap_or_else(|e| panic!("remove src for hook: {e}"));
+                std::fs::create_dir(&src_file)
+                    .unwrap_or_else(|e| panic!("mkdir blocking src: {e}"));
+                Ok(())
+            },
+        )
+        .err()
+        .unwrap_or_else(|| panic!("post-commit unlink failure must return Err"));
+
+        match err {
+            DiskError::Io { kind, message } => {
+                assert_ne!(kind, ErrorKind::AlreadyExists);
+                assert!(
+                    message.contains("committed_destinations="),
+                    "missing committed_destinations in error: {message}"
+                );
+                assert!(
+                    message.contains("failed_source_unlinks="),
+                    "missing failed_source_unlinks in error: {message}"
+                );
+                assert!(
+                    message.contains("dst") && message.contains("movie.bin"),
+                    "committed destination path missing from error: {message}"
+                );
+                assert!(
+                    message.contains("src"),
+                    "failed source path missing from error: {message}"
+                );
+            }
+            other => panic!("expected DiskError::Io with structured detail, got {other:?}"),
+        }
+
+        // Committed destination file must remain intact.
+        assert_eq!(
+            std::fs::read(dst_dir.join("movie.bin")).ok().as_deref(),
+            Some(b"committed-payload".as_slice())
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

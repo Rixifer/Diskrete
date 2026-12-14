@@ -8,14 +8,16 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use bt_bencode::{BencodeRef, DecodeLimits, DecodeMode, decode};
-use bt_metainfo::{TorrentMetainfo, parse_torrent};
+use bt_metainfo::TorrentMetainfo;
 use bt_state::{CompactBitfield, sanitize_resume_remap_path, sanitize_resume_save_path};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::automation::{MAX_TAGS_PER_TORRENT, sanitize_category_name, sanitize_tag};
+use crate::parser_worker::{InProcessParser, ParserBackend};
 
 /// Maximum number of resume entries scanned per migration request.
 pub const MAX_IMPORT_ENTRIES: usize = 25_000;
@@ -421,6 +423,7 @@ fn looks_like_windows_path(s: &str) -> bool {
         && bytes.first().is_some_and(u8::is_ascii_alphabetic)
         && bytes.get(1) == Some(&b':'))
         || s.starts_with("\\\\")
+        || s.starts_with("//")
 }
 
 fn match_prefix_boundary<'a>(path: &'a str, prefix: &str, ci: bool) -> Option<&'a str> {
@@ -1079,6 +1082,53 @@ pub fn scan_client_directory(
     existing_hashes: &HashSet<String>,
     opts: &MigrationScanOptions,
 ) -> Result<PreparedMigrationPlan, MigrationError> {
+    scan_client_directory_with_parser(source_dir, existing_hashes, opts, &InProcessParser, false)
+}
+
+/// Async variant of [`scan_client_directory`] that offloads blocking directory enumeration,
+/// `canonicalize()`, and file I/O onto `tokio::task::spawn_blocking`, parses `.torrent` metadata
+/// through `parser`, and omits buffering raw `.torrent` payloads when `preview_only` is `true`.
+pub async fn scan_client_directory_async(
+    source_dir: PathBuf,
+    existing_hashes: HashSet<String>,
+    opts: MigrationScanOptions,
+    parser: Arc<dyn ParserBackend>,
+    preview_only: bool,
+) -> Result<PreparedMigrationPlan, MigrationError> {
+    tokio::task::spawn_blocking(move || {
+        scan_client_directory_with_parser(
+            &source_dir,
+            &existing_hashes,
+            &opts,
+            parser.as_ref(),
+            preview_only,
+        )
+    })
+    .await
+    .map_err(|e| MigrationError::Io(format!("migration scan task panicked: {e}")))?
+}
+
+/// Preview-only async scan returning only [`MigrationPlanSummary`] without buffering up to 25,000
+/// `.torrent` byte buffers in RAM (`M2`).
+pub async fn preview_client_directory(
+    source_dir: PathBuf,
+    existing_hashes: HashSet<String>,
+    opts: MigrationScanOptions,
+    parser: Arc<dyn ParserBackend>,
+) -> Result<MigrationPlanSummary, MigrationError> {
+    let plan = scan_client_directory_async(source_dir, existing_hashes, opts, parser, true).await?;
+    Ok(plan.summary)
+}
+
+/// Scans `source_dir` in strict read-only mode using `parser`, optionally omitting
+/// `raw_torrent_bytes` in preview-only mode (and always omitting them for skipped/duplicate items).
+pub fn scan_client_directory_with_parser(
+    source_dir: &Path,
+    existing_hashes: &HashSet<String>,
+    opts: &MigrationScanOptions,
+    parser: &dyn ParserBackend,
+    preview_only: bool,
+) -> Result<PreparedMigrationPlan, MigrationError> {
     let detected = detect_migration_source(source_dir, opts.source_kind)?;
     let normalized_existing: HashSet<String> = existing_hashes
         .iter()
@@ -1101,6 +1151,7 @@ pub fn scan_client_directory(
     };
 
     let mut resume_paths = Vec::new();
+    let mut seen_resume_stems: HashSet<String> = HashSet::new();
     let mut truncated = false;
     let dir_entries = std::fs::read_dir(&detected.resume_dir).map_err(|e| {
         MigrationError::Io(format!(
@@ -1121,6 +1172,14 @@ pub fn scan_client_directory(
             .and_then(|s| s.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case(resume_ext))
         {
+            let stem_key = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !stem_key.is_empty() && !seen_resume_stems.insert(stem_key) {
+                continue;
+            }
             if resume_paths.len() >= MAX_IMPORT_ENTRIES {
                 truncated = true;
                 break;
@@ -1132,6 +1191,7 @@ pub fn scan_client_directory(
 
     // Index Transmission companion torrents by hash lazily if stem pairing misses.
     let mut tr_hash_index: Option<HashMap<String, PathBuf>> = None;
+    let mut save_dir_exists_cache: HashMap<String, bool> = HashMap::new();
 
     let mut items = Vec::with_capacity(resume_paths.len());
     let mut prepared_entries = Vec::with_capacity(resume_paths.len());
@@ -1154,7 +1214,7 @@ pub fn scan_client_directory(
             Some(direct_torrent)
         } else if detected.kind == MigrationSourceKind::Transmission {
             let map = tr_hash_index
-                .get_or_insert_with(|| build_torrent_hash_index(&detected.torrents_dir));
+                .get_or_insert_with(|| build_torrent_hash_index(&detected.torrents_dir, parser));
             stem.rsplit('.')
                 .next()
                 .map(str::to_ascii_lowercase)
@@ -1203,7 +1263,8 @@ pub fn scan_client_directory(
 
         let (raw_torrent, metainfo) =
             match read_bounded_regular_file(&torrent_path, MAX_TORRENT_FILE_BYTES).and_then(|raw| {
-                parse_torrent(&raw)
+                parser
+                    .parse_torrent(&raw)
                     .map(|meta| (raw, meta))
                     .map_err(|e| MigrationError::InvalidResume(format!("invalid .torrent: {e}")))
             }) {
@@ -1276,7 +1337,9 @@ pub fn scan_client_directory(
         };
 
         let save_dir = Path::new(&clean_remapped);
-        let save_path_exists = is_real_dir(save_dir);
+        let save_path_exists = *save_dir_exists_cache
+            .entry(clean_remapped.clone())
+            .or_insert_with(|| is_real_dir(save_dir));
         let payload_present = if save_path_exists {
             resolve_payload_and_subfolder_remaps(
                 save_dir,
@@ -1363,9 +1426,14 @@ pub fn scan_client_directory(
             error: None,
         };
         items.push(item.clone());
+        let retain_raw_bytes = !preview_only
+            && !matches!(
+                action,
+                MigrationItemAction::AlreadyExists | MigrationItemAction::SkippedError
+            );
         prepared_entries.push(PreparedMigrationEntry {
             preview: item,
-            raw_torrent_bytes: Some(raw_torrent),
+            raw_torrent_bytes: retain_raw_bytes.then_some(raw_torrent),
             have_bitfield: effective_bitfield,
             file_priorities: parsed.file_priorities,
             file_remaps: parsed.file_remaps,
@@ -1439,7 +1507,10 @@ fn empty_prepared_entry(preview: MigrationPreviewItem) -> PreparedMigrationEntry
     }
 }
 
-fn build_torrent_hash_index(torrents_dir: &Path) -> HashMap<String, PathBuf> {
+fn build_torrent_hash_index(
+    torrents_dir: &Path,
+    parser: &dyn ParserBackend,
+) -> HashMap<String, PathBuf> {
     let mut map = HashMap::new();
     let Ok(entries) = std::fs::read_dir(torrents_dir) else {
         return map;
@@ -1460,7 +1531,7 @@ fn build_torrent_hash_index(torrents_dir: &Path) -> HashMap<String, PathBuf> {
         let Ok(raw) = read_bounded_regular_file(&path, MAX_TORRENT_FILE_BYTES) else {
             continue;
         };
-        let Ok(meta) = parse_torrent(&raw) else {
+        let Ok(meta) = parser.parse_torrent(&raw) else {
             continue;
         };
         let v1_hex = lower_hex(&meta.info_hashes.primary_v1_or_truncated().0);
@@ -1617,6 +1688,22 @@ mod tests {
         assert_eq!(
             apply_path_remaps("C:\\Downloads\\IncomingExtra\\x", &rules),
             "C:\\Downloads\\IncomingExtra\\x"
+        );
+    }
+
+    #[test]
+    fn unc_path_remap_matches_case_insensitively_across_slashes() {
+        let rules = vec![PathRemapRule {
+            from_prefix: "\\\\NasServer\\Media\\TV".to_owned(),
+            to_prefix: "/mnt/tv".to_owned(),
+        }];
+        assert_eq!(
+            apply_path_remaps("\\\\nasserver\\media\\tv\\Show.S01", &rules),
+            "/mnt/tv/Show.S01"
+        );
+        assert_eq!(
+            apply_path_remaps("//NASSERVER/MEDIA/TV/Show.S02", &rules),
+            "/mnt/tv/Show.S02"
         );
     }
 }

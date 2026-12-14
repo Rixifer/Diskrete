@@ -162,6 +162,21 @@ pub trait StateStore: Send + Sync {
 
     fn save_torrent(&self, record: &TorrentResumeRecord) -> BoxFuture<'_, Result<(), StateError>>;
 
+    /// Persists a batch of torrent resume records; overriding stores should commit
+    /// atomically in a single transaction where supported.
+    fn save_torrents_batch(
+        &self,
+        records: &[TorrentResumeRecord],
+    ) -> BoxFuture<'_, Result<(), StateError>> {
+        let records = records.to_vec();
+        Box::pin(async move {
+            for record in &records {
+                self.save_torrent(record).await?;
+            }
+            Ok(())
+        })
+    }
+
     fn load_all_torrents(&self) -> BoxFuture<'_, Result<Vec<TorrentResumeRecord>, StateError>>;
 
     /// Loads all valid torrent resume records, quarantining any corrupt or unsafe rows first

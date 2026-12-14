@@ -39,7 +39,10 @@ pub use daemon::{
     role_from_raw_args, role_sandbox_status_from_report, role_sandbox_status_from_wfp_json,
     role_sandbox_status_from_wfp_json_for_exe,
 };
-pub use debug_log::{DEFAULT_MAX_DEBUG_LOG_BYTES, DebugLogger};
+pub use debug_log::{
+    DEBUG_LOG_REDACTION_NOTICE, DEBUG_MODE_META_KEY, DEFAULT_MAX_DEBUG_LOG_BYTES,
+    DebugLogController, DebugLogger,
+};
 pub use desktop::{
     BridgeWsState, DEFAULT_DESKTOP_CSP, DESKTOP_STREAM_MAX_CHUNK_BYTES, DESKTOP_STREAM_URI_SCHEME,
     DeepLinkIntake, DeepLinkPayload, DeltaSyncSubscription, DesktopBridgeEnvironment,

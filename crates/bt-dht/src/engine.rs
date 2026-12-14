@@ -23,11 +23,13 @@ use crate::{DhtAction, DhtEngine, DhtError, DhtNodeId};
 pub const DEFAULT_CLIENT_VERSION: [u8; 4] = *b"DK04";
 const ALPHA_CONCURRENCY: usize = 6;
 const MAX_PENDING_QUERIES: usize = 1024;
+const MAX_PRUNE_FINISH_DEPTH: u8 = 4;
 const MAX_ACTIVE_LOOKUPS: usize = 128;
 const MAX_LOOKUP_CANDIDATES: usize = 128;
 const MAX_LOOKUP_QUERIES: usize = 64;
 const MAX_SAMPLE_INFOHASHES: usize = 20;
 const MAX_SAMPLE_COOLDOWNS: usize = 4_096;
+const DEFAULT_PEER_TTL_MS: u64 = 1_800_000;
 const BEP42_CONSENSUS_QUORUM: usize = 3;
 const MAX_CONSENSUS_VOTES_PER_FAMILY: usize = 64;
 
@@ -278,7 +280,7 @@ struct PendingQueryKey {
     remote_port: u16,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 enum PendingQueryKind {
     Ping,
     Bootstrap,
@@ -337,12 +339,14 @@ pub struct StandardDhtEngine {
     upload_limiter: Option<GlobalUploadLimiter>,
     dos_blocker: PerIpDosBlocker,
     bep44_store: Bep44Store,
-    peer_store: BTreeMap<InfoHashV1, Vec<StoredPeerEntry>>,
+    peer_store: BTreeMap<InfoHashV1, VecDeque<StoredPeerEntry>>,
     peer_order: VecDeque<InfoHashV1>,
     token_secret_cur: [u8; 20],
     token_secret_prev: [u8; 20],
     last_token_rotate_ms: u64,
+    last_now_ms: u64,
     pending_queries: BTreeMap<PendingQueryKey, PendingQuery>,
+    prune_depth: u8,
     active_lookups: BTreeMap<InfoHashV1, ActiveLookup>,
     private_info_hashes: BTreeSet<InfoHashV1>,
     sockets: BTreeMap<u64, SocketAddr>,
@@ -462,7 +466,8 @@ impl StandardDhtEngine {
             config.dos_ban_duration_ms,
             config.dos_max_tracked_ips,
         );
-        let bep44_store = Bep44Store::new(config.max_storage_items);
+        let mut bep44_store = Bep44Store::new(config.max_storage_items);
+        let _ = bep44_store.evict_expired(now_ms);
 
         Self {
             config,
@@ -480,7 +485,9 @@ impl StandardDhtEngine {
             token_secret_cur,
             token_secret_prev,
             last_token_rotate_ms: now_ms,
+            last_now_ms: now_ms,
             pending_queries: BTreeMap::new(),
+            prune_depth: 0,
             active_lookups: BTreeMap::new(),
             private_info_hashes: BTreeSet::new(),
             sockets: BTreeMap::new(),
@@ -606,8 +613,26 @@ impl StandardDhtEngine {
     /// Unregisters a listen socket slot and cancels all pending queries tied to it.
     pub fn remove_socket(&mut self, socket_id: u64) {
         self.sockets.remove(&socket_id);
+        let removed_lookups: Vec<InfoHashV1> = self
+            .pending_queries
+            .values()
+            .filter_map(|pq| {
+                if pq.socket_id == Some(socket_id)
+                    && let PendingQueryKind::GetPeers { info_hash } = pq.kind
+                {
+                    Some(info_hash)
+                } else {
+                    None
+                }
+            })
+            .collect();
         self.pending_queries
             .retain(|_, pq| pq.socket_id != Some(socket_id));
+        for info_hash in removed_lookups {
+            if let Some(lookup) = self.active_lookups.get_mut(&info_hash) {
+                lookup.in_flight = lookup.in_flight.saturating_sub(1);
+            }
+        }
     }
 
     /// Cleanly tears down all sockets, pending queries, and active lookups.
@@ -637,6 +662,8 @@ impl StandardDhtEngine {
         self.token_secret_cur = next_secret_cur;
         self.token_secret_prev = next_secret_prev;
         self.last_token_rotate_ms = now_ms;
+        self.last_now_ms = self.last_now_ms.max(now_ms);
+        let _ = self.bep44_store.evict_expired(self.last_now_ms);
         self.routing.reset(new_id);
         self.external_ip_voter.clear();
         self.active_bep42_ip = None;
@@ -657,6 +684,7 @@ impl StandardDhtEngine {
         bootstrap_addrs: &[SocketAddr],
         now_ms: u64,
     ) -> Result<Vec<DhtAction>, DhtError> {
+        self.last_now_ms = self.last_now_ms.max(now_ms);
         self.ensure_compartment_allows_send()?;
         let mut actions = Vec::new();
         for &addr in bootstrap_addrs {
@@ -675,9 +703,14 @@ impl StandardDhtEngine {
                 want,
                 bootstrap: true,
             };
-            if let Some(act) =
-                self.emit_query(addr, None, q, PendingQueryKind::Bootstrap, now_ms)?
-            {
+            if let Some(act) = self.emit_query(
+                addr,
+                None,
+                q,
+                PendingQueryKind::Bootstrap,
+                now_ms,
+                &mut actions,
+            )? {
                 actions.push(act);
             }
         }
@@ -691,6 +724,7 @@ impl StandardDhtEngine {
         addr: SocketAddr,
         now_ms: u64,
     ) -> Result<InsertOutcome, DhtError> {
+        self.last_now_ms = self.last_now_ms.max(now_ms);
         let res = self.routing.insert_contact(id, addr, now_ms, true);
         if matches!(res, Err(DhtError::InvalidBep42Id)) {
             self.stats.bep42_rejections = self.stats.bep42_rejections.saturating_add(1);
@@ -705,6 +739,7 @@ impl StandardDhtEngine {
         target: DhtNodeId,
         now_ms: u64,
     ) -> Result<Vec<DhtAction>, DhtError> {
+        self.last_now_ms = self.last_now_ms.max(now_ms);
         self.ensure_compartment_allows_send()?;
         if !self.address_family_allowed(to.ip()) {
             return Err(DhtError::DisabledByCompartment);
@@ -726,18 +761,32 @@ impl StandardDhtEngine {
             q,
             PendingQueryKind::SampleInfoHashes { target: target.0 },
             now_ms,
+            &mut actions,
         )? {
             actions.push(act);
         }
         Ok(actions)
     }
 
-    /// Stores a BEP 44 immutable item locally.
+    /// Stores a BEP 44 immutable item locally at the engine's current clock (`last_now_ms`).
     pub fn store_local_immutable(&mut self, raw_bencoded_v: Vec<u8>) -> Result<[u8; 20], DhtError> {
-        self.bep44_store.put_immutable(raw_bencoded_v)
+        self.bep44_store
+            .put_immutable_at(raw_bencoded_v, self.last_now_ms)
     }
 
-    /// Stores a BEP 44 mutable item locally (verifying Ed25519 signature, monotonic `seq`, and `cas`).
+    /// Stores a BEP 44 immutable item locally at an explicit timestamp `now_ms`.
+    pub fn store_local_immutable_at(
+        &mut self,
+        raw_bencoded_v: Vec<u8>,
+        now_ms: u64,
+    ) -> Result<[u8; 20], DhtError> {
+        self.last_now_ms = self.last_now_ms.max(now_ms);
+        self.bep44_store
+            .put_immutable_at(raw_bencoded_v, self.last_now_ms)
+    }
+
+    /// Stores a BEP 44 mutable item locally (verifying Ed25519 signature, monotonic `seq`, and `cas`)
+    /// at the engine's current clock (`last_now_ms`).
     pub fn store_local_mutable(
         &mut self,
         public_key: [u8; 32],
@@ -747,8 +796,39 @@ impl StandardDhtEngine {
         signature: [u8; 64],
         raw_bencoded_v: Vec<u8>,
     ) -> Result<[u8; 20], DhtError> {
-        self.bep44_store
-            .put_mutable(public_key, salt, seq, cas, signature, raw_bencoded_v)
+        self.bep44_store.put_mutable_at(
+            public_key,
+            salt,
+            seq,
+            cas,
+            signature,
+            raw_bencoded_v,
+            self.last_now_ms,
+        )
+    }
+
+    /// Stores a BEP 44 mutable item locally at an explicit timestamp `now_ms`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn store_local_mutable_at(
+        &mut self,
+        public_key: [u8; 32],
+        salt: Vec<u8>,
+        seq: i64,
+        cas: Option<i64>,
+        signature: [u8; 64],
+        raw_bencoded_v: Vec<u8>,
+        now_ms: u64,
+    ) -> Result<[u8; 20], DhtError> {
+        self.last_now_ms = self.last_now_ms.max(now_ms);
+        self.bep44_store.put_mutable_at(
+            public_key,
+            salt,
+            seq,
+            cas,
+            signature,
+            raw_bencoded_v,
+            self.last_now_ms,
+        )
     }
 
     /// Retrieves a locally stored BEP 44 item.
@@ -770,6 +850,7 @@ impl StandardDhtEngine {
         target: [u8; 20],
         now_ms: u64,
     ) -> Result<Vec<DhtAction>, DhtError> {
+        self.last_now_ms = self.last_now_ms.max(now_ms);
         self.ensure_compartment_allows_send()?;
         let want = self.default_want_for_addr(to.ip());
         let q = KrpcQuery::FindNode {
@@ -779,7 +860,14 @@ impl StandardDhtEngine {
             bootstrap: false,
         };
         let mut actions = Vec::new();
-        if let Some(act) = self.emit_query(to, None, q, PendingQueryKind::FindNode, now_ms)? {
+        if let Some(act) = self.emit_query(
+            to,
+            None,
+            q,
+            PendingQueryKind::FindNode,
+            now_ms,
+            &mut actions,
+        )? {
             actions.push(act);
         }
         Ok(actions)
@@ -792,6 +880,7 @@ impl StandardDhtEngine {
         params: AnnouncePeerParams,
         now_ms: u64,
     ) -> Result<Vec<DhtAction>, DhtError> {
+        self.last_now_ms = self.last_now_ms.max(now_ms);
         if params.is_private || self.private_info_hashes.contains(&params.info_hash) {
             return Err(DhtError::DisabledByPrivateFlag);
         }
@@ -812,6 +901,7 @@ impl StandardDhtEngine {
             q,
             PendingQueryKind::AnnouncePeer { info_hash },
             now_ms,
+            &mut actions,
         )? {
             self.stats.announce_peer_out = self.stats.announce_peer_out.saturating_add(1);
             actions.push(act);
@@ -834,6 +924,7 @@ impl StandardDhtEngine {
         announce_spec: Option<AnnounceTargetSpec>,
         now_ms: u64,
     ) -> Result<Vec<DhtAction>, DhtError> {
+        self.last_now_ms = self.last_now_ms.max(now_ms);
         if is_private || self.private_info_hashes.contains(&info_hash) {
             self.private_info_hashes.insert(info_hash);
             self.cancel_lookup(info_hash);
@@ -887,6 +978,7 @@ impl StandardDhtEngine {
         seq: Option<i64>,
         now_ms: u64,
     ) -> Result<Vec<DhtAction>, DhtError> {
+        self.last_now_ms = self.last_now_ms.max(now_ms);
         self.ensure_compartment_allows_send()?;
         let q = KrpcQuery::GetItem {
             sender_id: self.node_id,
@@ -894,7 +986,9 @@ impl StandardDhtEngine {
             seq,
         };
         let mut actions = Vec::new();
-        if let Some(act) = self.emit_query(to, None, q, PendingQueryKind::GetItem, now_ms)? {
+        if let Some(act) =
+            self.emit_query(to, None, q, PendingQueryKind::GetItem, now_ms, &mut actions)?
+        {
             actions.push(act);
         }
         Ok(actions)
@@ -907,6 +1001,7 @@ impl StandardDhtEngine {
         params: Bep44PutParams,
         now_ms: u64,
     ) -> Result<Vec<DhtAction>, DhtError> {
+        self.last_now_ms = self.last_now_ms.max(now_ms);
         self.ensure_compartment_allows_send()?;
         let q = KrpcQuery::PutItem {
             sender_id: self.node_id,
@@ -919,7 +1014,9 @@ impl StandardDhtEngine {
             signature: params.signature,
         };
         let mut actions = Vec::new();
-        if let Some(act) = self.emit_query(to, None, q, PendingQueryKind::PutItem, now_ms)? {
+        if let Some(act) =
+            self.emit_query(to, None, q, PendingQueryKind::PutItem, now_ms, &mut actions)?
+        {
             actions.push(act);
         }
         Ok(actions)
@@ -996,15 +1093,18 @@ impl StandardDhtEngine {
         query: KrpcQuery,
         kind: PendingQueryKind,
         now_ms: u64,
+        extra_actions: &mut Vec<DhtAction>,
     ) -> Result<Option<DhtAction>, DhtError> {
-        if self.pending_queries.len() >= MAX_PENDING_QUERIES {
-            self.prune_oldest_pending_query();
-        }
         let tid = self.next_tid();
         let payload = encode_krpc_query(&tid, &query, self.config.read_only, self.client_version());
         if !self.try_consume_upload(payload.len(), now_ms) {
             self.stats.rate_limited_out = self.stats.rate_limited_out.saturating_add(1);
             return Err(DhtError::RateLimited);
+        }
+        while self.pending_queries.len() >= MAX_PENDING_QUERIES {
+            if !self.prune_oldest_pending_query(now_ms, extra_actions) {
+                break;
+            }
         }
         let key = PendingQueryKey {
             tid,
@@ -1029,10 +1129,51 @@ impl StandardDhtEngine {
         Ok(Some(DhtAction::SendPacket { to, payload }))
     }
 
-    fn prune_oldest_pending_query(&mut self) {
-        if let Some(first_key) = self.pending_queries.keys().next().cloned() {
-            self.pending_queries.remove(&first_key);
+    fn finish_lookup_query(
+        &mut self,
+        pending_kind: PendingQueryKind,
+        now_ms: u64,
+        actions: &mut Vec<DhtAction>,
+    ) {
+        if let PendingQueryKind::GetPeers { info_hash } = pending_kind {
+            if self.private_info_hashes.contains(&info_hash) {
+                self.cancel_lookup(info_hash);
+                return;
+            }
+            if let Some(lookup) = self.active_lookups.get_mut(&info_hash) {
+                lookup.in_flight = lookup.in_flight.saturating_sub(1);
+            }
+            let more = self.step_lookup(info_hash, now_ms);
+            actions.extend(more);
+            actions.extend(self.maybe_flush_lookup_announces(info_hash, now_ms));
         }
+    }
+
+    fn prune_oldest_pending_query(&mut self, now_ms: u64, actions: &mut Vec<DhtAction>) -> bool {
+        let Some(oldest_key) = self
+            .pending_queries
+            .iter()
+            .min_by_key(|(k, pq)| (pq.deadline_ms, *k))
+            .map(|(k, _)| *k)
+        else {
+            return false;
+        };
+        let Some(pq) = self.pending_queries.remove(&oldest_key) else {
+            return false;
+        };
+        if let Some(rid) = pq.remote_id {
+            self.routing.mark_query_failed(rid, pq.remote_addr, now_ms);
+        }
+        if self.prune_depth < MAX_PRUNE_FINISH_DEPTH {
+            self.prune_depth = self.prune_depth.saturating_add(1);
+            self.finish_lookup_query(pq.kind, now_ms, actions);
+            self.prune_depth = self.prune_depth.saturating_sub(1);
+        } else if let PendingQueryKind::GetPeers { info_hash } = pq.kind
+            && let Some(lookup) = self.active_lookups.get_mut(&info_hash)
+        {
+            lookup.in_flight = lookup.in_flight.saturating_sub(1);
+        }
+        true
     }
 
     fn maybe_rotate_token_secret(&mut self, now_ms: u64) -> Result<(), DhtError> {
@@ -1042,6 +1183,8 @@ impl StandardDhtEngine {
             self.token_secret_prev = self.token_secret_cur;
             self.token_secret_cur = next_secret;
             self.last_token_rotate_ms = now_ms;
+            self.last_now_ms = self.last_now_ms.max(now_ms);
+            let _ = self.bep44_store.evict_expired(self.last_now_ms);
         }
         Ok(())
     }
@@ -1386,16 +1529,26 @@ impl StandardDhtEngine {
                 if let Some(rid) = pending.remote_id {
                     self.routing.mark_query_failed(rid, from, now_ms);
                 }
+                self.finish_lookup_query(pending.kind, now_ms, &mut actions);
                 Ok(actions)
             }
-            KrpcBody::Query(_) => Ok(actions),
+            KrpcBody::Query(_) => {
+                self.finish_lookup_query(pending.kind, now_ms, &mut actions);
+                Ok(actions)
+            }
             KrpcBody::Response(resp) => {
                 if self.config.enforce_bep42
                     && self.config.strict_bep42_responses
                     && verify_bep42_node_id(resp.sender_id, from.ip()).is_err()
                 {
                     self.stats.bep42_rejections = self.stats.bep42_rejections.saturating_add(1);
-                    return Err(DhtError::InvalidBep42Id);
+                    self.stats.messages_in_dropped =
+                        self.stats.messages_in_dropped.saturating_add(1);
+                    if let Some(rid) = pending.remote_id {
+                        self.routing.mark_query_failed(rid, from, now_ms);
+                    }
+                    self.finish_lookup_query(pending.kind, now_ms, &mut actions);
+                    return Ok(actions);
                 }
 
                 // Dual-stack external IP majority voting (BEP 42).
@@ -1435,6 +1588,7 @@ impl StandardDhtEngine {
                                 ping_q,
                                 PendingQueryKind::Ping,
                                 now_ms,
+                                &mut actions,
                             ) {
                                 actions.push(act);
                             }
@@ -1489,11 +1643,11 @@ impl StandardDhtEngine {
                             peers: filtered_peers,
                         });
                     }
-                    if let Some(lookup) = self.active_lookups.get_mut(&info_hash) {
-                        lookup.in_flight = lookup.in_flight.saturating_sub(1);
+                    if !is_private_hash
+                        && let Some(lookup) = self.active_lookups.get_mut(&info_hash)
+                    {
                         merge_lookup_candidates(lookup, info_hash, &valid_nodes);
-                        if !is_private_hash
-                            && let Some(ref token) = resp.token
+                        if let Some(ref token) = resp.token
                             && !token.is_empty()
                             && token.len() <= 256
                         {
@@ -1508,13 +1662,7 @@ impl StandardDhtEngine {
                             );
                         }
                     }
-                    if is_private_hash {
-                        self.cancel_lookup(info_hash);
-                    } else {
-                        let more = self.step_lookup(info_hash, now_ms);
-                        actions.extend(more);
-                        actions.extend(self.maybe_flush_lookup_announces(info_hash, now_ms));
-                    }
+                    self.finish_lookup_query(pending.kind, now_ms, &mut actions);
                 }
 
                 if let PendingQueryKind::SampleInfoHashes { target } = pending.kind {
@@ -1545,6 +1693,9 @@ impl StandardDhtEngine {
         is_seed: bool,
         now_ms: u64,
     ) {
+        if self.config.max_peers_per_torrent == 0 {
+            return;
+        }
         if !self.peer_store.contains_key(&info_hash) {
             while self.peer_store.len() >= self.config.max_peer_torrents {
                 let Some(oldest) = self.peer_order.pop_front() else {
@@ -1561,14 +1712,25 @@ impl StandardDhtEngine {
             existing.updated_ms = now_ms;
             return;
         }
-        if list.len() >= self.config.max_peers_per_torrent {
-            list.remove(0);
+        while list.len() >= self.config.max_peers_per_torrent {
+            let _ = list.pop_front();
         }
-        list.push(StoredPeerEntry {
+        list.push_back(StoredPeerEntry {
             addr,
             is_seed,
             updated_ms: now_ms,
         });
+    }
+
+    fn prune_expired_peers(&mut self, now_ms: u64) {
+        self.peer_store.retain(|_, list| {
+            list.retain(|entry| now_ms.saturating_sub(entry.updated_ms) < DEFAULT_PEER_TTL_MS);
+            !list.is_empty()
+        });
+        if self.peer_store.len() < self.peer_order.len() {
+            let store = &self.peer_store;
+            self.peer_order.retain(|ih| store.contains_key(ih));
+        }
     }
 
     fn step_lookup(&mut self, info_hash: InfoHashV1, now_ms: u64) -> Vec<DhtAction> {
@@ -1642,6 +1804,7 @@ impl StandardDhtEngine {
                 q,
                 PendingQueryKind::GetPeers { info_hash },
                 now_ms,
+                &mut actions,
             ) {
                 Ok(Some(act)) => {
                     if let Some(l) = self.active_lookups.get_mut(&info_hash) {
@@ -1766,6 +1929,7 @@ impl DhtEngine for StandardDhtEngine {
         payload: &[u8],
         now_ms: u64,
     ) -> Result<Vec<DhtAction>, DhtError> {
+        self.last_now_ms = self.last_now_ms.max(now_ms);
         self.last_observed_external_ip = None;
         if self.is_compartment_disabled() || !self.address_family_allowed(from.ip()) {
             return Err(DhtError::DisabledByCompartment);
@@ -1796,6 +1960,7 @@ impl DhtEngine for StandardDhtEngine {
     }
 
     fn on_tick(&mut self, now_ms: u64) -> Vec<DhtAction> {
+        self.last_now_ms = self.last_now_ms.max(now_ms);
         if self.is_compartment_disabled() {
             return Vec::new();
         }
@@ -1811,7 +1976,7 @@ impl DhtEngine for StandardDhtEngine {
             .map(|(k, _)| *k)
             .collect();
 
-        let mut affected_lookups = Vec::new();
+        let mut affected_lookups = BTreeSet::new();
         for key in expired_keys {
             if let Some(pq) = self.pending_queries.remove(&key) {
                 if let Some(rid) = pq.remote_id {
@@ -1821,7 +1986,7 @@ impl DhtEngine for StandardDhtEngine {
                     if let Some(l) = self.active_lookups.get_mut(&info_hash) {
                         l.in_flight = l.in_flight.saturating_sub(1);
                     }
-                    affected_lookups.push(info_hash);
+                    affected_lookups.insert(info_hash);
                 }
             }
         }
@@ -1832,10 +1997,11 @@ impl DhtEngine for StandardDhtEngine {
             actions.extend(self.maybe_flush_lookup_announces(ih, now_ms));
         }
 
-        // Expire old lookups, sample cooldowns, and stale BEP 44 items cleanly.
+        // Expire old lookups, sample cooldowns, peer entries, and stale BEP 44 items cleanly.
         self.active_lookups
             .retain(|_, l| now_ms.saturating_sub(l.started_ms) < 60_000);
         self.prune_sample_cooldowns(now_ms);
+        self.prune_expired_peers(now_ms);
         let _ = self.bep44_store.evict_expired(now_ms);
 
         actions
@@ -2124,8 +2290,16 @@ mod sec_tests {
             let ping = KrpcQuery::Ping {
                 sender_id: eng.node_id(),
             };
+            let mut ignored_actions = Vec::new();
             let act = eng
-                .emit_query(from, Some(sender), ping, PendingQueryKind::Ping, t_ms)
+                .emit_query(
+                    from,
+                    Some(sender),
+                    ping,
+                    PendingQueryKind::Ping,
+                    t_ms,
+                    &mut ignored_actions,
+                )
                 .unwrap_or_else(|e| panic!("emit_query: {e}"))
                 .unwrap_or_else(|| panic!("expected send action"));
             let DhtAction::SendPacket { payload, .. } = act else {
@@ -2296,5 +2470,44 @@ mod sec_tests {
             eng.record_sample_cooldown((peer_addr.ip(), key_target), 100_000, 62_000);
         }
         assert!(eng.sample_cooldowns.len() <= MAX_SAMPLE_COOLDOWNS);
+    }
+
+    #[test]
+    fn peer_store_uses_vecdeque_fifo_eviction_and_prunes_expired_peers_on_tick() {
+        let cfg = DhtConfig {
+            enforce_bep42: false,
+            max_peers_per_torrent: 3,
+            ..DhtConfig::default()
+        };
+        let mut eng = StandardDhtEngine::try_with_seed(cfg, 88, None, 1_000)
+            .unwrap_or_else(|e| panic!("try_with_seed: {e}"));
+        let ih = InfoHashV1([0x55_u8; 20]);
+        let p = |port: u16| SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)), port);
+
+        eng.store_announced_peer(ih, p(6001), false, 1_000);
+        eng.store_announced_peer(ih, p(6002), false, 2_000);
+        eng.store_announced_peer(ih, p(6003), false, 3_000);
+        eng.store_announced_peer(ih, p(6004), false, 4_000);
+
+        let addrs: Vec<u16> = eng
+            .peer_store
+            .get(&ih)
+            .map(|d| d.iter().map(|e| e.addr.port()).collect())
+            .unwrap_or_default();
+        assert_eq!(addrs, vec![6002, 6003, 6004]);
+
+        // Tick at `2_000 + DEFAULT_PEER_TTL_MS` evicts `6002` while keeping `6003` and `6004`.
+        let _ = eng.on_tick(2_000_u64.saturating_add(DEFAULT_PEER_TTL_MS));
+        let addrs_after_first: Vec<u16> = eng
+            .peer_store
+            .get(&ih)
+            .map(|d| d.iter().map(|e| e.addr.port()).collect())
+            .unwrap_or_default();
+        assert_eq!(addrs_after_first, vec![6003, 6004]);
+
+        // Tick past `4_000 + DEFAULT_PEER_TTL_MS` prunes all expired entries and removes empty bucket.
+        let _ = eng.on_tick(4_000_u64.saturating_add(DEFAULT_PEER_TTL_MS));
+        assert!(!eng.peer_store.contains_key(&ih));
+        assert!(!eng.peer_order.contains(&ih));
     }
 }

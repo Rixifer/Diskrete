@@ -136,14 +136,7 @@ impl TorrentMetainfo {
     /// Returns the optional `info["source"]` private-tracker cross-seed tag, if present.
     #[must_use]
     pub fn source(&self) -> Option<String> {
-        let doc = bt_bencode::decode(
-            &self.raw_info_bytes,
-            DecodeMode::LenientV1,
-            DecodeLimits::default(),
-        )
-        .ok()?;
-        let dict = doc.root().as_dict()?;
-        dict.get_bytes(b"source").map(clean_utf8_and_controls)
+        extract_top_level_dict_bytes(&self.raw_info_bytes, b"source").map(clean_utf8_and_controls)
     }
 
     /// Returns a warning if `is_private == false` (`private=0`) yet every configured tracker URL
@@ -178,8 +171,18 @@ impl TorrentMetainfo {
         let piece_end = piece_start.saturating_add(pl).min(self.total_size);
         let mut cursor = piece_start;
         let mut spans = Vec::new();
+        let start_idx = self
+            .files
+            .partition_point(|f| f.offset.saturating_add(f.length) <= cursor);
 
-        for (file_index, file) in self.files.iter().enumerate() {
+        for (rel_idx, file) in self
+            .files
+            .get(start_idx..)
+            .unwrap_or(&[])
+            .iter()
+            .enumerate()
+        {
+            let file_index = start_idx.saturating_add(rel_idx);
             if file.length == 0 {
                 continue;
             }
@@ -211,6 +214,110 @@ impl TorrentMetainfo {
         }
         spans
     }
+}
+
+fn parse_bencode_bytes_at(input: &[u8], pos: usize) -> Option<(&[u8], usize)> {
+    let &first = input.get(pos)?;
+    if first == b'0' {
+        let p_colon = pos.checked_add(1)?;
+        if input.get(p_colon) != Some(&b':') {
+            return None;
+        }
+        let start = p_colon.checked_add(1)?;
+        return Some((&[], start));
+    }
+    if !first.is_ascii_digit() {
+        return None;
+    }
+    let mut p = pos;
+    let mut len: usize = 0;
+    loop {
+        let &byte = input.get(p)?;
+        if byte == b':' {
+            let start = p.checked_add(1)?;
+            let end = start.checked_add(len)?;
+            let slice = input.get(start..end)?;
+            return Some((slice, end));
+        }
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        let digit = usize::from(byte.saturating_sub(b'0'));
+        len = len.checked_mul(10)?.checked_add(digit)?;
+        p = p.checked_add(1)?;
+    }
+}
+
+fn skip_bencode_value_at(input: &[u8], start: usize) -> Option<usize> {
+    let mut pos = start;
+    let mut depth: usize = 0;
+    loop {
+        let &b = input.get(pos)?;
+        match b {
+            b'd' | b'l' => {
+                depth = depth.saturating_add(1);
+                pos = pos.checked_add(1)?;
+            }
+            b'e' => {
+                if depth == 0 {
+                    return None;
+                }
+                depth = depth.saturating_sub(1);
+                pos = pos.checked_add(1)?;
+                if depth == 0 {
+                    return Some(pos);
+                }
+            }
+            b'i' => {
+                let int_start = pos.checked_add(1)?;
+                let rest = input.get(int_start..)?;
+                let rel_end = rest.iter().position(|&c| c == b'e')?;
+                pos = int_start.checked_add(rel_end)?.checked_add(1)?;
+                if depth == 0 {
+                    return Some(pos);
+                }
+            }
+            b'0'..=b'9' => {
+                let (_, end_pos) = parse_bencode_bytes_at(input, pos)?;
+                pos = end_pos;
+                if depth == 0 {
+                    return Some(pos);
+                }
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn extract_top_level_dict_bytes<'a>(input: &'a [u8], target_key: &[u8]) -> Option<&'a [u8]> {
+    if input.first() != Some(&b'd') {
+        return None;
+    }
+    let mut pos: usize = 1;
+    while let Some(&b) = input.get(pos) {
+        if b == b'e' {
+            return None;
+        }
+        let (key_slice, val_pos) = parse_bencode_bytes_at(input, pos)?;
+        if key_slice == target_key {
+            let (val_slice, _) = parse_bencode_bytes_at(input, val_pos)?;
+            return Some(val_slice);
+        }
+        pos = skip_bencode_value_at(input, val_pos)?;
+    }
+    None
+}
+
+/// Returns [`DecodeLimits`] sized for torrents generated within creator bounds
+/// (`MAX_PATH_DEPTH`, `MAX_CREATOR_FILES`, `MAX_PIECES`) and `byte_len` total bytes.
+#[must_use]
+pub(crate) fn creator_decode_limits(byte_len: usize) -> DecodeLimits {
+    let defaults = DecodeLimits::default();
+    DecodeLimits::new(
+        defaults.max_depth.max(MAX_PATH_DEPTH.saturating_add(16)),
+        defaults.max_tokens.max(byte_len),
+        defaults.max_bytes.max(byte_len),
+    )
 }
 
 /// Parses and validates a complete `.torrent` file (v1, BEP 52 v2, or hybrid) using default limits.
@@ -1324,4 +1431,167 @@ pub(crate) fn to_lower_hex(bytes: &[u8]) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bt_bencode::{BencodeValue, encode_value};
+
+    #[test]
+    fn creator_decode_limits_scales_past_default_bytes_and_depth() {
+        let big_len = DecodeLimits::default().max_bytes.saturating_add(1024);
+        let limits = creator_decode_limits(big_len);
+        assert!(limits.max_bytes >= big_len);
+        assert!(limits.max_tokens >= big_len);
+        assert!(limits.max_depth >= MAX_PATH_DEPTH);
+
+        // Construct a valid v1 info dictionary > 32 MiB (`1_700_000` pieces = 34 MB) with `source`.
+        let num_pieces = 1_700_000_usize;
+        let piece_len = 16_384_u64;
+        let total_len = u64::try_from(num_pieces)
+            .unwrap_or(0)
+            .saturating_mul(piece_len);
+        let mut info = BTreeMap::new();
+        info.insert(
+            b"length".to_vec(),
+            BencodeValue::Int(i64::try_from(total_len).unwrap_or(i64::MAX)),
+        );
+        info.insert(b"name".to_vec(), BencodeValue::from_utf8("huge.bin"));
+        info.insert(
+            b"piece length".to_vec(),
+            BencodeValue::Int(i64::try_from(piece_len).unwrap_or(16_384)),
+        );
+        info.insert(
+            b"pieces".to_vec(),
+            BencodeValue::Bytes(vec![0xAA_u8; num_pieces.saturating_mul(20)]),
+        );
+        info.insert(b"source".to_vec(), BencodeValue::from_utf8("BIGTAG"));
+
+        let mut root = BTreeMap::new();
+        root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+        let torrent_bytes = encode_value(&BencodeValue::Dict(root));
+        assert!(torrent_bytes.len() > DecodeLimits::default().max_bytes);
+
+        assert!(matches!(
+            parse_torrent(&torrent_bytes),
+            Err(MetainfoError::Bencode(BencodeError::InputTooLarge { .. }))
+        ));
+        let meta = match parse_torrent_with_limits(
+            &torrent_bytes,
+            creator_decode_limits(torrent_bytes.len()),
+        ) {
+            Ok(m) => m,
+            Err(e) => panic!("parse_torrent_with_limits failed: {e}"),
+        };
+        assert_eq!(meta.source().as_deref(), Some("BIGTAG"));
+    }
+
+    #[test]
+    fn source_ignores_nested_keys_and_v1_piece_spans_uses_partition_point() {
+        // Nested `"source"` inside `files` must not shadow top-level absence or presence.
+        let nested_only = b"d5:filesld6:source3:FOOee4:name1:ae";
+        assert_eq!(extract_top_level_dict_bytes(nested_only, b"source"), None);
+
+        let nested_and_top = b"d5:filesld6:source3:FOOee4:name1:a6:source3:BARe";
+        assert_eq!(
+            extract_top_level_dict_bytes(nested_and_top, b"source"),
+            Some(b"BAR".as_slice())
+        );
+
+        let non_bytes_source = b"d6:sourcei42ee";
+        assert_eq!(
+            extract_top_level_dict_bytes(non_bytes_source, b"source"),
+            None
+        );
+
+        // Multi-file layout with zero-length files and spanning boundaries.
+        let mut files = Vec::new();
+        let mut offset = 0_u64;
+        for idx in 0..200_u64 {
+            // Insert occasional zero-length files at piece boundaries.
+            if idx.rem_euclid(10) == 0 {
+                files.push(FileEntry {
+                    path: vec![format!("empty_{idx}")],
+                    length: 0,
+                    offset,
+                    is_pad: false,
+                    is_executable: false,
+                    is_hidden: false,
+                    symlink_target: None,
+                    pieces_root: None,
+                });
+            }
+            let len = 5_000_u64;
+            files.push(FileEntry {
+                path: vec![format!("f_{idx}.bin")],
+                length: len,
+                offset,
+                is_pad: idx == 5,
+                is_executable: false,
+                is_hidden: false,
+                symlink_target: None,
+                pieces_root: None,
+            });
+            offset = offset.saturating_add(len);
+        }
+        let meta = TorrentMetainfo {
+            version: TorrentVersion::V1,
+            info_hashes: InfoHashSet::V1(InfoHashV1([0x12_u8; 20])),
+            name: "spans".to_owned(),
+            is_single_file: false,
+            piece_length: 16_384,
+            total_size: offset,
+            is_private: false,
+            files,
+            v1_piece_hashes: Vec::new(),
+            piece_layers: BTreeMap::new(),
+            tracker_tiers: Vec::new(),
+            web_seeds: Vec::new(),
+            http_seeds: Vec::new(),
+            comment: None,
+            created_by: None,
+            creation_date: None,
+            raw_info_bytes: nested_and_top.to_vec(),
+        };
+        assert_eq!(meta.source().as_deref(), Some("BAR"));
+
+        // Piece 0 covers 0..16384 -> files[1] (0..5000), files[2] (5000..10000),
+        // files[3] (10000..15000), files[4] (15000..16384)
+        let spans0 = meta.v1_piece_spans(0);
+        assert_eq!(
+            spans0,
+            vec![
+                PieceSpan::FileSlice {
+                    file_index: 1,
+                    file_offset: 0,
+                    len: 5_000,
+                },
+                PieceSpan::FileSlice {
+                    file_index: 2,
+                    file_offset: 0,
+                    len: 5_000,
+                },
+                PieceSpan::FileSlice {
+                    file_index: 3,
+                    file_offset: 0,
+                    len: 5_000,
+                },
+                PieceSpan::FileSlice {
+                    file_index: 4,
+                    file_offset: 0,
+                    len: 1_384,
+                },
+            ]
+        );
+        // Piece covering the pad file (index 6 in vec, idx=5 at offset 25000..30000 -> piece 1: 16384..32768)
+        let spans1 = meta.v1_piece_spans(1);
+        assert!(
+            spans1
+                .iter()
+                .any(|s| matches!(s, PieceSpan::VirtualZeroPad { len: 5_000 }))
+        );
+        // Out-of-bounds piece returns empty.
+        assert!(meta.v1_piece_spans(1_000_000).is_empty());
+    }
 }

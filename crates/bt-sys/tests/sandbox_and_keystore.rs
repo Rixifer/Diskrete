@@ -115,6 +115,35 @@ mod windows_tests {
             assert!(out.contains("windows_tests::"), "expected test list output");
         }
     }
+
+    #[test]
+    fn windows_fail_closed_restricted_worker_enforces_low_integrity_token() {
+        let exe = std::env::current_exe().unwrap_or_else(|e| panic!("current_exe failed: {e}"));
+        // `allow_network: true` bypasses AppContainer and exercises the `CreateRestrictedToken`
+        // fallback directly; `fail_closed: true` must apply Low Integrity (`S-1-16-4096`).
+        let policy = SandboxPolicy {
+            role: SandboxRole::Engine,
+            read_only_paths: Vec::new(),
+            read_write_paths: Vec::new(),
+            allow_network: true,
+            allow_child_exec: false,
+            fail_closed: true,
+        };
+        let mut child =
+            spawn_windows_restricted_worker(&exe, &[OsStr::new("--list")], None::<&Path>, &policy)
+                .unwrap_or_else(|e| panic!("spawn_windows_restricted_worker failed: {e}"));
+        assert!(child.report.restricted_token_or_lpac);
+        assert!(
+            child.report.detail.contains("restricted_token_low_il"),
+            "fail-closed restricted token worker must apply Low Integrity, got: {}",
+            child.report.detail
+        );
+        drop(child.stdin.take());
+        let status = child
+            .wait()
+            .unwrap_or_else(|e| panic!("restricted worker wait failed: {e}"));
+        assert!(status.success(), "restricted worker exited with {status:?}");
+    }
 }
 
 #[cfg(all(not(miri), target_os = "linux"))]
@@ -451,4 +480,42 @@ mod macos_tests {
             String::from_utf8_lossy(&eng_out.stderr)
         );
     }
+}
+
+#[cfg(not(miri))]
+#[test]
+fn macos_exec_launcher_seatbelt_always_denies_file_write() {
+    use std::path::PathBuf;
+
+    use bt_sys::sandbox::SandboxPolicy;
+    use bt_sys::sandbox_macos::build_seatbelt_profile;
+
+    let empty_rw = SandboxPolicy::for_exec_launcher(Vec::new(), Vec::new(), false);
+    let (sbpl_empty, params_empty) = build_seatbelt_profile(&empty_rw)
+        .unwrap_or_else(|e| panic!("build_seatbelt_profile failed: {e}"));
+    assert!(params_empty.is_empty());
+    assert!(
+        sbpl_empty.contains("(deny file-write*)"),
+        "ExecLauncher Seatbelt profile must unconditionally deny file-write*, got:\n{sbpl_empty}"
+    );
+    assert!(
+        sbpl_empty.contains("(deny network*)"),
+        "ExecLauncher Seatbelt profile must deny network*, got:\n{sbpl_empty}"
+    );
+
+    let with_rw =
+        SandboxPolicy::for_exec_launcher(Vec::new(), vec![PathBuf::from("/tmp/out")], false);
+    let (sbpl_rw, params_rw) = build_seatbelt_profile(&with_rw)
+        .unwrap_or_else(|e| panic!("build_seatbelt_profile with rw path failed: {e}"));
+    assert!(sbpl_rw.contains("(deny file-write*)"));
+    assert!(sbpl_rw.contains("(allow file-read* file-write* (subpath (param \"RW_0\")))"));
+    assert!(params_rw.contains(&("RW_0".to_owned(), "/tmp/out".to_owned())));
+    #[cfg(target_os = "macos")]
+    assert!(params_rw.contains(&("RW_1".to_owned(), "/private/tmp/out".to_owned())));
+
+    // Supervisor with empty read_write_paths does not emit `(deny file-write*)`.
+    let sup_empty = SandboxPolicy::for_supervisor(Vec::new(), false);
+    let (sbpl_sup, _) = build_seatbelt_profile(&sup_empty)
+        .unwrap_or_else(|e| panic!("build_seatbelt_profile for supervisor failed: {e}"));
+    assert!(!sbpl_sup.contains("(deny file-write*)"));
 }

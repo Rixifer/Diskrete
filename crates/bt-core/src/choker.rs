@@ -284,7 +284,12 @@ impl ChokeEngine {
 }
 
 fn anti_leech_score(peer: &PeerChokeInput) -> f64 {
-    let clamped = peer.peer_progress.clamp(0.0, 1.0);
+    let progress = if peer.peer_progress.is_finite() {
+        peer.peer_progress
+    } else {
+        0.0
+    };
+    let clamped = progress.clamp(0.0, 1.0);
     let completion_bonus = (1.0 - clamped) * 1000.0;
     let rate = peer.upload_rate_bps as f64;
     let penalty = if clamped < 0.05 && peer.upload_rate_bps == 0 {
@@ -335,9 +340,10 @@ impl SuperSeedState {
     /// Cleans up state when a peer disconnects.
     pub fn on_peer_disconnected(&mut self, peer_id: u64) {
         self.peer_offered_piece.remove(&peer_id);
-        for holders in self.piece_holders.values_mut() {
+        self.piece_holders.retain(|_, holders| {
             holders.remove(&peer_id);
-        }
+            !holders.is_empty()
+        });
     }
 
     /// Assigns an initial rare piece to reveal to `peer_id`, if any eligible piece exists.
@@ -446,5 +452,47 @@ impl SuperSeedState {
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PeerChokeInput, SuperSeedState, anti_leech_score};
+
+    #[test]
+    fn anti_leech_handles_non_finite_progress_and_super_seed_prunes_empty_sets() {
+        let nan_peer = PeerChokeInput {
+            peer_id: 1,
+            am_choking: true,
+            peer_interested: true,
+            download_rate_bps: 0,
+            upload_rate_bps: 0,
+            last_block_received_ms: None,
+            has_pending_request_since_ms: None,
+            peer_progress: f64::NAN,
+            is_seed: false,
+        };
+        let score = anti_leech_score(&nan_peer);
+        assert!(score.is_finite());
+        assert!((score - 500.0).abs() < f64::EPSILON);
+
+        let inf_peer = PeerChokeInput {
+            peer_progress: f64::INFINITY,
+            ..nan_peer
+        };
+        assert!((anti_leech_score(&inf_peer) - 500.0).abs() < f64::EPSILON);
+
+        let mut ss = SuperSeedState::new(4);
+        ss.on_peer_bitfield(10, |p| p == 0 || p == 1);
+        ss.on_peer_bitfield(11, |p| p == 1);
+        ss.on_peer_disconnected(10);
+        assert!(
+            !ss.piece_holders.contains_key(&0),
+            "empty holder set for piece 0 must be pruned"
+        );
+        assert_eq!(
+            ss.piece_holders.get(&1).map(std::collections::HashSet::len),
+            Some(1)
+        );
     }
 }

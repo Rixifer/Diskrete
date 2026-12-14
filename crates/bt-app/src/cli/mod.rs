@@ -186,21 +186,24 @@ where
             "--token-file" => {
                 idx = idx.saturating_add(1);
                 let path = PathBuf::from(require_arg(&items, idx, "--token-file")?);
-                target.bearer_token = Some(auth::read_secret_file(&path, "--token-file")?);
+                let mut secret = auth::read_secret_file(&path, "--token-file")?;
+                target.bearer_token = Some(std::mem::take(&mut *secret));
                 idx = idx.saturating_add(1);
             }
             "--token-stdin" => {
                 let reader = read_stdin_opt.take().ok_or_else(|| {
                     AppError::InvalidArgs("--token-stdin may only be passed once".to_owned())
                 })?;
-                let raw = reader()?;
-                let trimmed = raw.trim_end_matches(['\r', '\n']).to_owned();
-                if trimmed.is_empty() {
+                let mut raw = zeroize::Zeroizing::new(reader()?);
+                while raw.ends_with(['\r', '\n']) {
+                    raw.pop();
+                }
+                if raw.is_empty() {
                     return Err(AppError::InvalidArgs(
                         "token read from stdin was empty".to_owned(),
                     ));
                 }
-                target.bearer_token = Some(trimmed);
+                target.bearer_token = Some(std::mem::take(&mut *raw));
                 idx = idx.saturating_add(1);
             }
             "--json" => {
@@ -216,10 +219,9 @@ where
     {
         let cred_path = PathBuf::from(cred_dir).join("diskrete_bearer_token");
         if cred_path.exists() {
-            target.bearer_token = Some(auth::read_secret_file(
-                &cred_path,
-                "CREDENTIALS_DIRECTORY/diskrete_bearer_token",
-            )?);
+            let mut secret =
+                auth::read_secret_file(&cred_path, "CREDENTIALS_DIRECTORY/diskrete_bearer_token")?;
+            target.bearer_token = Some(std::mem::take(&mut *secret));
         }
     }
 
@@ -229,30 +231,48 @@ where
     idx = idx.saturating_add(1);
 
     let command = match sub.as_str() {
-        "status" => CliCommand::Status,
+        "status" => {
+            reject_trailing_args(&items, idx, "status")?;
+            CliCommand::Status
+        }
         "list" => torrents::parse_list_subcmd(&items, idx)?,
         "add" => torrents::parse_add_subcmd(&items, idx)?,
-        "pause" => CliCommand::Pause {
-            id: parse_id_arg(&items, idx, "pause")?,
-        },
-        "resume" => CliCommand::Resume {
-            id: parse_id_arg(&items, idx, "resume")?,
-        },
-        "recheck" => CliCommand::Recheck {
-            id: parse_id_arg(&items, idx, "recheck")?,
-        },
+        "pause" => {
+            let id = parse_id_arg(&items, idx, "pause")?;
+            reject_trailing_args(&items, idx.saturating_add(1), "pause")?;
+            CliCommand::Pause { id }
+        }
+        "resume" => {
+            let id = parse_id_arg(&items, idx, "resume")?;
+            reject_trailing_args(&items, idx.saturating_add(1), "resume")?;
+            CliCommand::Resume { id }
+        }
+        "recheck" => {
+            let id = parse_id_arg(&items, idx, "recheck")?;
+            reject_trailing_args(&items, idx.saturating_add(1), "recheck")?;
+            CliCommand::Recheck { id }
+        }
         "remove" => {
             let id = parse_id_arg(&items, idx, "remove")?;
-            let delete_files = items
-                .get(idx.saturating_add(1)..)
-                .unwrap_or(&[])
-                .iter()
-                .any(|f| f == "--delete-files");
+            let mut delete_files = false;
+            for flag in items.get(idx.saturating_add(1)..).unwrap_or(&[]) {
+                if flag == "--delete-files" {
+                    delete_files = true;
+                } else {
+                    return Err(AppError::InvalidArgs(format!(
+                        "{} for remove",
+                        crate::daemon::unknown_arg_error("unknown flag", flag)
+                    )));
+                }
+            }
             CliCommand::Remove { id, delete_files }
         }
         "pair-qr" => auth::parse_pair_qr_subcmd(&items, idx)?,
         "stream-url" => torrents::parse_stream_url_subcmd(&items, idx)?,
-        "diagnostics" => CliCommand::Diagnostics,
+        "diagnostics" => {
+            reject_trailing_args(&items, idx, "diagnostics")?;
+            CliCommand::Diagnostics
+        }
         "import" => torrents::parse_import_subcmd(&items, idx)?,
         "check-release" => daemon_cmd::parse_check_release_subcmd(&items, idx)?,
         "init" => config_init::parse_init_subcmd(&items, idx, &target)?,
@@ -260,7 +280,10 @@ where
         "trackers" => trackers::parse_trackers_subcmd(&items, idx)?,
         "lifecycle" => lifecycle::parse_lifecycle_subcmd(&items, idx)?,
         "cluster" => cluster::parse_cluster_subcmd(&items, idx)?,
-        "shutdown" => CliCommand::Shutdown,
+        "shutdown" => {
+            reject_trailing_args(&items, idx, "shutdown")?;
+            CliCommand::Shutdown
+        }
         other => {
             return Err(AppError::InvalidArgs(crate::daemon::unknown_arg_error(
                 "unknown diskrete-ctl subcommand",
@@ -270,6 +293,16 @@ where
     };
 
     Ok(ParsedCliArgs { target, command })
+}
+
+fn reject_trailing_args(items: &[String], idx: usize, subcmd: &str) -> Result<(), AppError> {
+    if let Some(unexpected) = items.get(idx) {
+        return Err(AppError::InvalidArgs(format!(
+            "{} for {subcmd}",
+            crate::daemon::unknown_arg_error("unexpected argument", unexpected)
+        )));
+    }
+    Ok(())
 }
 
 pub(super) fn require_arg<'a>(
@@ -400,4 +433,38 @@ pub fn format_list_query_string(
         params.push(format!("limit={l}"));
     }
     params.join("&")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CliCommand, parse_cli_args};
+
+    #[test]
+    fn cli_rejects_unknown_trailing_flags_on_subcommands() {
+        assert_eq!(
+            parse_cli_args(["remove", "7", "--delete-files"])
+                .unwrap_or_else(|e| panic!("valid remove --delete-files failed: {e}"))
+                .command,
+            CliCommand::Remove {
+                id: 7,
+                delete_files: true
+            }
+        );
+
+        for invalid in [
+            vec!["remove", "7", "--delete-file"],
+            vec!["remove", "7", "--bogus"],
+            vec!["status", "--unknown"],
+            vec!["diagnostics", "extra"],
+            vec!["shutdown", "--now"],
+            vec!["pause", "1", "--extra"],
+            vec!["resume", "1", "--extra"],
+            vec!["recheck", "1", "--extra"],
+        ] {
+            assert!(
+                parse_cli_args(invalid.iter().copied()).is_err(),
+                "expected unknown trailing argument rejection for {invalid:?}"
+            );
+        }
+    }
 }

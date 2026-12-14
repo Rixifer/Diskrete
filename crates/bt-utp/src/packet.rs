@@ -351,7 +351,10 @@ pub fn encode_packet_into(
 
     let mut rem_pad = padding_ext_bytes;
     while rem_pad >= 2 {
-        let payload_pad = rem_pad.saturating_sub(2).min(MAX_SINGLE_EXT_BYTES);
+        let mut payload_pad = rem_pad.saturating_sub(2).min(MAX_SINGLE_EXT_BYTES);
+        if rem_pad.saturating_sub(payload_pad.saturating_add(2)) == 1 {
+            payload_pad = payload_pad.saturating_sub(1);
+        }
         let slot_k = ext_kinds
             .get_mut(num_exts)
             .ok_or(UtpError::TooManyExtensions)?;
@@ -438,4 +441,41 @@ fn read_be_u32(buf: &[u8], offset: usize) -> Result<u32, UtpError> {
         .ok_or(UtpError::InvalidHeader)?;
     let arr: [u8; 4] = slice.try_into().map_err(|_| UtpError::InvalidHeader)?;
     Ok(u32::from_be_bytes(arr))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_packet_into_preserves_exact_padding_when_mod_257_eq_1() {
+        let hdr = UtpHeader {
+            packet_type: PacketType::Data,
+            version: UTP_VERSION,
+            extension: 0,
+            connection_id: 42,
+            timestamp_us: 100,
+            timestamp_diff_us: 0,
+            wnd_size: 65_536,
+            seq_nr: 1,
+            ack_nr: 0,
+        };
+        let payload = b"probe";
+        for pad in [2_usize, 256, 257, 258, 259, 514, 515, 516] {
+            let mut out = Vec::new();
+            assert!(
+                encode_packet_into(&hdr, None, None, pad, payload, &mut out).is_ok(),
+                "pad={pad} must encode"
+            );
+            assert_eq!(
+                out.len(),
+                UTP_HEADER_LEN
+                    .saturating_add(pad)
+                    .saturating_add(payload.len()),
+                "wire length must match exact padding={pad}"
+            );
+            let dec = UtpPacket::decode(&out).unwrap_or_else(|e| panic!("decode pad={pad}: {e:?}"));
+            assert_eq!(dec.payload, payload);
+        }
+    }
 }

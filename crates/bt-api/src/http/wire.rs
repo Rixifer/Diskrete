@@ -397,15 +397,22 @@ const fn http_reason(status: u16) -> &'static str {
         200 => "OK",
         201 => "Created",
         202 => "Accepted",
+        204 => "No Content",
         206 => "Partial Content",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        405 => "Method Not Allowed",
         409 => "Conflict",
         413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
         416 => "Range Not Satisfiable",
+        422 => "Unprocessable Content",
         429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
         507 => "Insufficient Storage",
         _ => "Internal Server Error",
     }
@@ -509,4 +516,64 @@ pub(super) fn current_unix_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct CaptureStream(Vec<u8>);
+
+    impl StreamIo for CaptureStream {
+        fn read_bytes<'a>(
+            &'a mut self,
+            _buf: &'a mut [u8],
+        ) -> crate::stream_io::BoxIoFuture<'a, usize> {
+            Box::pin(async { Ok(0) })
+        }
+
+        fn write_all_bytes<'a>(
+            &'a mut self,
+            buf: &'a [u8],
+        ) -> crate::stream_io::BoxIoFuture<'a, ()> {
+            self.0.extend_from_slice(buf);
+            Box::pin(async { Ok(()) })
+        }
+
+        fn flush_stream(&mut self) -> crate::stream_io::BoxIoFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn shutdown_stream(&mut self) -> crate::stream_io::BoxIoFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[test]
+    fn http_reason_maps_415_and_standard_status_codes() {
+        assert_eq!(http_reason(204), "No Content");
+        assert_eq!(http_reason(405), "Method Not Allowed");
+        assert_eq!(http_reason(413), "Payload Too Large");
+        assert_eq!(http_reason(415), "Unsupported Media Type");
+        assert_eq!(http_reason(416), "Range Not Satisfiable");
+        assert_eq!(http_reason(422), "Unprocessable Content");
+        assert_eq!(http_reason(429), "Too Many Requests");
+        assert_eq!(http_reason(500), "Internal Server Error");
+        assert_eq!(http_reason(502), "Bad Gateway");
+        assert_eq!(http_reason(503), "Service Unavailable");
+        assert_eq!(http_reason(507), "Insufficient Storage");
+    }
+
+    #[tokio::test]
+    async fn write_json_response_emits_415_unsupported_media_type_status_line() {
+        let mut s = CaptureStream(Vec::new());
+        let body = serde_json::json!({ "code": "unsupported_media_type" });
+        let res = write_json_response(&mut s, 415, &body, &[], false).await;
+        assert!(res.is_ok());
+        let wire = String::from_utf8_lossy(&s.0);
+        assert!(
+            wire.starts_with("HTTP/1.1 415 Unsupported Media Type\r\n"),
+            "unexpected status line: {wire}"
+        );
+    }
 }

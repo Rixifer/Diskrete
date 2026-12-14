@@ -324,30 +324,113 @@ pub fn probe_wfp_helper_status_json(pipe_name: &str) -> io::Result<Option<String
 #[cfg(unix)]
 mod platform_unix {
     use std::io;
-    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt as _, PermissionsExt};
     use std::os::unix::io::AsRawFd;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
-    pub(super) fn bind_0600_unix_listener(path: &Path) -> io::Result<tokio::net::UnixListener> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            match std::fs::symlink_metadata(parent) {
-                Ok(meta) => {
-                    if meta.file_type().is_symlink() || !meta.is_dir() {
+    static NEXT_STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
+    static UMASK_GUARD_LOCK: Mutex<()> = Mutex::new(());
+
+    struct StagingDirGuard(PathBuf);
+
+    impl Drop for StagingDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct UmaskRestoreGuard {
+        prev: libc::mode_t,
+    }
+
+    impl Drop for UmaskRestoreGuard {
+        fn drop(&mut self) {
+            // SAFETY: Restoring the process umask saved by `libc::umask(0o177)`.
+            unsafe {
+                let _ = libc::umask(self.prev);
+            }
+        }
+    }
+
+    fn bind_in_private_staging_dir(
+        parent: &Path,
+        path: &Path,
+    ) -> io::Result<Option<std::os::unix::net::UnixListener>> {
+        for _ in 0..16_u32 {
+            let seq = NEXT_STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+            let staging_dir = parent.join(format!(".i{seq:x}"));
+            let staged_sock = staging_dir.join("s");
+            if staged_sock.as_os_str().as_bytes().len() >= 103 {
+                return Ok(None);
+            }
+            let mut builder = std::fs::DirBuilder::new();
+            builder.mode(0o700);
+            match builder.create(&staging_dir) {
+                Ok(()) => {
+                    let _guard = StagingDirGuard(staging_dir.clone());
+                    let dir_meta = std::fs::symlink_metadata(&staging_dir)?;
+                    // SAFETY: `geteuid()` takes no pointers and returns the calling process's EUID.
+                    let our_uid = unsafe { libc::geteuid() };
+                    if dir_meta.file_type().is_symlink()
+                        || !dir_meta.is_dir()
+                        || dir_meta.uid() != our_uid
+                    {
                         return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "IPC parent directory cannot be a symlink or non-directory",
+                            io::ErrorKind::PermissionDenied,
+                            "IPC staging directory failed ownership/type verification",
                         ));
                     }
+                    std::fs::set_permissions(&staging_dir, std::fs::Permissions::from_mode(0o700))?;
+                    let listener = std::os::unix::net::UnixListener::bind(&staged_sock)?;
+                    std::fs::set_permissions(&staged_sock, std::fs::Permissions::from_mode(0o600))?;
+                    verify_unix_socket_mode_0600(&staged_sock)?;
+                    std::fs::rename(&staged_sock, path)?;
+                    return Ok(Some(listener));
                 }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    let mut builder = std::fs::DirBuilder::new();
-                    builder.recursive(true).mode(0o700);
-                    builder.create(parent)?;
-                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(err) => return Err(err),
             }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "exhausted IPC private staging directory attempts",
+        ))
+    }
+
+    fn bind_with_restrictive_umask(path: &Path) -> io::Result<std::os::unix::net::UnixListener> {
+        let _lock = UMASK_GUARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: Setting process umask to `0o177` ensures `bind()` creates the socket with `0o600`
+        // permissions atomically; `UmaskRestoreGuard` restores `prev` even on early return/unwind.
+        let prev = unsafe { libc::umask(0o177) };
+        let _restore = UmaskRestoreGuard { prev };
+        let listener = std::os::unix::net::UnixListener::bind(path)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        Ok(listener)
+    }
+
+    pub(super) fn bind_0600_unix_listener(path: &Path) -> io::Result<tokio::net::UnixListener> {
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        match std::fs::symlink_metadata(parent) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "IPC parent directory cannot be a symlink or non-directory",
+                    ));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let mut builder = std::fs::DirBuilder::new();
+                builder.recursive(true).mode(0o700);
+                builder.create(parent)?;
+            }
+            Err(err) => return Err(err),
         }
 
         if let Ok(meta) = std::fs::symlink_metadata(path) {
@@ -360,8 +443,10 @@ mod platform_unix {
             std::fs::remove_file(path)?;
         }
 
-        let std_listener = std::os::unix::net::UnixListener::bind(path)?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        let std_listener = match bind_in_private_staging_dir(parent, path)? {
+            Some(listener) => listener,
+            None => bind_with_restrictive_umask(path)?,
+        };
         verify_unix_socket_mode_0600(path)?;
         std_listener.set_nonblocking(true)?;
         tokio::net::UnixListener::from_std(std_listener)
@@ -445,20 +530,21 @@ mod platform_unix {
 mod platform_win {
     use core::ffi::c_void;
     use std::ffi::OsStr;
-    use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
+    use std::io;
     use std::os::windows::ffi::OsStrExt as _;
-    use std::os::windows::io::{AsRawHandle, FromRawHandle as _, OwnedHandle};
+    use std::os::windows::io::AsRawHandle;
     use std::pin::Pin;
     use std::task::{Context, Poll};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
     use tokio::net::windows::named_pipe::{
         ClientOptions, NamedPipeClient, NamedPipeServer, PipeMode, ServerOptions,
     };
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER,
-        ERROR_PIPE_BUSY, ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND,
+        ERROR_INSUFFICIENT_BUFFER, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_SUCCESS,
+        HANDLE, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
     use windows_sys::Win32::Security::{
@@ -471,10 +557,15 @@ mod platform_win {
         WinBuiltinAdministratorsSid, WinLocalSystemSid,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, OPEN_EXISTING,
-        SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+        CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED,
+        FILE_GENERIC_READ, OPEN_EXISTING, ReadFile, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+        WriteFile,
     };
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+    use windows_sys::Win32::System::Threading::{
+        CreateEventW, GetCurrentProcess, INFINITE, OpenProcessToken, ResetEvent,
+        WaitForSingleObject,
+    };
 
     use super::{compute_owner_acl_bytes, validate_access_allowed_ace_bounds};
 
@@ -482,11 +573,12 @@ mod platform_win {
 
     impl Drop for OwnedWinHandle {
         fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: `self.0` is an owned Win32 handle opened by `OpenProcessToken`.
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                // SAFETY: `self.0` is an owned Win32 kernel handle.
                 unsafe {
                     let _ = CloseHandle(self.0);
                 }
+                self.0 = core::ptr::null_mut();
             }
         }
     }
@@ -854,7 +946,179 @@ mod platform_win {
         Ok(())
     }
 
-    pub(super) fn probe_wfp_helper_status_json_impl(pipe_name: &str) -> io::Result<Option<String>> {
+    const WFP_PROBE_TIMEOUT_MS: u32 = 250;
+    const WFP_PROBE_MAX_BYTES: usize = 16 * 1024;
+    const WFP_PROBE_CHUNK_BYTES: usize = 4096;
+
+    fn remaining_probe_timeout_ms(started: Instant, timeout_ms: u32) -> u32 {
+        let budget = Duration::from_millis(u64::from(timeout_ms));
+        let rem = budget.saturating_sub(started.elapsed());
+        u32::try_from(rem.as_millis()).unwrap_or(u32::MAX)
+    }
+
+    fn wait_overlapped_timeout(
+        pipe: HANDLE,
+        ov: &mut OVERLAPPED,
+        timeout_ms: u32,
+    ) -> io::Result<u32> {
+        let mut transferred: u32 = 0;
+        // SAFETY: `ov.hEvent` is a valid manual-reset event created by `CreateEventW`.
+        let wait_rc = unsafe { WaitForSingleObject(ov.hEvent, timeout_ms) };
+        if wait_rc == WAIT_OBJECT_0 {
+            // SAFETY: `pipe` and `ov` remain valid until `GetOverlappedResult` completes.
+            if unsafe { GetOverlappedResult(pipe, ov, &raw mut transferred, 0) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            return Ok(transferred);
+        }
+        // SAFETY: Cancel pending overlapped I/O and await completion BEFORE returning so the
+        // kernel never accesses stack buffers after this function returns or handle closes.
+        unsafe {
+            let _ = CancelIoEx(pipe, ov);
+            let _ = WaitForSingleObject(ov.hEvent, INFINITE);
+            let _ = GetOverlappedResult(pipe, ov, &raw mut transferred, 0);
+        }
+        if wait_rc == WAIT_TIMEOUT {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "WFP helper Named Pipe probe timed out",
+            ));
+        }
+        Err(io::Error::last_os_error())
+    }
+
+    fn write_pipe_overlapped_timeout(
+        pipe: HANDLE,
+        event: HANDLE,
+        data: &[u8],
+        started: Instant,
+        timeout_ms: u32,
+    ) -> io::Result<()> {
+        let mut offset = 0_usize;
+        while offset < data.len() {
+            let Some(chunk) = data.get(offset..) else {
+                break;
+            };
+            let rem_ms = remaining_probe_timeout_ms(started, timeout_ms);
+            if rem_ms == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "WFP helper Named Pipe probe write timed out",
+                ));
+            }
+            // SAFETY: `event` is a valid manual-reset Win32 event.
+            if unsafe { ResetEvent(event) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: `OVERLAPPED` is a plain C struct zero-initialized before setting `hEvent`.
+            let mut ov: OVERLAPPED = unsafe { core::mem::zeroed() };
+            ov.hEvent = event;
+            let mut written: u32 = 0;
+            let len_u32 = u32::try_from(chunk.len()).unwrap_or(0);
+            // SAFETY: `pipe` is overlapped and `chunk` / `ov` remain live across `wait_overlapped_timeout`.
+            let ok =
+                unsafe { WriteFile(pipe, chunk.as_ptr(), len_u32, &raw mut written, &raw mut ov) };
+            let n = if ok != 0 {
+                usize::try_from(written).unwrap_or(0)
+            } else {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(i32::try_from(ERROR_IO_PENDING).unwrap_or(997)) {
+                    usize::try_from(wait_overlapped_timeout(pipe, &mut ov, rem_ms)?).unwrap_or(0)
+                } else {
+                    return Err(err);
+                }
+            };
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "WFP helper Named Pipe wrote zero bytes",
+                ));
+            }
+            offset = offset.saturating_add(n);
+        }
+        Ok(())
+    }
+
+    fn read_pipe_overlapped_line_timeout(
+        pipe: HANDLE,
+        event: HANDLE,
+        started: Instant,
+        timeout_ms: u32,
+    ) -> io::Result<String> {
+        let broken_pipe = i32::try_from(ERROR_BROKEN_PIPE).unwrap_or(109);
+        let no_data = i32::try_from(ERROR_NO_DATA).unwrap_or(232);
+        let mut line_buf = Vec::with_capacity(512);
+        let mut chunk = [0_u8; WFP_PROBE_CHUNK_BYTES];
+        loop {
+            let rem_ms = remaining_probe_timeout_ms(started, timeout_ms);
+            if rem_ms == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "WFP helper Named Pipe probe read timed out",
+                ));
+            }
+            // SAFETY: `event` is a valid manual-reset Win32 event.
+            if unsafe { ResetEvent(event) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: `OVERLAPPED` is a plain C struct zero-initialized before setting `hEvent`.
+            let mut ov: OVERLAPPED = unsafe { core::mem::zeroed() };
+            ov.hEvent = event;
+            let mut read_n: u32 = 0;
+            let cap = u32::try_from(chunk.len()).unwrap_or(4096);
+            // SAFETY: `pipe` is overlapped and `chunk` / `ov` remain live across `wait_overlapped_timeout`.
+            let ok =
+                unsafe { ReadFile(pipe, chunk.as_mut_ptr(), cap, &raw mut read_n, &raw mut ov) };
+            let n = if ok != 0 {
+                usize::try_from(read_n).unwrap_or(0)
+            } else {
+                let err = io::Error::last_os_error();
+                let raw = err.raw_os_error();
+                if raw == Some(i32::try_from(ERROR_IO_PENDING).unwrap_or(997)) {
+                    match wait_overlapped_timeout(pipe, &mut ov, rem_ms) {
+                        Ok(cnt) => usize::try_from(cnt).unwrap_or(0),
+                        Err(e)
+                            if e.raw_os_error() == Some(broken_pipe)
+                                || e.raw_os_error() == Some(no_data) =>
+                        {
+                            break;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                } else if raw == Some(broken_pipe) || raw == Some(no_data) {
+                    break;
+                } else {
+                    return Err(err);
+                }
+            };
+            if n == 0 {
+                break;
+            }
+            let slice = chunk.get(..n).unwrap_or(&[]);
+            if let Some(nl_pos) = slice.iter().position(|&b| b == b'\n') {
+                let before_nl = slice.get(..nl_pos).unwrap_or(&[]);
+                let take = WFP_PROBE_MAX_BYTES.saturating_sub(line_buf.len());
+                line_buf
+                    .extend_from_slice(before_nl.get(..take.min(before_nl.len())).unwrap_or(&[]));
+                break;
+            }
+            let take = WFP_PROBE_MAX_BYTES.saturating_sub(line_buf.len());
+            if take == 0 {
+                break;
+            }
+            line_buf.extend_from_slice(slice.get(..take.min(slice.len())).unwrap_or(&[]));
+            if line_buf.len() >= WFP_PROBE_MAX_BYTES {
+                break;
+            }
+        }
+        String::from_utf8(line_buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+
+    pub(super) fn probe_wfp_helper_status_json_inner(
+        pipe_name: &str,
+        verify_privileged_owner: bool,
+        timeout_ms: u32,
+    ) -> io::Result<Option<String>> {
         let mut wide: Vec<u16> = OsStr::new(pipe_name).encode_wide().collect();
         if wide.contains(&0) {
             return Err(io::Error::new(
@@ -868,8 +1132,9 @@ mod platform_win {
         const WIN_SECURITY_ANONYMOUS: u32 = 0x0000_0000;
         const WIN_SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
         // SAFETY: `wide` is NUL-terminated UTF-16 naming a validated local Windows Named Pipe.
-        // Request only `FILE_GENERIC_READ | FILE_WRITE_DATA` (omitting `FILE_CREATE_PIPE_INSTANCE`)
-        // and pass `SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS` to block server impersonation.
+        // Request only `FILE_GENERIC_READ | FILE_WRITE_DATA` (omitting `FILE_CREATE_PIPE_INSTANCE`),
+        // `FILE_FLAG_OVERLAPPED` for bounded timeout cancellation, and
+        // `SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS` to block server impersonation.
         let handle = unsafe {
             CreateFileW(
                 wide.as_ptr(),
@@ -877,7 +1142,10 @@ mod platform_win {
                 0,
                 core::ptr::null(),
                 OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL | WIN_SECURITY_SQOS_PRESENT | WIN_SECURITY_ANONYMOUS,
+                FILE_ATTRIBUTE_NORMAL
+                    | FILE_FLAG_OVERLAPPED
+                    | WIN_SECURITY_SQOS_PRESENT
+                    | WIN_SECURITY_ANONYMOUS,
                 core::ptr::null_mut(),
             )
         };
@@ -893,22 +1161,37 @@ mod platform_win {
             return Err(err);
         }
 
-        // SAFETY: `handle` is an owned Win32 handle returned by `CreateFileW`.
-        let owned = unsafe { OwnedHandle::from_raw_handle(handle) };
-        verify_wfp_pipe_owner_sid(owned.as_raw_handle())?;
-        let mut file = std::fs::File::from(owned);
-        file.write_all(b"{\"cmd\":\"status\"}\n")?;
-        file.flush()?;
+        let owned = OwnedWinHandle(handle);
+        if verify_privileged_owner {
+            verify_wfp_pipe_owner_sid(owned.0)?;
+        }
 
-        let mut reader = BufReader::new(file);
-        let mut line = String::new();
-        let _ = reader.by_ref().take(16 * 1024).read_line(&mut line)?;
+        // SAFETY: Creates a private manual-reset Win32 event closed by `OwnedWinHandle`.
+        let ev_raw = unsafe { CreateEventW(core::ptr::null(), 1, 0, core::ptr::null()) };
+        if ev_raw.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let event = OwnedWinHandle(ev_raw);
+        let started = Instant::now();
+
+        write_pipe_overlapped_timeout(
+            owned.0,
+            event.0,
+            b"{\"cmd\":\"status\"}\n",
+            started,
+            timeout_ms,
+        )?;
+        let line = read_pipe_overlapped_line_timeout(owned.0, event.0, started, timeout_ms)?;
         let trimmed = line.trim_end_matches(['\r', '\n']).to_owned();
         if trimmed.is_empty() {
             Ok(None)
         } else {
             Ok(Some(trimmed))
         }
+    }
+
+    pub(super) fn probe_wfp_helper_status_json_impl(pipe_name: &str) -> io::Result<Option<String>> {
+        probe_wfp_helper_status_json_inner(pipe_name, true, WFP_PROBE_TIMEOUT_MS)
     }
 
     pub(super) fn verify_pipe_client_owner(client: &NamedPipeClient) -> io::Result<()> {
@@ -1136,6 +1419,154 @@ mod tests {
 
             drop(listener);
             let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[cfg(all(not(miri), windows))]
+    #[test]
+    fn overlapped_wfp_probe_times_out_against_hung_pipe_without_blocking() {
+        use std::time::{Duration, Instant};
+
+        let missing = probe_wfp_helper_status_json(r"\\.\pipe\diskrete-nonexistent-wfp-probe-test")
+            .unwrap_or_else(|e| panic!("nonexistent pipe probe failed: {e}"));
+        assert_eq!(missing, None);
+
+        let uniq = format!(
+            r"\\.\pipe\diskrete-wfp-probe-hang-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let pipe_for_srv = uniq.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel();
+
+        let srv = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap_or_else(|e| panic!("tokio runtime build failed: {e}"));
+            rt.block_on(async move {
+                let server =
+                    platform_win::WinPipeListener::bind(&pipe_for_srv).unwrap_or_else(|e| {
+                        panic!("WinPipeListener::bind failed: {e}");
+                    });
+                let _ = ready_tx.send(());
+                let mut listener = server;
+                let _conn = listener.accept().await;
+                // Keep `_conn` alive without writing any reply until test finishes.
+                let _ = stop_rx.recv_timeout(Duration::from_secs(5));
+            });
+        });
+
+        let _ = ready_rx.recv();
+        let started = Instant::now();
+        let res = platform_win::probe_wfp_helper_status_json_inner(&uniq, false, 100);
+        let elapsed = started.elapsed();
+        let _ = stop_tx.send(());
+        let _ = srv.join();
+
+        assert!(
+            matches!(&res, Err(e) if e.kind() == io::ErrorKind::TimedOut),
+            "expected TimedOut from hung WFP pipe server, got {res:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "overlapped probe took too long to cancel and return: {elapsed:?}"
+        );
+    }
+
+    #[cfg(all(not(miri), unix))]
+    #[test]
+    fn unix_ipc_bind_in_permissive_parent_publishes_0600_socket_without_leftover_staging_dir() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap_or_else(|e| panic!("tokio runtime build failed: {e}"));
+
+        rt.block_on(async {
+            let uniq = format!(
+                "btipc-l22-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            );
+            let parent = std::env::temp_dir().join(&uniq);
+            std::fs::create_dir_all(&parent).unwrap_or_else(|e| panic!("mkdir parent: {e}"));
+            // Simulate a pre-existing permissive parent (like `/tmp`) where a direct
+            // `bind()` + `chmod(0600)` sequence would expose a world/group-accessible window.
+            std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755))
+                .unwrap_or_else(|e| panic!("chmod parent: {e}"));
+
+            let sock_path = parent.join("daemon.sock");
+            let ep = LocalIpcEndpoint::UnixSocket(sock_path.clone());
+            let mut listener = LocalIpcListener::bind(ep.clone())
+                .unwrap_or_else(|e| panic!("LocalIpcListener::bind failed: {e}"));
+            listener
+                .verify_owner_only_permissions()
+                .unwrap_or_else(|e| panic!("verify_owner_only_permissions failed: {e}"));
+
+            let meta = std::fs::symlink_metadata(&sock_path)
+                .unwrap_or_else(|e| panic!("symlink_metadata sock: {e}"));
+            assert_eq!(meta.mode() & 0o777, 0o600);
+
+            // Staging directory must have been cleaned up immediately after rename.
+            let extra_entries: Vec<_> = std::fs::read_dir(&parent)
+                .unwrap_or_else(|e| panic!("read_dir parent: {e}"))
+                .filter_map(Result::ok)
+                .map(|e| e.file_name())
+                .collect();
+            assert_eq!(extra_entries, vec![std::ffi::OsString::from("daemon.sock")]);
+
+            // Confirm the renamed bound socket accepts connections normally.
+            let cli_ep = ep.clone();
+            let cli = tokio::spawn(async move {
+                let mut stream = LocalIpcStream::connect(&cli_ep)
+                    .await
+                    .unwrap_or_else(|e| panic!("connect failed: {e}"));
+                stream
+                    .write_all(b"l22")
+                    .await
+                    .unwrap_or_else(|e| panic!("write failed: {e}"));
+                stream
+                    .flush()
+                    .await
+                    .unwrap_or_else(|e| panic!("flush failed: {e}"));
+            });
+            let mut srv = listener
+                .accept()
+                .await
+                .unwrap_or_else(|e| panic!("accept failed: {e}"));
+            let mut buf = [0_u8; 3];
+            srv.read_exact(&mut buf)
+                .await
+                .unwrap_or_else(|e| panic!("read_exact failed: {e}"));
+            assert_eq!(&buf, b"l22");
+            assert!(cli.await.is_ok());
+
+            drop(listener);
+            assert!(!sock_path.exists());
+
+            // Non-socket at IPC path must be refused without overwriting.
+            let regular = parent.join("not-a-sock");
+            std::fs::write(&regular, b"keep").unwrap_or_else(|e| panic!("write regular: {e}"));
+            let err = LocalIpcListener::bind(LocalIpcEndpoint::UnixSocket(regular.clone()))
+                .err()
+                .unwrap_or_else(|| panic!("must refuse replacing non-socket file"));
+            assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(
+                std::fs::read(&regular).ok().as_deref(),
+                Some(b"keep".as_slice())
+            );
+
+            let _ = std::fs::remove_dir_all(&parent);
         });
     }
 }

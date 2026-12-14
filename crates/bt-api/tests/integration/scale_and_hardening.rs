@@ -1020,3 +1020,138 @@ fn auth_store_o1_hashed_lookup_revocation_and_expiry() {
     );
     assert!(!store.is_token_active(Some(&first.token_id)));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ws_10k_cached_chunk_serialization_reused_across_clients_and_revisions() {
+    let clock = Arc::new(SimClock::new());
+    let harness = SimNetHarness::new(0x2130_CACA);
+    let (session, _disk) = boot_sim_session(
+        &harness,
+        &clock,
+        "lan0",
+        vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 93))],
+        0x2130_CACB,
+    )
+    .await;
+
+    let tmp = TempDirGuard::new("ws10kcache");
+    let auth = Arc::new(AuthStore::new(
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        RateLimitConfig::default(),
+    ));
+    let server = ControlPlaneServer::start(
+        session.clone(),
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        auth,
+        ControlServerConfig {
+            local_ipc: tmp.ipc("ws10kcache"),
+            security: SecurityConfig::default(),
+            lan_https: None,
+            lan_listener_override: None,
+            snapshot_tick_ms: 500,
+        },
+    )
+    .await
+    .unwrap_or_else(|e| panic!("server start failed: {e}"));
+
+    let snapshots = &server.runtime().snapshots;
+    let _ = snapshots.refresh_from_session(&session).await;
+
+    let views: Vec<TorrentView> = (1_u64..=10_000).map(sample_view).collect();
+    let rid1 = snapshots.apply_snapshot(views);
+
+    // 1. Pre-serialized cached chunk frames share identical Arc allocations across callers at rid1.
+    let cached_a = snapshots.build_cached_sync_chunks(0);
+    let cached_b = snapshots.build_cached_sync_chunks(0);
+    assert!(cached_a.len() > 1);
+    assert_eq!(cached_a.len(), cached_b.len());
+    for (a, b) in cached_a.iter().zip(cached_b.iter()) {
+        assert_eq!(a.rid, rid1);
+        assert!(Arc::ptr_eq(&a.json, &b.json));
+        assert!(Arc::ptr_eq(&a.ws_frame, &b.ws_frame));
+    }
+
+    // 2. Two WebSocket clients both receive the 10k full_update cleanly.
+    let client = ControlClient::for_local_ipc(server.local_ipc_endpoint().clone());
+    let mut ws1 = client
+        .connect_ws(Some(0))
+        .await
+        .unwrap_or_else(|e| panic!("ws1 connect failed: {e}"));
+    let mut ws2 = client
+        .connect_ws(Some(0))
+        .await
+        .unwrap_or_else(|e| panic!("ws2 connect failed: {e}"));
+
+    let pkt1 = ws1
+        .next_reassembled_delta_packet()
+        .await
+        .unwrap_or_else(|e| panic!("ws1 read failed: {e}"))
+        .unwrap_or_else(|| panic!("ws1 closed early"));
+    let pkt2 = ws2
+        .next_reassembled_delta_packet()
+        .await
+        .unwrap_or_else(|e| panic!("ws2 read failed: {e}"))
+        .unwrap_or_else(|| panic!("ws2 closed early"));
+    assert!(pkt1.frame.full_update);
+    assert!(pkt2.frame.full_update);
+    assert_eq!(pkt1.frame.rid, rid1);
+    assert_eq!(pkt2.frame.rid, rid1);
+    assert_eq!(pkt1.torrents.len(), 10_000);
+    assert_eq!(pkt2.torrents.len(), 10_000);
+
+    // 3. Apply incremental dirty update (modify #500, add #10001, remove #9999).
+    let mut mod_500 = snapshots
+        .get_torrent(TorrentId(500))
+        .unwrap_or_else(|| panic!("torrent 500 missing"));
+    mod_500.paused = true;
+    mod_500.ui_state = TorrentUiState::Paused;
+    mod_500.is_seeding = false;
+    let add_10001 = sample_view(10_001);
+    let rid2 = snapshots.apply_dirty_views([mod_500, add_10001], [TorrentId(9_999)]);
+    assert!(rid2 > rid1);
+
+    // Cached chunks for rid2 rebuild once and are reused thereafter.
+    let cached_r2_a = snapshots.build_cached_sync_chunks(0);
+    let cached_r2_b = snapshots.build_cached_sync_chunks(0);
+    assert_eq!(cached_r2_a.len(), cached_r2_b.len());
+    let r1_first = cached_a.first().unwrap_or_else(|| panic!("missing r1"));
+    let r2_first_a = cached_r2_a.first().unwrap_or_else(|| panic!("missing r2a"));
+    let r2_first_b = cached_r2_b.first().unwrap_or_else(|| panic!("missing r2b"));
+    assert_eq!(r2_first_a.rid, rid2);
+    assert!(!Arc::ptr_eq(&r1_first.json, &r2_first_a.json));
+    assert!(Arc::ptr_eq(&r2_first_a.json, &r2_first_b.json));
+
+    // Existing WS clients receive minimal delta patch (not full 10k rebuild), while a 3rd client
+    // connecting with since_rid=0 receives the updated 10,000-entry snapshot from the new cache!
+    let delta1 = tokio::time::timeout(Duration::from_secs(2), ws1.next_reassembled_delta_packet())
+        .await
+        .unwrap_or_else(|_| panic!("ws1 delta timeout"))
+        .unwrap_or_else(|e| panic!("ws1 delta err: {e}"))
+        .unwrap_or_else(|| panic!("ws1 closed"));
+    assert!(!delta1.frame.full_update);
+    assert_eq!(delta1.frame.rid, rid2);
+    assert_eq!(delta1.patches.len(), 1);
+    assert_eq!(delta1.torrents.len(), 1);
+    assert_eq!(delta1.frame.removed, vec![TorrentId(9_999)]);
+
+    let mut ws3 = client
+        .connect_ws(Some(0))
+        .await
+        .unwrap_or_else(|e| panic!("ws3 connect failed: {e}"));
+    let pkt3 = ws3
+        .next_reassembled_delta_packet()
+        .await
+        .unwrap_or_else(|e| panic!("ws3 read failed: {e}"))
+        .unwrap_or_else(|| panic!("ws3 closed early"));
+    assert!(pkt3.frame.full_update);
+    assert_eq!(pkt3.frame.rid, rid2);
+    assert_eq!(pkt3.torrents.len(), 10_000);
+    assert!(pkt3.torrents.iter().any(|t| t.id == 10_001));
+    assert!(!pkt3.torrents.iter().any(|t| t.id == 9_999));
+
+    drop(ws1);
+    drop(ws2);
+    drop(ws3);
+    server.shutdown().await;
+    session.shutdown().await;
+}

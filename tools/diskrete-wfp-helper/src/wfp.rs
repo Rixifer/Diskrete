@@ -592,10 +592,25 @@ mod platform {
         }
 
         pub(super) fn uninstall_persistent(&mut self) -> io::Result<()> {
-            self.clear_permit()?;
-            uninstall_persistent_block_impl()?;
-            self.persistent_installed = false;
-            Ok(())
+            let engine = &self.engine;
+            super::uninstall_persistent_with(
+                &mut self.vpn_ids,
+                &mut self.loopback_ids,
+                &mut self.active_vpn_luid,
+                &mut self.persistent_installed,
+                |ids| {
+                    let tx = WfpTransaction::begin(engine)?;
+                    for &id in ids {
+                        // SAFETY: `engine.0` is open and `id` was returned by `FwpmFilterAdd0`.
+                        let rc = unsafe { FwpmFilterDeleteById0(engine.0, id) };
+                        if rc != 0 && rc != FWP_E_FILTER_NOT_FOUND {
+                            return Err(wfp_err("FwpmFilterDeleteById0", rc));
+                        }
+                    }
+                    tx.commit()
+                },
+                uninstall_persistent_block_impl,
+            )
         }
 
         pub(super) fn status(&self) -> WfpStatus {
@@ -621,6 +636,55 @@ mod platform {
             }
         }
     }
+}
+
+fn uninstall_persistent_with<D, U>(
+    vpn_ids: &mut Vec<u64>,
+    loopback_ids: &mut Vec<u64>,
+    active_vpn_luid: &mut Option<u64>,
+    persistent_installed: &mut bool,
+    mut delete_dynamic_ids: D,
+    mut uninstall_persistent_objects: U,
+) -> io::Result<()>
+where
+    D: FnMut(&[u64]) -> io::Result<()>,
+    U: FnMut() -> io::Result<()>,
+{
+    let mut ids_to_delete = Vec::with_capacity(vpn_ids.len().saturating_add(loopback_ids.len()));
+    ids_to_delete.extend_from_slice(vpn_ids);
+    ids_to_delete.extend_from_slice(loopback_ids);
+    if !ids_to_delete.is_empty() {
+        delete_dynamic_ids(&ids_to_delete)?;
+        vpn_ids.clear();
+        loopback_ids.clear();
+    }
+    *active_vpn_luid = None;
+    uninstall_persistent_objects()?;
+    *persistent_installed = false;
+    Ok(())
+}
+
+#[doc(hidden)]
+pub fn uninstall_persistent_with_for_tests<D, U>(
+    vpn_ids: &mut Vec<u64>,
+    loopback_ids: &mut Vec<u64>,
+    active_vpn_luid: &mut Option<u64>,
+    persistent_installed: &mut bool,
+    delete_dynamic_ids: D,
+    uninstall_persistent_objects: U,
+) -> io::Result<()>
+where
+    D: FnMut(&[u64]) -> io::Result<()>,
+    U: FnMut() -> io::Result<()>,
+{
+    uninstall_persistent_with(
+        vpn_ids,
+        loopback_ids,
+        active_vpn_luid,
+        persistent_installed,
+        delete_dynamic_ids,
+        uninstall_persistent_objects,
+    )
 }
 
 /// Installs persistent App-ID-scoped block-all WFP filters for `exe_path`.

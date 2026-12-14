@@ -942,15 +942,30 @@ fn parse_tar_headers(
         let raw_prefix = read_c_string_lossy(block.get(345..500).unwrap_or(&[]));
 
         let data_start = offset.saturating_add(512);
-        let padded_len_u64 = header_size
+        let data_end_exact =
+            data_start.saturating_add(usize::try_from(header_size).unwrap_or(usize::MAX));
+        let is_meta_entry = matches!(typeflag, b'x' | b'g' | b'L');
+        let pax_size_opt = if is_meta_entry {
+            None
+        } else {
+            next_pax_size.take()
+        };
+        let remaining_u64 = u64::try_from(bytes.len().saturating_sub(data_start)).unwrap_or(0);
+        let skip_size = if header_size == 0
+            && let Some(pax_sz) = pax_size_opt
+            && pax_sz <= remaining_u64
+        {
+            pax_sz
+        } else {
+            header_size
+        };
+        let padded_len_u64 = skip_size
             .div_ceil(512)
             .checked_mul(512)
             .ok_or(ArchiveInspectError::CompressionBomb)?;
         let padded_len = usize::try_from(padded_len_u64).map_err(|_| {
             ArchiveInspectError::MalformedArchive("TAR entry offset overflow".to_owned())
         })?;
-        let data_end_exact =
-            data_start.saturating_add(usize::try_from(header_size).unwrap_or(usize::MAX));
         let next_offset = data_start
             .checked_add(padded_len)
             .filter(|&n| n <= bytes.len())
@@ -989,7 +1004,7 @@ fn parse_tar_headers(
                 } else {
                     format!("{raw_prefix}/{raw_name}")
                 };
-                let effective_size = next_pax_size.take().unwrap_or(header_size);
+                let effective_size = pax_size_opt.unwrap_or(header_size);
                 let is_dir = typeflag == b'5' || effective_path.ends_with('/');
                 let is_symlink = matches!(typeflag, b'1' | b'2');
                 let keep_going = acc.push_entry(
@@ -1245,6 +1260,7 @@ fn parse_rar4_headers(
         } else {
             0
         };
+        let mut skip_data_size = add_size;
 
         if head_type == 0x74 {
             let mut pack_size = add_size;
@@ -1253,6 +1269,11 @@ fn parse_rar4_headers(
             let attrs = read_le_u32(bytes, pos.saturating_add(28)).unwrap_or(0);
             let mut name_off = pos.saturating_add(32);
             if (head_flags & 0x0100) != 0 {
+                if head_size < 40 {
+                    return Err(ArchiveInspectError::MalformedArchive(
+                        "truncated RAR4 LHD_LARGE header".to_owned(),
+                    ));
+                }
                 let high_pack = u64::from(read_le_u32(bytes, name_off).unwrap_or(0));
                 let high_unp =
                     u64::from(read_le_u32(bytes, name_off.saturating_add(4)).unwrap_or(0));
@@ -1260,6 +1281,7 @@ fn parse_rar4_headers(
                 unp_size |= high_unp << 32;
                 name_off = name_off.saturating_add(8);
             }
+            skip_data_size = pack_size;
             let name_end = name_off
                 .saturating_add(name_size)
                 .min(pos.saturating_add(head_size));
@@ -1278,7 +1300,7 @@ fn parse_rar4_headers(
         }
         let step_u64 = u64::try_from(head_size)
             .ok()
-            .and_then(|h| h.checked_add(add_size))
+            .and_then(|h| h.checked_add(skip_data_size))
             .ok_or(ArchiveInspectError::CompressionBomb)?;
         let step = usize::try_from(step_u64).map_err(|_| {
             ArchiveInspectError::MalformedArchive("RAR4 block step overflow".to_owned())
@@ -1331,9 +1353,13 @@ fn parse_rar5_headers(
 
         let header_type = read_rar5_vint(bytes, &mut cur).unwrap_or(0);
         let header_flags = read_rar5_vint(bytes, &mut cur).unwrap_or(0);
-        if (header_flags & 0x0001) != 0 {
-            let _extra_size = read_rar5_vint(bytes, &mut cur);
-        }
+        let extra_size = if (header_flags & 0x0001) != 0 {
+            read_rar5_vint(bytes, &mut cur)
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(0)
+        } else {
+            0
+        };
         let data_size = if (header_flags & 0x0002) != 0 {
             read_rar5_vint(bytes, &mut cur).unwrap_or(0)
         } else {
@@ -1350,6 +1376,35 @@ fn parse_rar5_headers(
             break;
         }
         if header_type == 2 {
+            let mut is_encrypted = false;
+            let mut body_limit = header_end;
+            if extra_size > 0 && extra_size <= header_end.saturating_sub(cur) {
+                let extra_start = header_end.saturating_sub(extra_size);
+                body_limit = extra_start;
+                let mut ex_cur = extra_start;
+                while ex_cur < header_end {
+                    let Some(rec_sz_u64) = read_rar5_vint(bytes, &mut ex_cur) else {
+                        break;
+                    };
+                    let Ok(rec_sz) = usize::try_from(rec_sz_u64) else {
+                        break;
+                    };
+                    let Some(rec_end) = ex_cur.checked_add(rec_sz).filter(|&e| e <= header_end)
+                    else {
+                        break;
+                    };
+                    let Some(rec_type) = read_rar5_vint(bytes, &mut ex_cur) else {
+                        break;
+                    };
+                    // `FHEXTRA_CRYPT` (0x01) marks per-file encryption in RAR5 extra records.
+                    if rec_type == 0x01
+                        || (rec_type == 0x03 && rec_end.saturating_sub(ex_cur) >= 34)
+                    {
+                        is_encrypted = true;
+                    }
+                    ex_cur = rec_end;
+                }
+            }
             let file_flags = read_rar5_vint(bytes, &mut cur).unwrap_or(0);
             let unpacked_size = read_rar5_vint(bytes, &mut cur).unwrap_or(0);
             let _attributes = read_rar5_vint(bytes, &mut cur);
@@ -1364,11 +1419,11 @@ fn parse_rar5_headers(
             let name_len = read_rar5_vint(bytes, &mut cur)
                 .and_then(|v| usize::try_from(v).ok())
                 .unwrap_or(0);
-            let name_end = cur.saturating_add(name_len).min(header_end);
+            let name_end = cur.saturating_add(name_len).min(body_limit);
             let path =
                 String::from_utf8_lossy(bytes.get(cur..name_end).unwrap_or(&[])).into_owned();
             let is_dir = (file_flags & 0x0001) != 0;
-            if !acc.push_entry(path, data_size, unpacked_size, is_dir, false, false)? {
+            if !acc.push_entry(path, data_size, unpacked_size, is_dir, false, is_encrypted)? {
                 break;
             }
         }
@@ -1626,5 +1681,151 @@ mod tests {
             "expected warning for unparsed 7z section before kFilesInfo, got {:?}",
             sz_res.warnings
         );
+    }
+
+    #[test]
+    fn m19_tar_pax_size_rar4_lhd_large_and_rar5_encrypted_file() {
+        // 1a) TAR PAX size=1024 with ustar header_size=0 skips 1024 payload bytes without desync.
+        let pax_rec = b"13 size=1024\n";
+        let pax_hdr = build_ustar_header("PaxHeader/big.bin", pax_rec.len() as u64, b'x');
+        let mut tar_pax = Vec::new();
+        tar_pax.extend_from_slice(&pax_hdr);
+        let mut pax_blk = [0_u8; 512];
+        if let Some(dst) = pax_blk.get_mut(..pax_rec.len()) {
+            dst.copy_from_slice(pax_rec);
+        }
+        tar_pax.extend_from_slice(&pax_blk);
+        tar_pax.extend_from_slice(&build_ustar_header("big.bin", 0, b'0'));
+        tar_pax.extend_from_slice(&[0x41_u8; 1024]);
+        tar_pax.extend_from_slice(&build_ustar_header("second.exe", 0, b'0'));
+        tar_pax.extend_from_slice(&[0_u8; 1024]);
+        let tar_listing =
+            inspect_archive_headers(&tar_pax, "pax.tar", &ArchiveInspectLimits::default())
+                .unwrap_or_else(|e| panic!("tar pax inspect failed: {e}"));
+        assert_eq!(tar_listing.entries.len(), 2);
+        assert_eq!(
+            tar_listing.entries.first().map(|e| e.uncompressed_size),
+            Some(1024)
+        );
+        assert_eq!(
+            tar_listing.entries.get(1).map(|e| e.path.as_str()),
+            Some("second.exe")
+        );
+        assert!(
+            tar_listing
+                .entries
+                .get(1)
+                .is_some_and(|e| e.is_executable_or_script)
+        );
+
+        // 1b) TAR PAX >8 GiB size header with ustar header_size=0 reports >8 GiB safely.
+        let huge_rec = b"19 size=9000000000\n";
+        let mut tar_huge = Vec::new();
+        tar_huge.extend_from_slice(&build_ustar_header(
+            "PaxHeader/huge.iso",
+            huge_rec.len() as u64,
+            b'x',
+        ));
+        let mut huge_blk = [0_u8; 512];
+        if let Some(dst) = huge_blk.get_mut(..huge_rec.len()) {
+            dst.copy_from_slice(huge_rec);
+        }
+        tar_huge.extend_from_slice(&huge_blk);
+        tar_huge.extend_from_slice(&build_ustar_header("huge.iso", 0, b'0'));
+        tar_huge.extend_from_slice(&[0_u8; 1024]);
+        let huge_listing =
+            inspect_archive_headers(&tar_huge, "huge.tar", &ArchiveInspectLimits::default())
+                .unwrap_or_else(|e| panic!("tar >8GiB pax inspect failed: {e}"));
+        assert_eq!(huge_listing.entries.len(), 1);
+        assert_eq!(
+            huge_listing.entries.first().map(|e| e.uncompressed_size),
+            Some(9_000_000_000)
+        );
+
+        // 2) RAR4 LHD_LARGE (0x0100) with high_pack > 0 skips full 64-bit pack_size instead of overflowing/desyncing.
+        let mut rar4 = b"Rar!\x1A\x07\x00".to_vec();
+        let name = b"big4.bin";
+        let head_size = 40_u16.saturating_add(u16::try_from(name.len()).unwrap_or(0));
+        let mut hdr = vec![0_u8; usize::from(head_size)];
+        if let Some(b) = hdr.get_mut(2) {
+            *b = 0x74; // FILE_HEAD
+        }
+        if let Some(s) = hdr.get_mut(3..5) {
+            s.copy_from_slice(&0x0100_u16.to_le_bytes()); // LHD_LARGE
+        }
+        if let Some(s) = hdr.get_mut(5..7) {
+            s.copy_from_slice(&head_size.to_le_bytes());
+        }
+        if let Some(s) = hdr.get_mut(7..11) {
+            s.copy_from_slice(&0_u32.to_le_bytes()); // low pack = 0
+        }
+        if let Some(s) = hdr.get_mut(11..15) {
+            s.copy_from_slice(&0_u32.to_le_bytes()); // low unp = 0
+        }
+        if let Some(s) = hdr.get_mut(26..28) {
+            s.copy_from_slice(&(u16::try_from(name.len()).unwrap_or(0)).to_le_bytes());
+        }
+        if let Some(s) = hdr.get_mut(32..36) {
+            s.copy_from_slice(&1_u32.to_le_bytes()); // high_pack = 1 => 4 GiB packed!
+        }
+        if let Some(s) = hdr.get_mut(36..40) {
+            s.copy_from_slice(&1_u32.to_le_bytes());
+        }
+        if let Some(s) = hdr.get_mut(40..) {
+            s.copy_from_slice(name);
+        }
+        rar4.extend_from_slice(&hdr);
+        // Second entry starts immediately if high_pack wasn't skipped; with LHD_LARGE skip of 4 GiB,
+        // the loop advances past `bytes.len()` rather than reading trailing garbage as a second header.
+        rar4.extend_from_slice(&[0_u8; 32]);
+        let rar4_res =
+            inspect_archive_headers(&rar4, "large.rar", &ArchiveInspectLimits::default())
+                .unwrap_or_else(|e| panic!("rar4 inspect failed: {e}"));
+        assert_eq!(rar4_res.entries.len(), 1);
+        assert_eq!(
+            rar4_res.entries.first().map(|e| e.compressed_size),
+            Some(1_u64 << 32)
+        );
+
+        // 3) RAR5 file header with FHEXTRA_CRYPT (0x01) marks `is_encrypted = true` (while HTIME 0x03 stays false).
+        let build_rar5_file = |fname: &[u8], extra_rec_type: u8, extra_payload_len: usize| {
+            let mut body = Vec::new();
+            body.push(2); // header_type = File
+            body.push(0x01); // header_flags = HFL_EXTRA
+            let mut extra = Vec::new();
+            extra.push(u8::try_from(extra_payload_len.saturating_add(1)).unwrap_or(1));
+            extra.push(extra_rec_type);
+            extra.extend(std::iter::repeat_n(0_u8, extra_payload_len));
+            body.push(u8::try_from(extra.len()).unwrap_or(0)); // extra_size
+            body.push(0); // file_flags
+            body.push(10); // unpacked_size
+            body.push(0); // attributes
+            body.push(0); // comp_info
+            body.push(0); // host_os
+            body.push(u8::try_from(fname.len()).unwrap_or(0));
+            body.extend_from_slice(fname);
+            body.extend_from_slice(&extra);
+            let mut blk = vec![0_u8; 4]; // crc32
+            blk.push(u8::try_from(body.len()).unwrap_or(0));
+            blk.extend_from_slice(&body);
+            blk
+        };
+        let mut rar5 = b"Rar!\x1A\x07\x01\x00".to_vec();
+        rar5.extend_from_slice(&build_rar5_file(b"secret.bin", 0x01, 4));
+        rar5.extend_from_slice(&build_rar5_file(b"plain.bin", 0x03, 5));
+        let rar5_res =
+            inspect_archive_headers(&rar5, "mixed5.rar", &ArchiveInspectLimits::default())
+                .unwrap_or_else(|e| panic!("rar5 mixed inspect failed: {e}"));
+        assert_eq!(rar5_res.entries.len(), 2);
+        assert_eq!(
+            rar5_res.entries.first().map(|e| e.path.as_str()),
+            Some("secret.bin")
+        );
+        assert!(rar5_res.entries.first().is_some_and(|e| e.is_encrypted));
+        assert_eq!(
+            rar5_res.entries.get(1).map(|e| e.path.as_str()),
+            Some("plain.bin")
+        );
+        assert!(rar5_res.entries.get(1).is_some_and(|e| !e.is_encrypted));
     }
 }

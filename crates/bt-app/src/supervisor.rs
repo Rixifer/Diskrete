@@ -18,6 +18,7 @@ use bt_sys::process::{ChildProcessGroup, spawn_in_process_group};
 #[cfg(not(target_os = "macos"))]
 use bt_sys::sandbox::{SandboxPolicy, apply_current_process_sandbox};
 use tokio::sync::watch;
+use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::daemon::{
     ALREADY_RUNNING_EXIT_CODE, AppError, BootstrapTokens, DaemonConfig, MAX_GRACEFUL_SHUTDOWN_MS,
@@ -48,15 +49,16 @@ pub fn desktop_ui_token_path(data_dir: &Path) -> PathBuf {
 /// Reads a `DesktopUi` bootstrap token from a specific file path, returning `Ok(None)` when absent.
 pub fn read_desktop_ui_token_file(path: &Path) -> Result<Option<String>, AppError> {
     match std::fs::read_to_string(path) {
-        Ok(raw) => {
-            let trimmed = raw.trim().to_owned();
+        Ok(raw_str) => {
+            let raw = Zeroizing::new(raw_str);
+            let trimmed = raw.trim();
             if trimmed.is_empty() || trimmed.len() > 256 {
                 return Err(AppError::InvalidArgs(format!(
                     "invalid desktop UI token file '{}'",
                     path.display()
                 )));
             }
-            Ok(Some(trimmed))
+            Ok(Some(trimmed.to_owned()))
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(AppError::Lock(err)),
@@ -132,6 +134,31 @@ impl ManagedEngine {
     }
 }
 
+fn apply_respawn_prefer_persisted(cfg: &mut SupervisorConfig, restart_required: bool) {
+    if restart_required {
+        cfg.daemon_config.prefer_persisted_network = true;
+    }
+}
+
+struct ZeroizingBootstrapTokens(BootstrapTokens);
+
+impl ZeroizingBootstrapTokens {
+    fn wipe_secrets(&mut self) {
+        if let Some(ref mut tok) = self.0.admin_token {
+            tok.zeroize();
+        }
+        if let Some(ref mut tok) = self.0.desktop_token {
+            tok.zeroize();
+        }
+    }
+}
+
+impl Drop for ZeroizingBootstrapTokens {
+    fn drop(&mut self) {
+        self.wipe_secrets();
+    }
+}
+
 fn spawn_supervised_engine(
     cfg: &SupervisorConfig,
     ipc: &LocalIpcEndpoint,
@@ -157,16 +184,20 @@ fn spawn_supervised_engine(
         ));
     };
 
-    let payload = BootstrapTokens {
+    let payload = ZeroizingBootstrapTokens(BootstrapTokens {
         admin_token: Some(admin_token.to_owned()),
         desktop_token: Some(desktop_token.to_owned()),
-    };
-    let encoded = serde_json::to_vec(&payload)
-        .map_err(|e| AppError::InvalidArgs(format!("failed serializing bootstrap tokens: {e}")))?;
+    });
+    let encoded =
+        Zeroizing::new(serde_json::to_vec(&payload.0).map_err(|e| {
+            AppError::InvalidArgs(format!("failed serializing bootstrap tokens: {e}"))
+        })?);
+    drop(payload);
     let write_res = stdin
         .write_all(&encoded)
         .and_then(|()| stdin.write_all(b"\n"))
         .and_then(|()| stdin.flush());
+    drop(encoded);
     drop(stdin);
     if let Err(err) = write_res {
         let _ = group.terminate(1);
@@ -450,14 +481,15 @@ pub async fn run_supervisor(mut cfg: SupervisorConfig) -> Result<ExitCode, AppEr
         }
     }
 
-    let admin_token = generate_random_token()?;
-    let desktop_token = generate_random_token()?;
+    let admin_token = Zeroizing::new(generate_random_token()?);
+    let desktop_token = Zeroizing::new(generate_random_token()?);
     let ipc = cfg
         .daemon_config
         .local_ipc
         .clone()
         .unwrap_or_else(|| LocalIpcEndpoint::from_data_dir(&cfg.daemon_config.data_dir));
-    let admin_client = ControlClient::for_local_ipc(ipc.clone()).with_bearer_token(&admin_token);
+    let admin_client =
+        ControlClient::for_local_ipc(ipc.clone()).with_bearer_token(admin_token.as_str());
     let (mut shutdown_rx, mut ctrl_rx) = spawn_shutdown_signal_watcher(cfg.watch_stdin);
 
     let mut engine = Some(spawn_supervised_engine(
@@ -586,6 +618,7 @@ pub async fn run_supervisor(mut cfg: SupervisorConfig) -> Result<ExitCode, AppEr
                 break;
             }
             crash_backoff = Duration::from_millis(200);
+            apply_respawn_prefer_persisted(&mut cfg, status.restart_required);
             let mut next_eng = spawn_supervised_engine(&cfg, &ipc, &admin_token, &desktop_token)?;
             match wait_for_engine_ready(&mut next_eng, &admin_client, &mut shutdown_rx).await {
                 EngineStartupState::Ready => {
@@ -852,5 +885,76 @@ impl SupervisorHandle {
             elapsed_ms,
             within_3s_budget: elapsed_ms <= MAX_GRACEFUL_SHUTDOWN_MS.saturating_add(50),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn supervisor_respawn_enables_prefer_persisted_network_cli_flag() {
+        let mut cfg = SupervisorConfig::from_daemon_config(
+            DaemonConfig {
+                data_dir: PathBuf::from("bt-sup-unit-test"),
+                prefer_persisted_network: false,
+                ..DaemonConfig::default()
+            },
+            PathBuf::from("diskreted"),
+            false,
+        );
+        let initial_args = engine_cli_args_from_config(&cfg.daemon_config, None);
+        assert!(
+            !initial_args
+                .iter()
+                .any(|a| a == "--prefer-persisted-network"),
+            "initial args should reflect prefer_persisted_network=false"
+        );
+
+        apply_respawn_prefer_persisted(&mut cfg, false);
+        assert!(
+            !cfg.daemon_config.prefer_persisted_network,
+            "non-network respawns (save-root approval or crash) must keep prefer_persisted_network=false"
+        );
+        let non_net_respawn_args = engine_cli_args_from_config(&cfg.daemon_config, None);
+        assert!(
+            !non_net_respawn_args
+                .iter()
+                .any(|a| a == "--prefer-persisted-network"),
+            "non-network respawn args must omit --prefer-persisted-network, got {non_net_respawn_args:?}"
+        );
+
+        apply_respawn_prefer_persisted(&mut cfg, true);
+        assert!(cfg.daemon_config.prefer_persisted_network);
+        let respawn_args = engine_cli_args_from_config(&cfg.daemon_config, None);
+        assert!(
+            respawn_args
+                .iter()
+                .any(|a| a == "--prefer-persisted-network"),
+            "restart_required respawn args must pass --prefer-persisted-network, got {respawn_args:?}"
+        );
+    }
+
+    #[test]
+    fn bootstrap_tokens_and_encoded_payload_zeroize_secrets_on_wipe() {
+        let mut payload = ZeroizingBootstrapTokens(BootstrapTokens {
+            admin_token: Some("admin_secret_tok_987654".to_owned()),
+            desktop_token: Some("desktop_secret_tok_123456".to_owned()),
+        });
+        let encoded = Zeroizing::new(
+            serde_json::to_vec(&payload.0)
+                .unwrap_or_else(|e| panic!("serialize bootstrap tokens: {e}")),
+        );
+        assert!(encoded.windows(16).any(|w| w == b"admin_secret_tok"));
+        payload.wipe_secrets();
+        assert!(payload.0.admin_token.as_deref().is_some_and(str::is_empty));
+        assert!(
+            payload
+                .0
+                .desktop_token
+                .as_deref()
+                .is_some_and(str::is_empty)
+        );
+        drop(encoded);
     }
 }

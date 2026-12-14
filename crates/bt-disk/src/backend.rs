@@ -845,6 +845,9 @@ fn configure_new_file(
             }
             #[cfg(windows)]
             {
+                // Mark sparse before `set_len(len)` so NTFS does not synchronously zero-fill up to
+                // out-of-order write offsets.
+                let _ = bt_sys::fs::try_set_sparse(file);
                 if len > 0 {
                     file.set_len(len).map_err(io_to_disk)?;
                 }

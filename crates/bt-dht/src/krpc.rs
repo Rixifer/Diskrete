@@ -3,7 +3,9 @@
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-use bt_bencode::{BencodeDict, BencodeValue, DecodeLimits, DecodeMode, decode, encode_value};
+use bt_bencode::{
+    BencodeDict, BencodeValue, DecodeLimits, DecodeMode, decode, encode_bytes, encode_value,
+};
 use bt_metainfo::InfoHashV1;
 use bt_wire::normalize_ip;
 
@@ -565,6 +567,7 @@ pub fn encode_krpc_query(
     }
 
     let mut args = BTreeMap::new();
+    let mut raw_v_for_args: Option<&[u8]> = None;
     let q_name: &[u8] = match query {
         KrpcQuery::Ping { sender_id } => {
             args.insert(b"id".to_vec(), BencodeValue::Bytes(sender_id.0.to_vec()));
@@ -644,8 +647,8 @@ pub fn encode_krpc_query(
         } => {
             args.insert(b"id".to_vec(), BencodeValue::Bytes(sender_id.0.to_vec()));
             args.insert(b"token".to_vec(), BencodeValue::Bytes(token.clone()));
-            if let Ok(doc) = decode(raw_v, DecodeMode::LenientV1, DecodeLimits::dht()) {
-                args.insert(b"v".to_vec(), doc.root().to_owned_value());
+            if validate_bep44_value(raw_v).is_ok() {
+                raw_v_for_args = Some(raw_v.as_slice());
             }
             if let Some(pk) = public_key {
                 args.insert(b"k".to_vec(), BencodeValue::Bytes(pk.to_vec()));
@@ -671,9 +674,39 @@ pub fn encode_krpc_query(
         }
     };
 
+    let args_bytes =
+        encode_dict_with_raw_entry(args, raw_v_for_args.map(|rv| (b"v".as_slice(), rv)));
     root.insert(b"q".to_vec(), BencodeValue::Bytes(q_name.to_vec()));
-    root.insert(b"a".to_vec(), BencodeValue::Dict(args));
-    encode_value(&BencodeValue::Dict(root))
+    encode_dict_with_raw_entry(root, Some((b"a".as_slice(), &args_bytes)))
+}
+
+fn encode_dict_with_raw_entry(
+    mut entries: BTreeMap<Vec<u8>, BencodeValue>,
+    raw_entry: Option<(&[u8], &[u8])>,
+) -> Vec<u8> {
+    if let Some((rk, _)) = raw_entry {
+        entries.remove(rk);
+    }
+    let mut out = Vec::new();
+    out.push(b'd');
+    let mut pending_raw = raw_entry;
+    for (k, v) in entries {
+        if let Some((rk, rv)) = pending_raw
+            && rk < k.as_slice()
+        {
+            encode_bytes(rk, &mut out);
+            out.extend_from_slice(rv);
+            pending_raw = None;
+        }
+        encode_bytes(&k, &mut out);
+        out.extend_from_slice(&encode_value(&v));
+    }
+    if let Some((rk, rv)) = pending_raw {
+        encode_bytes(rk, &mut out);
+        out.extend_from_slice(rv);
+    }
+    out.push(b'e');
+    out
 }
 
 fn insert_want(args: &mut BTreeMap<Vec<u8>, BencodeValue>, want: KrpcWant) {
@@ -742,11 +775,11 @@ pub fn encode_krpc_response(
             .collect();
         r.insert(b"values".to_vec(), BencodeValue::List(vals));
     }
-    if let Some(ref raw_v) = resp.raw_v
-        && let Ok(doc) = decode(raw_v, DecodeMode::LenientV1, DecodeLimits::dht())
-    {
-        r.insert(b"v".to_vec(), doc.root().to_owned_value());
-    }
+    let raw_v_entry = resp
+        .raw_v
+        .as_deref()
+        .filter(|rv| validate_bep44_value(rv).is_ok())
+        .map(|rv| (b"v".as_slice(), rv));
     if let Some(pk) = resp.public_key {
         r.insert(b"k".to_vec(), BencodeValue::Bytes(pk.to_vec()));
     }
@@ -770,8 +803,8 @@ pub fn encode_krpc_response(
         r.insert(b"num".to_vec(), BencodeValue::Int(i64::from(num)));
     }
 
-    root.insert(b"r".to_vec(), BencodeValue::Dict(r));
-    encode_value(&BencodeValue::Dict(root))
+    let r_bytes = encode_dict_with_raw_entry(r, raw_v_entry);
+    encode_dict_with_raw_entry(root, Some((b"r".as_slice(), &r_bytes)))
 }
 
 /// Encodes a KRPC error packet (`"y": "e"`).

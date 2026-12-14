@@ -49,6 +49,19 @@ fn token_ttl_remaining_dur(runtime: &ApiRuntime, auth_token_id: Option<&str>) ->
     Some(Duration::from_millis(exp_ms.saturating_sub(now_ms)))
 }
 
+async fn write_close_frame_bounded<S: StreamIo>(
+    stream: &mut S,
+    close_code: Option<u16>,
+    timeout: Duration,
+) {
+    let pkt = match close_code {
+        Some(code) => encode_ws_frame(WsOpcode::Close, &code.to_be_bytes(), None),
+        None => encode_ws_frame(WsOpcode::Close, &[], None),
+    };
+    let _ = tokio::time::timeout(timeout, stream.write_all_bytes(&pkt)).await;
+    let _ = tokio::time::timeout(timeout, stream.flush_stream()).await;
+}
+
 async fn write_all_and_flush_bounded<S: StreamIo>(
     stream: &mut S,
     bytes: &[u8],
@@ -320,23 +333,9 @@ async fn send_ws_sync_packets_bounded<S: StreamIo>(
     shutdown_rx: &mut watch::Receiver<bool>,
     runtime: &ApiRuntime,
 ) -> bool {
-    let packets = runtime.snapshots.build_sync_packets(since_rid);
-    for pkt in packets {
-        let Ok(json) = serde_json::to_vec(&pkt) else {
-            let close_pkt = encode_ws_frame(WsOpcode::Close, &1011_u16.to_be_bytes(), None);
-            let _ = write_all_and_flush_bounded(
-                stream,
-                &close_pkt,
-                write_timeout,
-                auth_token_id,
-                rev_rx,
-                shutdown_rx,
-                runtime,
-            )
-            .await;
-            return false;
-        };
-        if json.len() > crate::ws::MAX_WS_FRAME_BYTES {
+    let chunks = runtime.snapshots.build_cached_sync_chunks(since_rid);
+    for chunk in chunks {
+        if chunk.json_bytes().len() > crate::ws::MAX_WS_FRAME_BYTES {
             let close_pkt = encode_ws_frame(WsOpcode::Close, &1011_u16.to_be_bytes(), None);
             let _ = write_all_and_flush_bounded(
                 stream,
@@ -350,10 +349,9 @@ async fn send_ws_sync_packets_bounded<S: StreamIo>(
             .await;
             return false;
         }
-        let frame = encode_ws_frame(WsOpcode::Text, &json, None);
         if !write_all_and_flush_bounded(
             stream,
-            &frame,
+            &chunk.ws_frame,
             write_timeout,
             auth_token_id,
             rev_rx,
@@ -364,7 +362,7 @@ async fn send_ws_sync_packets_bounded<S: StreamIo>(
         {
             return false;
         }
-        *last_sent_rid = pkt.frame.rid;
+        *last_sent_rid = chunk.rid;
     }
     true
 }
@@ -477,16 +475,7 @@ pub(super) async fn handle_ws_upgrade<S: StreamIo>(
 
     loop {
         if !runtime.auth.is_token_active(auth_token_id) {
-            let _ = write_all_and_flush_bounded(
-                stream,
-                &encode_ws_frame(WsOpcode::Close, &1008_u16.to_be_bytes(), None),
-                timeouts.stream_write,
-                auth_token_id,
-                &mut rev_rx,
-                &mut shutdown_rx,
-                runtime,
-            )
-            .await;
+            write_close_frame_bounded(stream, Some(1008), timeouts.stream_write).await;
             return Ok(());
         }
 
@@ -498,15 +487,7 @@ pub(super) async fn handle_ws_upgrade<S: StreamIo>(
                     liveness.on_client_activity();
                     match frame.opcode {
                         WsOpcode::Close => {
-                            let close_pkt = encode_ws_frame(WsOpcode::Close, &[], None);
-                            let _ = tokio::time::timeout(
-                                timeouts.stream_write,
-                                stream.write_all_bytes(&close_pkt),
-                            )
-                            .await;
-                            let _ =
-                                tokio::time::timeout(timeouts.stream_write, stream.flush_stream())
-                                    .await;
+                            write_close_frame_bounded(stream, None, timeouts.stream_write).await;
                             return Ok(());
                         }
                         WsOpcode::Ping => {
@@ -609,15 +590,7 @@ pub(super) async fn handle_ws_upgrade<S: StreamIo>(
 
         let ttl_rem = token_ttl_remaining_dur(runtime, auth_token_id);
         if ttl_rem.is_some_and(|d| d.is_zero()) {
-            let _ = tokio::time::timeout(
-                timeouts.stream_write,
-                stream.write_all_bytes(&encode_ws_frame(
-                    WsOpcode::Close,
-                    &1008_u16.to_be_bytes(),
-                    None,
-                )),
-            )
-            .await;
+            write_close_frame_bounded(stream, Some(1008), timeouts.stream_write).await;
             return Ok(());
         }
 
@@ -625,22 +598,13 @@ pub(super) async fn handle_ws_upgrade<S: StreamIo>(
             biased;
             changed = shutdown_rx.changed() => {
                 if changed.is_err() || *shutdown_rx.borrow() {
-                    let _ = tokio::time::timeout(
-                        timeouts.stream_write,
-                        stream.write_all_bytes(&encode_ws_frame(WsOpcode::Close, &[], None)),
-                    )
-                    .await;
+                    write_close_frame_bounded(stream, None, timeouts.stream_write).await;
                     break;
                 }
             }
             _ = rev_rx.changed(), if auth_token_id.is_some() => {
                 if !runtime.auth.is_token_active(auth_token_id) {
-                    let _ = tokio::time::timeout(
-                        timeouts.stream_write,
-                        stream.write_all_bytes(&encode_ws_frame(WsOpcode::Close, &1008_u16.to_be_bytes(), None)),
-                    )
-                    .await;
-                    let _ = tokio::time::timeout(timeouts.stream_write, stream.flush_stream()).await;
+                    write_close_frame_bounded(stream, Some(1008), timeouts.stream_write).await;
                     break;
                 }
             }
@@ -651,12 +615,7 @@ pub(super) async fn handle_ws_upgrade<S: StreamIo>(
                     core::future::pending::<()>().await;
                 }
             }, if ttl_rem.is_some() => {
-                let _ = tokio::time::timeout(
-                    timeouts.stream_write,
-                    stream.write_all_bytes(&encode_ws_frame(WsOpcode::Close, &1008_u16.to_be_bytes(), None)),
-                )
-                .await;
-                let _ = tokio::time::timeout(timeouts.stream_write, stream.flush_stream()).await;
+                write_close_frame_bounded(stream, Some(1008), timeouts.stream_write).await;
                 break;
             }
             () = tokio::time::sleep_until(liveness.ping_deadline), if !liveness.ping_outstanding => {
@@ -679,12 +638,7 @@ pub(super) async fn handle_ws_upgrade<S: StreamIo>(
                 liveness.ping_outstanding = true;
             }
             () = tokio::time::sleep_until(liveness.idle_deadline) => {
-                let _ = tokio::time::timeout(
-                    timeouts.stream_write,
-                    stream.write_all_bytes(&encode_ws_frame(WsOpcode::Close, &1000_u16.to_be_bytes(), None)),
-                )
-                .await;
-                let _ = tokio::time::timeout(timeouts.stream_write, stream.flush_stream()).await;
+                write_close_frame_bounded(stream, Some(1000), timeouts.stream_write).await;
                 break;
             }
             res = rid_rx.changed() => {
@@ -692,12 +646,7 @@ pub(super) async fn handle_ws_upgrade<S: StreamIo>(
                     break;
                 }
                 if !runtime.auth.is_token_active(auth_token_id) {
-                    let _ = tokio::time::timeout(
-                        timeouts.stream_write,
-                        stream.write_all_bytes(&encode_ws_frame(WsOpcode::Close, &1008_u16.to_be_bytes(), None)),
-                    )
-                    .await;
-                    let _ = tokio::time::timeout(timeouts.stream_write, stream.flush_stream()).await;
+                    write_close_frame_bounded(stream, Some(1008), timeouts.stream_write).await;
                     break;
                 }
                 let latest = *rid_rx.borrow();

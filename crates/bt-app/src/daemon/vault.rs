@@ -20,17 +20,29 @@ const VAULT_PASSPHRASE_WRAPPED_FILENAME: &str = "vault.key.argon2";
 const VAULT_UNPROTECTED_FILENAME: &str = "state.vault.unprotected.key";
 const LAN_TLS_VAULT_SECRET_KEY: &str = "lan_tls_identity:v1";
 
-pub(super) fn read_nonempty_secret_file(path: &Path, label: &str) -> Result<String, String> {
-    let raw = std::fs::read_to_string(path)
-        .map_err(|e| format!("failed reading {label} '{}': {e}", path.display()))?;
-    let trimmed = raw.trim_end_matches(['\r', '\n']).to_owned();
-    if trimmed.is_empty() {
+pub(super) fn read_nonempty_secret_file_zeroizing(
+    path: &Path,
+    label: &str,
+) -> Result<Zeroizing<String>, String> {
+    let mut raw = Zeroizing::new(
+        std::fs::read_to_string(path)
+            .map_err(|e| format!("failed reading {label} '{}': {e}", path.display()))?,
+    );
+    while raw.ends_with(['\r', '\n']) {
+        raw.pop();
+    }
+    if raw.is_empty() {
         return Err(format!(
             "secret file for {label} '{}' was empty",
             path.display()
         ));
     }
-    Ok(trimmed)
+    Ok(raw)
+}
+
+pub(super) fn read_nonempty_secret_file(path: &Path, label: &str) -> Result<String, String> {
+    let mut z = read_nonempty_secret_file_zeroizing(path, label)?;
+    Ok(std::mem::take(&mut *z))
 }
 
 /// Returns `true` when anything (file, directory, or dangling symlink) occupies `path`.
@@ -91,12 +103,14 @@ fn decode_vault_key_bytes(raw: &[u8]) -> Result<VaultKey, AppError> {
         return Ok(VaultKey::from_bytes(*buf));
     }
     if let Ok(text) = core::str::from_utf8(raw)
-        && let Some(decoded) = hex_decode(text.trim())
-        && decoded.len() == 32
+        && let Some(decoded_vec) = hex_decode(text.trim())
     {
-        let mut buf = Zeroizing::new([0_u8; 32]);
-        buf.copy_from_slice(&decoded);
-        return Ok(VaultKey::from_bytes(*buf));
+        let decoded = Zeroizing::new(decoded_vec);
+        if decoded.len() == 32 {
+            let mut buf = Zeroizing::new([0_u8; 32]);
+            buf.copy_from_slice(&decoded);
+            return Ok(VaultKey::from_bytes(*buf));
+        }
     }
     Err(AppError::State(bt_state::StateError::VaultCryptoError))
 }
@@ -270,22 +284,18 @@ pub fn resolve_or_init_vault_key_with(
         }
         let pass_path = cred_root.join("diskrete_vault_passphrase");
         if pass_path.exists() {
-            let pass = Zeroizing::new(
-                read_nonempty_secret_file(
-                    &pass_path,
-                    "CREDENTIALS_DIRECTORY/diskrete_vault_passphrase",
-                )
-                .map_err(AppError::InvalidArgs)?,
-            );
+            let pass = read_nonempty_secret_file_zeroizing(
+                &pass_path,
+                "CREDENTIALS_DIRECTORY/diskrete_vault_passphrase",
+            )
+            .map_err(AppError::InvalidArgs)?;
             return unlock_or_init_passphrase_wrapped_vault(data_dir, &pass);
         }
     }
 
     if let Some(pass_file) = sources.passphrase_file.as_deref() {
-        let pass = Zeroizing::new(
-            read_nonempty_secret_file(pass_file, "vault passphrase file")
-                .map_err(AppError::InvalidArgs)?,
-        );
+        let pass = read_nonempty_secret_file_zeroizing(pass_file, "vault passphrase file")
+            .map_err(AppError::InvalidArgs)?;
         return unlock_or_init_passphrase_wrapped_vault(data_dir, &pass);
     }
 
@@ -416,6 +426,18 @@ struct StoredLanTlsIdentity {
     key_der_b64: String,
 }
 
+impl StoredLanTlsIdentity {
+    fn wipe_secrets(&mut self) {
+        self.key_der_b64.zeroize();
+    }
+}
+
+impl Drop for StoredLanTlsIdentity {
+    fn drop(&mut self) {
+        self.wipe_secrets();
+    }
+}
+
 fn normalize_mdns_name(raw: Option<&str>) -> Option<String> {
     raw.map(str::trim)
         .filter(|h| !h.is_empty())
@@ -495,4 +517,45 @@ pub(super) async fn load_or_generate_persisted_lan_tls(
             })?;
     }
     Ok(generated)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr};
+
+    use super::{
+        StoredLanTlsIdentity, decode_vault_key_bytes, read_nonempty_secret_file_zeroizing,
+    };
+
+    #[test]
+    fn vault_secret_helpers_decode_trim_and_zeroize_buffers() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0_u128, |d| d.as_nanos());
+        let dir =
+            std::env::temp_dir().join(format!("diskrete-vault-l27-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("mkdir: {e}"));
+
+        let pass_file = dir.join("pass.txt");
+        std::fs::write(&pass_file, b"my-passphrase\r\n").unwrap_or_else(|e| panic!("write: {e}"));
+        let pass = read_nonempty_secret_file_zeroizing(&pass_file, "passphrase")
+            .unwrap_or_else(|e| panic!("read passphrase: {e}"));
+        assert_eq!(pass.as_str(), "my-passphrase");
+
+        let hex_key = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n";
+        let key = decode_vault_key_bytes(hex_key).unwrap_or_else(|e| panic!("decode hex key: {e}"));
+        assert_eq!(key.as_bytes()[0], 0x01);
+
+        let mut stored = StoredLanTlsIdentity {
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            mdns_hostname: None,
+            cert_der_b64: String::new(),
+            cert_pem: String::new(),
+            key_der_b64: "aaaa".to_owned(),
+        };
+        stored.wipe_secrets();
+        assert!(stored.key_der_b64.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
