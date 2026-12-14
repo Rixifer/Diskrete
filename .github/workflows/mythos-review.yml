@@ -12,11 +12,12 @@ permissions:
   contents: read
 
 env:
-  # Override anytime via GitHub Repository Variable `MYTHOS_MODEL`
-  # (Settings -> Secrets and variables -> Actions -> Variables), or edit the default below.
+  # Override anytime via GitHub Repository Variables `OPUS_MODEL` / `MYTHOS_MODEL`
+  # (Settings -> Secrets and variables -> Actions -> Variables).
+  OPUS_MODEL: ${{ vars.OPUS_MODEL || 'claude-opus-5-5' }}
   MYTHOS_MODEL: ${{ vars.MYTHOS_MODEL || 'claude-mythos-5-2' }}
-  # Initial review + up to 2 automated Gemini fix rounds.
-  MAX_REVIEWS: '3'
+  # Round 1 full review + Round 2 delta-only verification (plus 1 post-approval CI-fix grace pass).
+  MAX_REVIEWS: '2'
 
 jobs:
   mythos-review:
@@ -26,12 +27,14 @@ jobs:
       contents: read
       pull-requests: write
       issues: write
+      statuses: write
+      id-token: write
     if: >-
       github.event.pull_request.head.repo.full_name == github.repository &&
       !github.event.pull_request.draft &&
       !contains(github.event.pull_request.labels.*.name, 'mythos:skip') &&
       (
-        (github.event.action == 'labeled' && github.event.label.name == 'mythos:re-review') ||
+        (github.event.action == 'labeled' && (github.event.label.name == 'mythos:re-review' || github.event.label.name == 'review:mythos')) ||
         (github.event.action != 'labeled' && !contains(github.event.pull_request.labels.*.name, 'mythos:needs-human'))
       )
 
@@ -39,10 +42,10 @@ jobs:
       - name: Checkout PR head
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          fetch-depth: 1
+          fetch-depth: 0
           persist-credentials: false
 
-      - name: Pre-flight round cap & sensitive-path check
+      - name: Pre-flight routing, round cap & pending status
         id: gate
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -52,6 +55,9 @@ jobs:
           TRIGGER_LABEL: ${{ github.event.label.name }}
           MAX_REVIEWS: ${{ env.MAX_REVIEWS }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          OPUS_MODEL: ${{ env.OPUS_MODEL }}
+          MYTHOS_MODEL: ${{ env.MYTHOS_MODEL }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           python3 - <<'PY'
           import json
@@ -60,15 +66,25 @@ jobs:
           import subprocess
           import sys
 
+          repo = os.environ["REPO"]
           pr_number = os.environ["PR_NUMBER"]
           event_action = os.environ.get("EVENT_ACTION", "")
           trigger_label = os.environ.get("TRIGGER_LABEL", "")
           max_reviews = int(os.environ["MAX_REVIEWS"])
           head_sha = os.environ["HEAD_SHA"]
+          opus_model = os.environ["OPUS_MODEL"]
+          mythos_model = os.environ["MYTHOS_MODEL"]
+          run_url = os.environ["RUN_URL"]
 
-          def run_gh(args, check=True):
+          def run_gh(args, input_obj=None, check=True):
+              cmd = ["gh", *args]
+              payload = None
+              if input_obj is not None:
+                  cmd.extend(["--input", "-"])
+                  payload = json.dumps(input_obj)
               return subprocess.run(
-                  ["gh", *args],
+                  cmd,
+                  input=payload,
                   check=check,
                   text=True,
                   capture_output=True,
@@ -76,44 +92,70 @@ jobs:
 
           def ensure_label(name, color, description):
               res = run_gh(
-                  ["label", "create", name, "--color", color, "--description", description],
+                  ["label", "create", name, "--repo", repo, "--color", color, "--description", description],
                   check=False,
               )
               if res.returncode != 0 and "already exists" not in (res.stderr or "").lower():
-                  # Non-fatal if concurrent run created it; only log warning.
                   print(f"Warning ensuring label {name}: {res.stderr.strip()}", file=sys.stderr)
 
-          repo = os.environ["REPO"]
-          pr_raw = run_gh(["pr", "view", pr_number, "--json", "labels"]).stdout
+          def set_commit_status(state, description):
+              run_gh(
+                  ["api", "-X", "POST", f"repos/{repo}/statuses/{head_sha}"],
+                  input_obj={
+                      "state": state,
+                      "context": "AI Review Verdict",
+                      "description": description[:140],
+                      "target_url": run_url,
+                  },
+              )
+
+          pr_raw = run_gh(["pr", "view", pr_number, "--repo", repo, "--json", "labels"]).stdout
           pr_data = json.loads(pr_raw)
           label_names = [lbl["name"] for lbl in pr_data.get("labels", [])]
+
           files_raw = run_gh(
               ["api", "--paginate", f"repos/{repo}/pulls/{pr_number}/files", "--jq", ".[].filename"]
           ).stdout
           file_paths = [line.strip() for line in files_raw.splitlines() if line.strip()]
 
-          current_round = 0
+          comments_raw = run_gh(
+              ["api", "--paginate", "--slurp", f"repos/{repo}/issues/{pr_number}/comments"]
+          ).stdout
+          comment_pages = json.loads(comments_raw) if comments_raw.strip() else []
+          comments = [c for page in comment_pages for c in page]
+
+          sticky_comment_id = ""
+          prev_sha = ""
+          prev_verdict = ""
+          prev_round = 0
+          marker_re = re.compile(r"<!--\s*mythos-verdict:v1\s+(\{.*?\})\s*-->")
+          for c in comments:
+              body = c.get("body") or ""
+              m = marker_re.search(body)
+              if m:
+                  try:
+                      meta = json.loads(m.group(1))
+                      sticky_comment_id = str(c["id"])
+                      prev_sha = str(meta.get("sha") or "")
+                      prev_verdict = str(meta.get("verdict") or "")
+                      prev_round = int(meta.get("review_round") or 0)
+                  except (ValueError, TypeError, KeyError):
+                      continue
+
+          current_round = prev_round
           for name in label_names:
               m = re.fullmatch(r"mythos:review-(\d+)", name)
               if m:
                   current_round = max(current_round, int(m.group(1)))
 
-          if event_action == "labeled" and trigger_label == "mythos:re-review":
-              for lbl_to_remove in ("mythos:re-review", "mythos:needs-human"):
-                  if lbl_to_remove in label_names:
-                      run_gh(["pr", "edit", pr_number, "--remove-label", lbl_to_remove], check=False)
-              next_round = 1
-          else:
-              next_round = current_round + 1
-
           sensitive_patterns = [
               re.compile(r"^\.github/workflows/", re.IGNORECASE),
               re.compile(
-                  r"(^|/)(auth|authentication|authorization|security|crypto|permissions|rbac|acl|migrations?|schema|billing|payments?)/",
+                  r"(^|/)(auth|authentication|authorization|security|crypto|permissions|capabilities|rbac|acl|sandbox|compartment|firewall|wfp|updater|migrations?|schema|billing|payments?)(/|$)",
                   re.IGNORECASE,
               ),
               re.compile(
-                  r"(^|/)(\.env(\.|$)|.*secret.*|.*credential.*|dockerfile|docker-compose.*\.ya?ml|.*\.tf$)",
+                  r"(^|/)(\.env(\.|$)|.*secret.*|.*credential.*|dockerfile.*|docker-compose.*\.ya?ml|.*\.tf$)",
                   re.IGNORECASE,
               ),
           ]
@@ -124,16 +166,47 @@ jobs:
               if any(pat.search(path) for pat in sensitive_patterns)
           ]
           sensitive_touched = len(sensitive_files) > 0
+          force_mythos = "review:mythos" in label_names
+
+          if sensitive_touched or force_mythos:
+              review_tier = "mythos"
+              review_model = mythos_model
+          else:
+              review_tier = "opus"
+              review_model = opus_model
+
+          if event_action == "labeled" and trigger_label == "mythos:re-review":
+              for lbl_to_remove in ("mythos:re-review", "mythos:needs-human"):
+                  if lbl_to_remove in label_names:
+                      run_gh(["pr", "edit", pr_number, "--repo", repo, "--remove-label", lbl_to_remove], check=False)
+              next_round = 1
+              review_mode = "full"
+              prev_sha = ""
+          elif event_action == "labeled" and trigger_label == "review:mythos":
+              next_round = max(1, current_round)
+              review_mode = "delta" if (prev_round > 0 and prev_sha and prev_sha != head_sha) else "full"
+          else:
+              next_round = current_round + 1
+              review_mode = "delta" if (next_round >= 2 and prev_sha and prev_sha != head_sha) else "full"
+
+          effective_max = max_reviews + 1 if prev_verdict == "approved" else max_reviews
 
           github_output = os.environ["GITHUB_OUTPUT"]
           with open(github_output, "a", encoding="utf-8") as out:
               out.write(f"next_round={next_round}\n")
+              out.write(f"effective_max={effective_max}\n")
+              out.write(f"review_mode={review_mode}\n")
+              out.write(f"review_tier={review_tier}\n")
+              out.write(f"review_model={review_model}\n")
+              out.write(f"prev_sha={prev_sha}\n")
+              out.write(f"prev_verdict={prev_verdict}\n")
+              out.write(f"sticky_comment_id={sticky_comment_id}\n")
               out.write(f"sensitive_touched={'true' if sensitive_touched else 'false'}\n")
               out.write(
                   f"sensitive_files={json.dumps(sensitive_files, separators=(',', ':'))}\n"
               )
 
-          if next_round > max_reviews:
+          if next_round > effective_max:
               ensure_label(
                   "mythos:needs-human",
                   "B60205",
@@ -142,27 +215,58 @@ jobs:
               ensure_label(
                   "mythos:re-review",
                   "1D76DB",
-                  "Add this label to reset the review counter and trigger a fresh Mythos review.",
+                  "Add this label to reset the review counter and trigger a fresh AI review.",
               )
-              run_gh(["pr", "edit", pr_number, "--add-label", "mythos:needs-human"], check=False)
+              run_gh(["pr", "edit", pr_number, "--repo", repo, "--add-label", "mythos:needs-human"], check=False)
+              set_commit_status("failure", "Review cap reached; manual inspection required")
 
+              marker_payload = {
+                  "sha": head_sha,
+                  "prev_sha": prev_sha,
+                  "review_round": next_round,
+                  "max_reviews": effective_max,
+                  "review_mode": review_mode,
+                  "review_tier": review_tier,
+                  "verdict": "cap_reached",
+                  "blocking_count": 0,
+                  "non_blocking_count": 0,
+                  "sensitive_paths_touched": sensitive_touched,
+                  "sensitive_files": sensitive_files,
+                  "needs_human": True,
+                  "model": review_model,
+              }
+              marker = f"<!-- mythos-verdict:v1 {json.dumps(marker_payload, separators=(',', ':'))} -->"
               comment_body = (
-                  f"### Mythos Review Cap Reached (`{head_sha[:7]}`)\n\n"
-                  f"This PR has reached the maximum of **{max_reviews}** automated Mythos review rounds "
-                  f"without approval, so automated review/fix cycling has paused and **`mythos:needs-human`** was applied.\n\n"
+                  f"{marker}\n"
+                  f"### AI Review Cap Reached (`{head_sha[:7]}`)\n\n"
+                  f"This PR reached the maximum of **{effective_max}** automated review rounds "
+                  f"without final approval, so automated fixing has paused and **`mythos:needs-human`** was applied.\n\n"
                   "Please inspect the PR manually. After resolving any remaining issues, add the "
-                  "`mythos:re-review` label if you want to reset the counter and run a fresh Mythos review."
+                  "`mythos:re-review` label to reset the counter and run a fresh review."
               )
-              run_gh(["pr", "comment", pr_number, "--body", comment_body])
+              if sticky_comment_id:
+                  run_gh(
+                      ["api", "-X", "PATCH", f"repos/{repo}/issues/comments/{sticky_comment_id}"],
+                      input_obj={"body": comment_body},
+                  )
+              else:
+                  run_gh(
+                      ["api", "-X", "POST", f"repos/{repo}/issues/{pr_number}/comments"],
+                      input_obj={"body": comment_body},
+                  )
               sys.exit(1)
+
+          set_commit_status(
+              "pending",
+              f"Running {review_tier} ({review_mode}) review (Round {next_round}/{effective_max})",
+          )
           PY
 
-      - name: Run Mythos PR Review
-        id: mythos
+      - name: Run Tiered AI PR Review
+        id: review
         uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          github_token: ${{ secrets.GITHUB_TOKEN }}
           allow_fork_prs: false
           classify_inline_comments: false
           track_progress: false
@@ -171,45 +275,63 @@ jobs:
             PR_NUMBER: ${{ github.event.pull_request.number }}
             HEAD_SHA: ${{ github.event.pull_request.head.sha }}
             BASE_SHA: ${{ github.event.pull_request.base.sha }}
-            REVIEW_ROUND: ${{ steps.gate.outputs.next_round }} of ${{ env.MAX_REVIEWS }}
+            REVIEW_ROUND: ${{ steps.gate.outputs.next_round }} of ${{ steps.gate.outputs.effective_max }}
+            REVIEW_MODE: ${{ steps.gate.outputs.review_mode }}
+            REVIEW_TIER: ${{ steps.gate.outputs.review_tier }}
+            PREV_SHA: ${{ steps.gate.outputs.prev_sha }}
             SENSITIVE_PATHS_TOUCHED: ${{ steps.gate.outputs.sensitive_touched }}
 
             Perform a high-signal, read-only security and correctness code review on this pull request.
 
-            Instructions:
-            1. Inspect the PR diff via `gh pr diff ${{ github.event.pull_request.number }}`. If `gh pr diff` fails on a large PR (HTTP 406), inspect via read-only `git diff origin/${{ github.base_ref }}...HEAD --stat` and targeted `git diff origin/${{ github.base_ref }}...HEAD -- <path>`, and read relevant repository files to verify context, callers, invariants, and tests.
-            2. Focus strictly on high-impact blocking issues:
-               - Security vulnerabilities (injection, auth/authz flaws, SSRF, path traversal, secret exposure, privilege escalation)
-               - Logic, edge-case, or state-management bugs
-               - Concurrency and race conditions
-               - Data loss or data corruption risks
-               - Missing tests for risky or non-trivial new/changed behavior
-            3. Suppress style, formatting, naming, and subjective nitpicks.
-            4. If REVIEW_ROUND is 2 or higher, inspect prior PR comments via `gh pr view ${{ github.event.pull_request.number }} --comments` to confirm earlier blocking issues were genuinely resolved without introducing regressions.
-            5. For every blocking finding, post an inline comment on the exact file and line using `mcp__github_inline_comment__create_inline_comment` prefixed with `[BLOCKING - <severity>]` including the concrete trigger condition and concise fix guidance.
-            6. Do NOT spawn background subagents (`run_in_background: true`); in headless `--json-schema` mode, ending a turn before background subagents return terminates the session immediately. Complete all inspection synchronously (or with blocking calls only) before returning final JSON.
-            7. Return structured JSON matching the required schema:
-               - `verdict` MUST be `"approved"` if and only if `blocking_findings` is empty (`[]`); otherwise it MUST be `"changes_requested"`.
-               - Populate `blocking_findings` with every critical/high issue you identified and `non_blocking_notes` with any minor observations (empty array if none).
+            Instructions based on REVIEW_MODE:
+            - If REVIEW_MODE is "full":
+              1. Inspect the PR diff via `gh pr diff ${{ github.event.pull_request.number }}`. If `gh pr diff` fails on a large PR (HTTP 406), inspect via read-only `git diff origin/${{ github.base_ref }}...HEAD --stat` and targeted `git diff origin/${{ github.base_ref }}...HEAD -- <path>`, and read relevant repository files to verify context, callers, invariants, and tests.
+              2. Focus strictly on high-impact blocking issues (`critical` / `high`):
+                 - Security vulnerabilities (injection, auth/authz flaws, SSRF, path traversal, secret exposure, privilege escalation)
+                 - Logic, edge-case, or state-management bugs
+                 - Concurrency and race conditions
+                 - Data loss or data corruption risks
+                 - Missing tests for risky or non-trivial new/changed behavior
+              3. Suppress style, formatting, naming, and subjective nitpicks. Keep `non_blocking_notes` to at most 3 brief bullets (or `[]` if none).
+
+            - If REVIEW_MODE is "delta":
+              STRICT ANTI-PING-PONG MODE:
+              1. First inspect prior PR comments via `gh pr view ${{ github.event.pull_request.number }} --comments` to identify the previous round's blocking findings.
+              2. Inspect ONLY:
+                 (a) Whether those exact prior blocking findings were genuinely fixed, and
+                 (b) The incremental diff `git diff ${{ steps.gate.outputs.prev_sha }}..${{ github.event.pull_request.head.sha }}` for newly introduced `critical`/`high` regressions.
+              3. Do NOT raise new findings on code that was already present at `${{ steps.gate.outputs.prev_sha }}` and untouched by `${{ steps.gate.outputs.prev_sha }}..${{ github.event.pull_request.head.sha }}`.
+
+            Output & comment rules (both modes):
+            - For every blocking finding, post an inline comment on the exact file and line using `mcp__github_inline_comment__create_inline_comment` prefixed with `[BLOCKING - <severity>]` including the concrete trigger condition and concise fix guidance. Do NOT post inline comments for non-blocking notes.
+            - Do NOT spawn background subagents (`run_in_background: true`); in headless `--json-schema` mode, ending a turn before background subagents return terminates the session immediately. Complete all inspection synchronously before returning final JSON.
+            - Return structured JSON matching the required schema:
+              - `verdict` MUST be `"approved"` if and only if `blocking_findings` is empty (`[]`); otherwise it MUST be `"changes_requested"`.
           claude_args: >-
-            --model ${{ env.MYTHOS_MODEL }}
+            --model ${{ steps.gate.outputs.review_model }}
             --max-turns 50
             --allowedTools "Read,Glob,Grep,mcp__github_inline_comment__create_inline_comment,Bash(gh pr diff:*),Bash(gh pr view:*),Bash(git diff:*),Bash(git show:*),Bash(git status:*)"
             --json-schema '{"type":"object","properties":{"verdict":{"type":"string","enum":["approved","changes_requested"]},"summary":{"type":"string"},"blocking_findings":{"type":"array","items":{"type":"object","properties":{"file":{"type":"string"},"line":{"type":"integer"},"severity":{"type":"string","enum":["critical","high"]},"title":{"type":"string"},"details":{"type":"string"},"fix_guidance":{"type":"string"}},"required":["file","severity","title","details","fix_guidance"]}},"non_blocking_notes":{"type":"array","items":{"type":"string"}}},"required":["verdict","summary","blocking_findings","non_blocking_notes"]}'
 
-      - name: Enforce verdict, update labels & post machine-readable summary
+      - name: Enforce verdict, set AI Review Verdict status & update sticky comment
         if: always() && steps.gate.outcome == 'success'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           REVIEW_ROUND: ${{ steps.gate.outputs.next_round }}
-          MAX_REVIEWS: ${{ env.MAX_REVIEWS }}
+          EFFECTIVE_MAX: ${{ steps.gate.outputs.effective_max }}
+          REVIEW_MODE: ${{ steps.gate.outputs.review_mode }}
+          REVIEW_TIER: ${{ steps.gate.outputs.review_tier }}
+          REVIEW_MODEL: ${{ steps.gate.outputs.review_model }}
+          PREV_SHA: ${{ steps.gate.outputs.prev_sha }}
+          STICKY_COMMENT_ID: ${{ steps.gate.outputs.sticky_comment_id }}
           SENSITIVE_TOUCHED: ${{ steps.gate.outputs.sensitive_touched }}
           SENSITIVE_FILES: ${{ steps.gate.outputs.sensitive_files }}
-          STRUCTURED_OUTPUT: ${{ steps.mythos.outputs.structured_output }}
-          MYTHOS_CONCLUSION: ${{ steps.mythos.outputs.conclusion }}
-          MYTHOS_MODEL: ${{ env.MYTHOS_MODEL }}
+          STRUCTURED_OUTPUT: ${{ steps.review.outputs.structured_output }}
+          REVIEW_CONCLUSION: ${{ steps.review.outputs.conclusion }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           python3 - <<'PY'
           import json
@@ -218,19 +340,31 @@ jobs:
           import subprocess
           import sys
 
+          repo = os.environ["REPO"]
           pr_number = os.environ["PR_NUMBER"]
           head_sha = os.environ["HEAD_SHA"]
           review_round = int(os.environ["REVIEW_ROUND"])
-          max_reviews = int(os.environ["MAX_REVIEWS"])
+          effective_max = int(os.environ["EFFECTIVE_MAX"])
+          review_mode = os.environ["REVIEW_MODE"]
+          review_tier = os.environ["REVIEW_TIER"]
+          review_model = os.environ["REVIEW_MODEL"]
+          prev_sha = os.environ.get("PREV_SHA", "")
+          sticky_comment_id = os.environ.get("STICKY_COMMENT_ID", "").strip()
           sensitive_touched = os.environ.get("SENSITIVE_TOUCHED", "false").lower() == "true"
           sensitive_files = json.loads(os.environ.get("SENSITIVE_FILES") or "[]")
           structured_raw = os.environ.get("STRUCTURED_OUTPUT", "").strip()
-          mythos_conclusion = os.environ.get("MYTHOS_CONCLUSION", "").strip()
-          mythos_model = os.environ["MYTHOS_MODEL"]
+          review_conclusion = os.environ.get("REVIEW_CONCLUSION", "").strip()
+          run_url = os.environ["RUN_URL"]
 
-          def run_gh(args, check=True):
+          def run_gh(args, input_obj=None, check=True):
+              cmd = ["gh", *args]
+              payload = None
+              if input_obj is not None:
+                  cmd.extend(["--input", "-"])
+                  payload = json.dumps(input_obj)
               return subprocess.run(
-                  ["gh", *args],
+                  cmd,
+                  input=payload,
                   check=check,
                   text=True,
                   capture_output=True,
@@ -238,62 +372,93 @@ jobs:
 
           def ensure_label(name, color, description):
               res = run_gh(
-                  ["label", "create", name, "--color", color, "--description", description],
+                  ["label", "create", name, "--repo", repo, "--color", color, "--description", description],
                   check=False,
               )
               if res.returncode != 0 and "already exists" not in (res.stderr or "").lower():
                   print(f"Warning ensuring label {name}: {res.stderr.strip()}", file=sys.stderr)
 
-          pr_raw = run_gh(["pr", "view", pr_number, "--json", "labels"]).stdout
+          def set_commit_status(state, description):
+              run_gh(
+                  ["api", "-X", "POST", f"repos/{repo}/statuses/{head_sha}"],
+                  input_obj={
+                      "state": state,
+                      "context": "AI Review Verdict",
+                      "description": description[:140],
+                      "target_url": run_url,
+                  },
+              )
+
+          def upsert_sticky_comment(body):
+              if sticky_comment_id:
+                  res = run_gh(
+                      ["api", "-X", "PATCH", f"repos/{repo}/issues/comments/{sticky_comment_id}"],
+                      input_obj={"body": body},
+                      check=False,
+                  )
+                  if res.returncode == 0:
+                      return
+              run_gh(
+                  ["api", "-X", "POST", f"repos/{repo}/issues/{pr_number}/comments"],
+                  input_obj={"body": body},
+              )
+
+          pr_raw = run_gh(["pr", "view", pr_number, "--repo", repo, "--json", "labels"]).stdout
           existing_labels = [lbl["name"] for lbl in json.loads(pr_raw).get("labels", [])]
 
-          # Ensure standard Mythos labels exist
-          ensure_label("mythos:approved", "0E8A16", "Mythos PR review approved with no blocking findings.")
-          ensure_label("mythos:changes-requested", "D93F0B", "Mythos PR review found blocking issues.")
+          ensure_label("mythos:approved", "0E8A16", "AI PR review approved with no blocking findings.")
+          ensure_label("mythos:changes-requested", "D93F0B", "AI PR review found blocking issues.")
           ensure_label("mythos:needs-human", "B60205", "Automated review cap reached or review failed; human inspection required.")
-          ensure_label("mythos:manual-merge-required", "FBCA04", "PR touches sensitive paths; requires manual human merge.")
-          ensure_label("mythos:re-review", "1D76DB", "Add this label to reset the review counter and trigger a fresh Mythos review.")
-          ensure_label("mythos:skip", "CFD3D7", "Skip automated Mythos PR review.")
+          ensure_label("mythos:re-review", "1D76DB", "Add this label to reset the review counter and trigger a fresh AI review.")
+          ensure_label("mythos:skip", "CFD3D7", "Skip automated AI PR review.")
+          ensure_label("review:opus", "0075CA", "Routed to Claude Opus for standard PR review.")
+          ensure_label("review:mythos", "5319E7", "Routed to Claude Mythos (sensitive paths or manual escalation).")
           round_label = f"mythos:review-{review_round}"
-          ensure_label(round_label, "5319E7", f"Mythos automated review round {review_round}.")
+          ensure_label(round_label, "5319E7", f"AI automated review round {review_round}.")
 
           def fail_closed(reason):
+              set_commit_status("failure", f"Review error: {reason}")
               marker_payload = {
                   "sha": head_sha,
+                  "prev_sha": prev_sha,
                   "review_round": review_round,
-                  "max_reviews": max_reviews,
+                  "max_reviews": effective_max,
+                  "review_mode": review_mode,
+                  "review_tier": review_tier,
                   "verdict": "error",
                   "blocking_count": 0,
                   "non_blocking_count": 0,
                   "sensitive_paths_touched": sensitive_touched,
                   "sensitive_files": sensitive_files,
                   "needs_human": True,
-                  "model": mythos_model,
+                  "model": review_model,
               }
               marker = f"<!-- mythos-verdict:v1 {json.dumps(marker_payload, separators=(',', ':'))} -->"
-              for old_lbl in existing_labels:
-                  if re.fullmatch(r"mythos:review-\d+", old_lbl) or old_lbl in (
-                      "mythos:approved",
-                      "mythos:changes-requested",
-                  ):
-                      run_gh(["pr", "edit", pr_number, "--remove-label", old_lbl], check=False)
-              add_labels = [round_label, "mythos:needs-human"]
-              if sensitive_touched:
-                  add_labels.append("mythos:manual-merge-required")
-              run_gh(["pr", "edit", pr_number, "--add-label", ",".join(add_labels)], check=False)
+              to_remove = [
+                  lbl for lbl in existing_labels
+                  if re.fullmatch(r"mythos:review-\d+", lbl)
+                  or lbl in ("mythos:approved", "mythos:changes-requested", "mythos:manual-merge-required")
+              ]
+              if to_remove:
+                  run_gh(["pr", "edit", pr_number, "--repo", repo, "--remove-label", ",".join(to_remove)], check=False)
+              tier_label = "review:mythos" if review_tier == "mythos" else "review:opus"
+              run_gh(
+                  ["pr", "edit", pr_number, "--repo", repo, "--add-label", f"{round_label},{tier_label},mythos:needs-human"],
+                  check=False,
+              )
 
               body = (
                   f"{marker}\n"
-                  f"### Mythos Review Error (Round {review_round}/{max_reviews} · `{head_sha[:7]}`)\n\n"
-                  f"Mythos review did not produce a valid structured verdict and failed closed: {reason}\n\n"
-                  "**`mythos:needs-human`** has been applied. Inspect the workflow run logs, then add "
+                  f"### AI Review Error (Round {review_round}/{effective_max} · `{head_sha[:7]}` · `{review_tier}`)\n\n"
+                  f"Review did not produce a valid structured verdict and failed closed: {reason}\n\n"
+                  "**`mythos:needs-human`** has been applied. Inspect the [workflow run]({run_url}), then add "
                   "`mythos:re-review` if you want to trigger a fresh pass."
               )
-              run_gh(["pr", "comment", pr_number, "--body", body])
+              upsert_sticky_comment(body)
               sys.exit(1)
 
-          if mythos_conclusion != "success":
-              fail_closed(f"action conclusion was `{mythos_conclusion or 'unknown'}`.")
+          if review_conclusion != "success":
+              fail_closed(f"action conclusion was `{review_conclusion or 'unknown'}`.")
 
           if not structured_raw:
               fail_closed("`structured_output` was empty.")
@@ -314,19 +479,21 @@ jobs:
           if not isinstance(blocking_findings, list) or not isinstance(non_blocking_notes, list):
               fail_closed("missing required finding arrays in `structured_output`.")
 
-          # Enforce invariant: any blocking finding forces changes_requested
           if len(blocking_findings) > 0:
               verdict = "changes_requested"
           elif verdict not in ("approved", "changes_requested"):
               fail_closed(f"unexpected verdict `{verdict}`.")
 
-          needs_human = verdict != "approved" and review_round >= max_reviews
+          needs_human = verdict != "approved" and review_round >= effective_max
 
-          # Clean stale labels
-          labels_to_remove = []
-          for lbl in existing_labels:
-              if re.fullmatch(r"mythos:review-\d+", lbl) and lbl != round_label:
-                  labels_to_remove.append(lbl)
+          tier_label = "review:mythos" if review_tier == "mythos" else "review:opus"
+          opposite_tier_label = "review:opus" if review_tier == "mythos" else "review:mythos"
+
+          labels_to_remove = [
+              lbl for lbl in existing_labels
+              if (re.fullmatch(r"mythos:review-\d+", lbl) and lbl != round_label)
+              or lbl in ("mythos:manual-merge-required", opposite_tier_label)
+          ]
           if verdict == "approved":
               for lbl in ("mythos:changes-requested", "mythos:needs-human"):
                   if lbl in existing_labels:
@@ -334,55 +501,53 @@ jobs:
           else:
               if "mythos:approved" in existing_labels:
                   labels_to_remove.append("mythos:approved")
-          if not sensitive_touched and "mythos:manual-merge-required" in existing_labels:
-              labels_to_remove.append("mythos:manual-merge-required")
 
           if labels_to_remove:
-              run_gh(["pr", "edit", pr_number, "--remove-label", ",".join(labels_to_remove)], check=False)
+              run_gh(["pr", "edit", pr_number, "--repo", repo, "--remove-label", ",".join(labels_to_remove)], check=False)
 
-          labels_to_add = [round_label]
+          labels_to_add = [round_label, tier_label]
           labels_to_add.append("mythos:approved" if verdict == "approved" else "mythos:changes-requested")
-          if sensitive_touched:
-              labels_to_add.append("mythos:manual-merge-required")
           if needs_human:
               labels_to_add.append("mythos:needs-human")
 
-          run_gh(["pr", "edit", pr_number, "--add-label", ",".join(labels_to_add)], check=False)
+          run_gh(["pr", "edit", pr_number, "--repo", repo, "--add-label", ",".join(labels_to_add)], check=False)
+
+          if verdict == "approved":
+              set_commit_status("success", f"Approved by {review_tier} (Round {review_round}/{effective_max})")
+          else:
+              set_commit_status(
+                  "failure",
+                  f"{len(blocking_findings)} blocking issue(s) from {review_tier} (Round {review_round}/{effective_max})",
+              )
 
           marker_payload = {
               "sha": head_sha,
+              "prev_sha": prev_sha,
               "review_round": review_round,
-              "max_reviews": max_reviews,
+              "max_reviews": effective_max,
+              "review_mode": review_mode,
+              "review_tier": review_tier,
               "verdict": verdict,
               "blocking_count": len(blocking_findings),
               "non_blocking_count": len(non_blocking_notes),
               "sensitive_paths_touched": sensitive_touched,
               "sensitive_files": sensitive_files,
               "needs_human": needs_human,
-              "model": mythos_model,
+              "model": review_model,
           }
           marker = f"<!-- mythos-verdict:v1 {json.dumps(marker_payload, separators=(',', ':'))} -->"
 
           status_badge = "APPROVED" if verdict == "approved" else "CHANGES REQUESTED"
+          tier_display = "Mythos 5.2" if review_tier == "mythos" else "Opus 5.5"
           lines = [
               marker,
-              f"### Mythos Review: {status_badge} (Round {review_round}/{max_reviews} · `{head_sha[:7]}`)",
+              f"### AI Review ({tier_display}): {status_badge} (Round {review_round}/{effective_max} · `{head_sha[:7]}` · `{review_mode}`)",
               "",
-              f"**Model:** `{mythos_model}`",
+              f"**Model:** `{review_model}` · **Sensitive paths:** {'Yes' if sensitive_touched else 'No'}",
               "",
               summary,
               "",
           ]
-
-          if sensitive_touched:
-              files_md = ", ".join(f"`{p}`" for p in sensitive_files)
-              lines.extend(
-                  [
-                      "> [!WARNING]",
-                      f"> **Manual merge required:** Sensitive paths were modified ({files_md}). Automated merging must pause for human sign-off.",
-                      "",
-                  ]
-              )
 
           if blocking_findings:
               lines.extend(
@@ -405,21 +570,26 @@ jobs:
               lines.append("")
 
           if non_blocking_notes:
-              lines.append(f"#### Non-Blocking Notes ({len(non_blocking_notes)})")
-              lines.append("")
+              lines.extend(
+                  [
+                      "<details>",
+                      f"<summary>Non-Blocking Notes ({len(non_blocking_notes)})</summary>",
+                      "",
+                  ]
+              )
               for note in non_blocking_notes:
                   lines.append(f"- {note}")
-              lines.append("")
+              lines.extend(["", "</details>", ""])
 
           if needs_human:
               lines.extend(
                   [
                       "> [!CAUTION]",
-                      f"> **Escalated to human (`mythos:needs-human`):** Round {review_round}/{max_reviews} still has blocking findings. Automated fixing must stop here. Add `mythos:re-review` after manual fixes to reset the counter.",
+                      f"> **Escalated to human (`mythos:needs-human`):** Round {review_round}/{effective_max} still has blocking findings. Automated fixing must stop here. Add `mythos:re-review` after manual fixes to reset the counter.",
                       "",
                   ]
               )
 
-          run_gh(["pr", "comment", pr_number, "--body", "\n".join(lines)])
-          sys.exit(0 if verdict == "approved" else 1)
+          upsert_sticky_comment("\n".join(lines))
+          sys.exit(1 if needs_human else 0)
           PY
