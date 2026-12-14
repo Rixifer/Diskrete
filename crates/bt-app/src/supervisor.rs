@@ -134,8 +134,10 @@ impl ManagedEngine {
     }
 }
 
-fn mark_respawn_prefer_persisted(cfg: &mut SupervisorConfig) {
-    cfg.daemon_config.prefer_persisted_network = true;
+fn apply_respawn_prefer_persisted(cfg: &mut SupervisorConfig, restart_required: bool) {
+    if restart_required {
+        cfg.daemon_config.prefer_persisted_network = true;
+    }
 }
 
 struct ZeroizingBootstrapTokens(BootstrapTokens);
@@ -575,7 +577,6 @@ pub async fn run_supervisor(mut cfg: SupervisorConfig) -> Result<ExitCode, AppEr
                 break;
             }
             crash_backoff = next_backoff(crash_backoff);
-            mark_respawn_prefer_persisted(&mut cfg);
             let mut next_eng = spawn_supervised_engine(&cfg, &ipc, &admin_token, &desktop_token)?;
             match wait_for_engine_ready(&mut next_eng, &admin_client, &mut shutdown_rx).await {
                 EngineStartupState::Ready => {
@@ -617,7 +618,7 @@ pub async fn run_supervisor(mut cfg: SupervisorConfig) -> Result<ExitCode, AppEr
                 break;
             }
             crash_backoff = Duration::from_millis(200);
-            mark_respawn_prefer_persisted(&mut cfg);
+            apply_respawn_prefer_persisted(&mut cfg, status.restart_required);
             let mut next_eng = spawn_supervised_engine(&cfg, &ipc, &admin_token, &desktop_token)?;
             match wait_for_engine_ready(&mut next_eng, &admin_client, &mut shutdown_rx).await {
                 EngineStartupState::Ready => {
@@ -910,14 +911,27 @@ mod tests {
             "initial args should reflect prefer_persisted_network=false"
         );
 
-        mark_respawn_prefer_persisted(&mut cfg);
+        apply_respawn_prefer_persisted(&mut cfg, false);
+        assert!(
+            !cfg.daemon_config.prefer_persisted_network,
+            "non-network respawns (save-root approval or crash) must keep prefer_persisted_network=false"
+        );
+        let non_net_respawn_args = engine_cli_args_from_config(&cfg.daemon_config, None);
+        assert!(
+            !non_net_respawn_args
+                .iter()
+                .any(|a| a == "--prefer-persisted-network"),
+            "non-network respawn args must omit --prefer-persisted-network, got {non_net_respawn_args:?}"
+        );
+
+        apply_respawn_prefer_persisted(&mut cfg, true);
         assert!(cfg.daemon_config.prefer_persisted_network);
         let respawn_args = engine_cli_args_from_config(&cfg.daemon_config, None);
         assert!(
             respawn_args
                 .iter()
                 .any(|a| a == "--prefer-persisted-network"),
-            "respawn args must pass --prefer-persisted-network, got {respawn_args:?}"
+            "restart_required respawn args must pass --prefer-persisted-network, got {respawn_args:?}"
         );
     }
 

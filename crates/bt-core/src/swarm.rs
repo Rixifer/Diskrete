@@ -586,7 +586,7 @@ pub struct TorrentSwarm {
     pub paused: bool,
     pub queue_paused: bool,
     pub rechecking: bool,
-    deferred_recheck_pieces: Vec<u32>,
+    deferred_recheck_pending: bool,
     pub paused_for_exit_change: bool,
     exit_rotation_resume_at_ms: Option<u64>,
     pub super_seeding: bool,
@@ -982,7 +982,7 @@ impl TorrentSwarm {
                 || config.initial_awaiting_file_selection,
             queue_paused: false,
             rechecking: false,
-            deferred_recheck_pieces: Vec::new(),
+            deferred_recheck_pending: false,
             paused_for_exit_change: false,
             exit_rotation_resume_at_ms: None,
             super_seeding: config.super_seeding,
@@ -1151,7 +1151,7 @@ impl TorrentSwarm {
             paused: config.initial_paused,
             queue_paused: false,
             rechecking: false,
-            deferred_recheck_pieces: Vec::new(),
+            deferred_recheck_pending: false,
             paused_for_exit_change: false,
             exit_rotation_resume_at_ms: None,
             super_seeding: config.super_seeding,
@@ -1693,8 +1693,9 @@ impl TorrentSwarm {
                         }
                         if (p.flags.0 & bt_wire::PexFlags::SEED) != 0
                             && let Some(entry) = self.peer_table.get_mut(pk)
+                            && entry.state == PeerConnState::Candidate
                         {
-                            entry.is_seed = true;
+                            entry.pex_seed_hint = true;
                         }
                         if (p.flags.0 & bt_wire::PexFlags::UTP) != 0
                             && let Some(entry) = self.peer_table.get_mut(pk)
@@ -2277,6 +2278,7 @@ impl TorrentSwarm {
         let peer_have_count = p.bitfield.have_count();
         if let Some(entry) = self.peer_table.get_mut(peer_key) {
             entry.is_seed = is_seed;
+            entry.pex_seed_hint = false;
             let total = picker.num_pieces().max(1);
             entry.peer_progress = f64::from(peer_have_count) / f64::from(total);
         }
@@ -2324,6 +2326,7 @@ impl TorrentSwarm {
         if let Some((peer_have_count, total, peer_is_seed)) = peer_seed_update {
             if let Some(entry) = self.peer_table.get_mut(peer_key) {
                 entry.is_seed = peer_is_seed;
+                entry.pex_seed_hint = false;
                 entry.peer_progress = f64::from(peer_have_count) / f64::from(total);
             }
             if peer_is_seed && self.is_full_seed() {
@@ -3046,7 +3049,7 @@ impl TorrentSwarm {
             return self.on_lazy_upload_piece_verified(piece, result, now_ms);
         }
         self.verifying_pieces.remove(&piece);
-        if self.verifying_pieces.is_empty() && self.deferred_recheck_pieces.is_empty() {
+        if self.verifying_pieces.is_empty() && !self.deferred_recheck_pending {
             self.rechecking = false;
         }
         let mut effects = Vec::new();
@@ -4271,6 +4274,7 @@ impl TorrentSwarm {
         self.on_peer_disconnected(peer_key, false);
         if let Some(entry) = self.peer_table.get_mut(peer_key) {
             entry.is_seed = true;
+            entry.pex_seed_hint = false;
         }
         effects.push(SwarmEffect::DisconnectPeer {
             peer_key,
@@ -4795,7 +4799,6 @@ impl TorrentSwarm {
         self.paused = true;
         self.queue_paused = false;
         self.rechecking = false;
-        self.deferred_recheck_pieces.clear();
         self.paused_for_exit_change = false;
         self.exit_rotation_resume_at_ms = None;
         self.rate_trackers = None;
@@ -4848,6 +4851,9 @@ impl TorrentSwarm {
             }
         }
         let mut effects = Vec::new();
+        if self.deferred_recheck_pending {
+            self.begin_recheck_now(&mut effects);
+        }
         self.schedule_discovery_on_start(now_ms, &mut effects);
         let peer_keys: Vec<PeerKey> = self.active_peers.keys().copied().collect();
         for pk in &peer_keys {
@@ -4909,17 +4915,8 @@ impl TorrentSwarm {
                     ts.set_paused_without_client(false);
                 }
             }
-            if !self.deferred_recheck_pieces.is_empty() {
-                let deferred = std::mem::take(&mut self.deferred_recheck_pieces);
-                for piece in deferred {
-                    if self.verifying_pieces.insert(piece) {
-                        effects.push(SwarmEffect::VerifyPieceOnDisk {
-                            id: self.id,
-                            generation: self.generation,
-                            piece,
-                        });
-                    }
-                }
+            if self.deferred_recheck_pending {
+                self.begin_recheck_now(&mut effects);
             }
             self.schedule_discovery_on_start(now_ms, &mut effects);
             let peer_keys: Vec<PeerKey> = self.active_peers.keys().copied().collect();
@@ -5270,14 +5267,15 @@ impl TorrentSwarm {
         }
     }
 
-    /// Initiates full on-disk verification (`recheck`) across all non-full-pad pieces.
-    pub fn recheck(&mut self) -> Vec<SwarmEffect> {
-        let mut effects = Vec::new();
+    fn begin_recheck_now(&mut self, effects: &mut Vec<SwarmEffect>) {
+        self.deferred_recheck_pending = false;
         let Some(ref mut picker) = self.picker else {
-            return effects;
+            self.rechecking = false;
+            return;
         };
         if !self.disk_registered {
-            return effects;
+            self.rechecking = false;
+            return;
         }
         let num_pieces = picker.num_pieces();
         let total_size = picker.total_size();
@@ -5298,25 +5296,38 @@ impl TorrentSwarm {
         let had_lazy_bits = self.unverified_upload_bits.take().is_some();
         self.lazy_verifying_pieces.clear();
         self.lazy_upload_waiters.clear();
-        self.deferred_recheck_pieces.clear();
         self.rechecking = !verify_list.is_empty();
-        if self.queue_paused {
-            self.deferred_recheck_pieces = verify_list;
-        } else {
-            for piece in verify_list {
-                if self.verifying_pieces.insert(piece) {
-                    effects.push(SwarmEffect::VerifyPieceOnDisk {
-                        id: self.id,
-                        generation: self.generation,
-                        piece,
-                    });
-                }
+        for piece in verify_list {
+            if self.verifying_pieces.insert(piece) {
+                effects.push(SwarmEffect::VerifyPieceOnDisk {
+                    id: self.id,
+                    generation: self.generation,
+                    piece,
+                });
             }
         }
         effects.push(SwarmEffect::PersistResume(self.build_resume_record()));
         if had_lazy_bits {
             effects.push(SwarmEffect::PersistExtras(self.id));
         }
+    }
+
+    /// Initiates full on-disk verification (`recheck`) across all non-full-pad pieces.
+    pub fn recheck(&mut self) -> Vec<SwarmEffect> {
+        let mut effects = Vec::new();
+        if self.picker.is_none() || !self.disk_registered {
+            return effects;
+        }
+        if self.queue_paused {
+            let has_real_pieces = self
+                .picker
+                .as_ref()
+                .is_some_and(|p| (0..p.num_pieces()).any(|piece| p.real_piece_bytes(piece) > 0));
+            self.deferred_recheck_pending = has_real_pieces;
+            self.rechecking = has_real_pieces;
+            return effects;
+        }
+        self.begin_recheck_now(&mut effects);
         effects
     }
 

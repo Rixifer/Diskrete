@@ -1,4 +1,7 @@
 import { sanitizeStreamUrl } from "../security/urlSafety";
+
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+const LONG_REQUEST_TIMEOUT_MS = 5 * 60_000;
 import type {
   AddTorrentRequest,
   AddTorrentResponse,
@@ -177,6 +180,7 @@ export class HttpControlTransport implements ControlTransport {
     body?: unknown,
     isAbsoluteUrl = false,
     signal?: AbortSignal,
+    timeoutMs: number | null = DEFAULT_REQUEST_TIMEOUT_MS,
   ): Promise<T> {
     const url = isAbsoluteUrl ? routeOrUrl : joinBaseUrl(this.base, routeOrUrl);
     const headers: Record<string, string> = {};
@@ -194,8 +198,11 @@ export class HttpControlTransport implements ControlTransport {
     }
 
     const timeoutSignal =
-      typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
-        ? AbortSignal.timeout(30_000)
+      timeoutMs !== null &&
+      timeoutMs > 0 &&
+      typeof AbortSignal !== "undefined" &&
+      typeof AbortSignal.timeout === "function"
+        ? AbortSignal.timeout(timeoutMs)
         : undefined;
     let effectiveSignal: AbortSignal | undefined = signal ?? timeoutSignal;
     if (signal && timeoutSignal) {
@@ -218,15 +225,34 @@ export class HttpControlTransport implements ControlTransport {
       }
     }
 
-    const resp = await this.fetchFn(url, {
-      method,
-      headers,
-      credentials: "same-origin",
-      body: serializedBody,
-      signal: effectiveSignal,
-    });
-
-    const text = await resp.text();
+    let resp: Response;
+    let text: string;
+    try {
+      resp = await this.fetchFn(url, {
+        method,
+        headers,
+        credentials: "same-origin",
+        body: serializedBody,
+        signal: effectiveSignal,
+      });
+      text = await resp.text();
+    } catch (err) {
+      const isTimeoutErr =
+        (Boolean(timeoutSignal?.aborted) && !signal?.aborted) ||
+        (err instanceof Error && err.name === "TimeoutError") ||
+        (typeof err === "object" &&
+          err !== null &&
+          "name" in err &&
+          (err as { name?: unknown }).name === "TimeoutError");
+      if (isTimeoutErr) {
+        throw new ApiTransportError(408, {
+          code: "request_timeout",
+          error:
+            "Request timed out waiting for the daemon; the operation may still be running on the daemon.",
+        });
+      }
+      throw err;
+    }
     let parsed: unknown = undefined;
     if (text) {
       try {
@@ -335,7 +361,14 @@ export class HttpControlTransport implements ControlTransport {
   }
 
   async createTorrent(req: CreateTorrentRequest): Promise<CreateTorrentResponse> {
-    return this.requestJson<CreateTorrentResponse>("POST", "/api/v1/torrents/create", req);
+    return this.requestJson<CreateTorrentResponse>(
+      "POST",
+      "/api/v1/torrents/create",
+      req,
+      false,
+      undefined,
+      null,
+    );
   }
 
   async getTorrent(id: number): Promise<TorrentView> {
@@ -358,6 +391,9 @@ export class HttpControlTransport implements ControlTransport {
       "POST",
       `/api/v1/torrents/${id}/cluster/relocate`,
       req,
+      false,
+      undefined,
+      null,
     );
   }
 
@@ -386,6 +422,9 @@ export class HttpControlTransport implements ControlTransport {
       "POST",
       `/api/v1/torrents/${id}/inspect/${fileIndex}`,
       {},
+      false,
+      undefined,
+      LONG_REQUEST_TIMEOUT_MS,
     );
   }
 
@@ -394,6 +433,9 @@ export class HttpControlTransport implements ControlTransport {
       "POST",
       `/api/v1/torrents/${id}/scan/${fileIndex}`,
       {},
+      false,
+      undefined,
+      LONG_REQUEST_TIMEOUT_MS,
     );
   }
 
@@ -477,11 +519,25 @@ export class HttpControlTransport implements ControlTransport {
   }
 
   async scanOrphans(req: OrphanScanRequest = {}): Promise<OrphanScanReport> {
-    return this.requestJson<OrphanScanReport>("POST", "/api/v1/automation/orphans/scan", req);
+    return this.requestJson<OrphanScanReport>(
+      "POST",
+      "/api/v1/automation/orphans/scan",
+      req,
+      false,
+      undefined,
+      LONG_REQUEST_TIMEOUT_MS,
+    );
   }
 
   async sweepOrphans(req: OrphanSweepRequest): Promise<OrphanSweepReport> {
-    return this.requestJson<OrphanSweepReport>("POST", "/api/v1/automation/orphans/sweep", req);
+    return this.requestJson<OrphanSweepReport>(
+      "POST",
+      "/api/v1/automation/orphans/sweep",
+      req,
+      false,
+      undefined,
+      LONG_REQUEST_TIMEOUT_MS,
+    );
   }
 
   async getDiagnostics(): Promise<DiagnosticsBundle> {
@@ -518,7 +574,14 @@ export class HttpControlTransport implements ControlTransport {
   }
 
   async downloadUpdate(req: UpdateDownloadRequest = {}): Promise<UpdateDownloadReport> {
-    return this.requestJson<UpdateDownloadReport>("POST", "/api/v1/system/updates/download", req);
+    return this.requestJson<UpdateDownloadReport>(
+      "POST",
+      "/api/v1/system/updates/download",
+      req,
+      false,
+      undefined,
+      null,
+    );
   }
 
   async getAdminSecrets(): Promise<AdminSecretsResponse> {

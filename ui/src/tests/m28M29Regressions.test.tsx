@@ -529,6 +529,55 @@ describe("M28 regressions: UI performance, stale async state, reconnect/watchdog
     }
   });
 
+  it("HttpControlTransport skips 30s timeout for long-running calls, uses 5m timeout for scan/orphan calls, and maps TimeoutError", async () => {
+    const timeoutSpy = vi.spyOn(AbortSignal, "timeout");
+    try {
+      const seenSignals: Array<AbortSignal | undefined> = [];
+      let rejectWithTimeout = false;
+
+      const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        seenSignals.push(init?.signal ?? undefined);
+        if (rejectWithTimeout) {
+          const err = new Error("The operation timed out");
+          err.name = "TimeoutError";
+          throw err;
+        }
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ ok: true }),
+        };
+      });
+
+      const transport = new HttpControlTransport({
+        baseUrl: "https://daemon.example.test",
+        fetchFn: fetchMock as unknown as typeof fetch,
+      });
+
+      await transport.createTorrent({ source_path: "/downloads/large.iso" });
+      await transport.downloadUpdate({});
+      await transport.relocateTorrentCluster(1, { dest: "/mnt/nas/downloads" });
+      expect(seenSignals.slice(0, 3)).toEqual([undefined, undefined, undefined]);
+      expect(timeoutSpy).not.toHaveBeenCalled();
+
+      await transport.inspectTorrentFile(1, 0);
+      await transport.scanTorrentFile(1, 0);
+      await transport.scanOrphans({});
+      await transport.sweepOrphans({ mode: "move_to_quarantine", confirmation_token: "tok" });
+      expect(timeoutSpy).toHaveBeenCalledTimes(4);
+      expect(timeoutSpy.mock.calls.every((args) => args[0] === 300_000)).toBe(true);
+
+      rejectWithTimeout = true;
+      await expect(transport.getStatus()).rejects.toMatchObject({
+        status: 408,
+        code: "request_timeout",
+        message: expect.stringContaining("may still be running on the daemon"),
+      });
+    } finally {
+      timeoutSpy.mockRestore();
+    }
+  });
+
   it("App guards overlapping watchdog getStatus polls and does not re-fetch update status on wsState changes", async () => {
     vi.useFakeTimers();
     try {

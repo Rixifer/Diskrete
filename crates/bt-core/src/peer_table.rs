@@ -59,6 +59,7 @@ pub struct PeerEntry {
     pub supports_holepunch: bool,
     pub supports_encryption: bool,
     pub is_seed: bool,
+    pub pex_seed_hint: bool,
     pub upload_only: bool,
     pub peer_progress: f64,
     pub pex_announced: bool,
@@ -269,6 +270,7 @@ impl PeerTable {
             supports_holepunch: false,
             supports_encryption: false,
             is_seed: false,
+            pex_seed_hint: false,
             upload_only: false,
             peer_progress: 0.0,
             pex_announced: false,
@@ -383,7 +385,7 @@ impl PeerTable {
         limit: usize,
         skip_known_seeds: bool,
     ) -> Vec<(PeerKey, SocketAddr)> {
-        let mut candidates: Vec<(u32, u64, PeerKey, SocketAddr)> = Vec::new();
+        let mut candidates: Vec<(u32, u8, u64, PeerKey, SocketAddr)> = Vec::new();
         for entry in self.by_key.values() {
             if entry.state != PeerConnState::Candidate {
                 continue;
@@ -402,16 +404,17 @@ impl PeerTable {
             }
             candidates.push((
                 entry.fail_count,
+                u8::from(skip_known_seeds && entry.pex_seed_hint),
                 entry.last_attempt_ms.unwrap_or(0),
                 entry.key,
                 entry.addr,
             ));
         }
-        candidates.sort_by_key(|&(fails, last, k, _)| (fails, last, k.0));
+        candidates.sort_by_key(|&(fails, seed_hint, last, k, _)| (fails, seed_hint, last, k.0));
         candidates
             .into_iter()
             .take(limit)
-            .map(|(_, _, k, a)| (k, a))
+            .map(|(_, _, _, k, a)| (k, a))
             .collect()
     }
 
@@ -725,6 +728,43 @@ mod tests {
         assert!(
             delta.dropped.is_empty(),
             "reconnected peer must not also appear in PEX dropped"
+        );
+    }
+
+    #[test]
+    fn pex_seed_hint_deprioritizes_dial_order_without_filtering_like_verified_seed() {
+        let mut table = PeerTable::new(16);
+        let bl = IpBlocklist::new();
+        let hinted_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 40)), 51413);
+        let unhinted_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 41)), 51413);
+        let verified_seed_addr =
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 42)), 51413);
+
+        let k_hinted = table
+            .insert_or_get(hinted_addr, PeerSource::Pex, &bl)
+            .unwrap_or_else(|| panic!("hinted"));
+        let k_unhinted = table
+            .insert_or_get(unhinted_addr, PeerSource::Pex, &bl)
+            .unwrap_or_else(|| panic!("unhinted"));
+        let k_verified = table
+            .insert_or_get(verified_seed_addr, PeerSource::Tracker, &bl)
+            .unwrap_or_else(|| panic!("verified"));
+
+        if let Some(e) = table.get_mut(k_hinted) {
+            e.pex_seed_hint = true;
+        }
+        if let Some(e) = table.get_mut(k_verified) {
+            e.is_seed = true;
+        }
+
+        let ordered = table.select_connect_candidates_filtered(1_000, 1_000, 10, true);
+        assert_eq!(
+            ordered,
+            vec![(k_unhinted, unhinted_addr), (k_hinted, hinted_addr)]
+        );
+        assert!(
+            !ordered.iter().any(|&(k, _)| k == k_verified),
+            "verified seed must still be skipped when skip_known_seeds=true"
         );
     }
 }

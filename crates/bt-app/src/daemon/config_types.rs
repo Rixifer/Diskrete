@@ -394,3 +394,93 @@ pub fn compartment_policy_from_persisted(
         _ => None,
     }
 }
+
+fn dns_policy_snapshot_fields(dns: &DnsPolicy) -> (String, Option<String>) {
+    match dns {
+        DnsPolicy::BoundDoH { endpoints } => ("bound_doh".to_owned(), Some(endpoints.join(","))),
+        DnsPolicy::BoundDoT { endpoints } => ("bound_dot".to_owned(), Some(endpoints.join(","))),
+        DnsPolicy::InterfaceDnsOnly => ("interface_dns_only".to_owned(), None),
+        DnsPolicy::ProxyRemoteOnly => ("proxy_remote_only".to_owned(), None),
+    }
+}
+
+const fn address_family_snapshot_str(af: AddressFamilyPolicy) -> &'static str {
+    match af {
+        AddressFamilyPolicy::AutoFromInterface => "auto",
+        AddressFamilyPolicy::Ipv4Only => "ipv4_only",
+        AddressFamilyPolicy::Ipv6Only => "ipv6_only",
+    }
+}
+
+/// Builds a [`bt_core::NetworkSettingsSnapshot`] patch representing the active
+/// launch `DaemonConfig` compartment policy and listener/NAT-PMP overrides.
+#[must_use]
+pub fn network_settings_snapshot_from_daemon_config(
+    cfg: &DaemonConfig,
+) -> bt_core::NetworkSettingsSnapshot {
+    let mut snap = bt_core::NetworkSettingsSnapshot {
+        listen_port: Some(cfg.listen_port),
+        enable_tcp_listener: Some(cfg.enable_tcp_listener),
+        enable_utp: Some(cfg.enable_utp),
+        enable_dht: Some(cfg.enable_dht),
+        vpn_nat_pmp_enabled: Some(cfg.vpn_nat_pmp_enabled),
+        vpn_nat_pmp_gateway: Some(
+            cfg.vpn_nat_pmp_gateway
+                .map_or_else(String::new, |ip| ip.to_string()),
+        ),
+        ..bt_core::NetworkSettingsSnapshot::default()
+    };
+
+    match &cfg.compartment_policy {
+        CompartmentPolicy::Unconfigured => {
+            snap.compartment_mode = Some("unconfigured".to_owned());
+        }
+        CompartmentPolicy::Clearnet { dns_policy } => {
+            snap.compartment_mode = Some("clearnet".to_owned());
+            let (dns_mode, endpoints) = dns_policy_snapshot_fields(dns_policy);
+            snap.dns_policy = Some(dns_mode);
+            snap.doh_or_dot_endpoints = endpoints;
+        }
+        CompartmentPolicy::VpnInterface {
+            if_name,
+            address_family,
+            strict_kill_switch,
+            suppress_v6_if_v4_only,
+            dns_policy,
+        } => {
+            snap.compartment_mode = Some("vpn_interface".to_owned());
+            snap.vpn_interface_name = Some(if_name.clone());
+            snap.address_family = Some(address_family_snapshot_str(*address_family).to_owned());
+            snap.strict_kill_switch = Some(*strict_kill_switch);
+            snap.suppress_v6_if_v4_only = Some(*suppress_v6_if_v4_only);
+            let (dns_mode, endpoints) = dns_policy_snapshot_fields(dns_policy);
+            snap.dns_policy = Some(dns_mode);
+            snap.doh_or_dot_endpoints = endpoints;
+        }
+        CompartmentPolicy::Proxy {
+            kind,
+            host,
+            port,
+            proxy_hostnames,
+            udp_mode,
+            bind_interface,
+            ..
+        } => {
+            snap.compartment_mode = Some(match kind {
+                ProxyKind::Socks5 => "socks5_proxy".to_owned(),
+                ProxyKind::HttpConnect => "http_connect".to_owned(),
+            });
+            snap.socks5_host = Some(host.clone());
+            snap.socks5_port = Some(*port);
+            snap.socks5_proxy_hostnames = Some(*proxy_hostnames);
+            snap.socks5_udp_associate = Some(matches!(udp_mode, ProxyUdpMode::Socks5UdpAssociate));
+            snap.socks5_bind_interface = bind_interface.clone();
+        }
+        CompartmentPolicy::I2pSam { sam_endpoint } => {
+            snap.compartment_mode = Some("i2p_sam".to_owned());
+            snap.i2p_sam_endpoint = Some(sam_endpoint.to_string());
+        }
+    }
+
+    snap
+}
