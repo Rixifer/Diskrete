@@ -112,9 +112,28 @@ impl PeerTable {
         }
     }
 
-    /// Permanently bans a normalized IP (regardless of port) within the bounded SmartBan IP set.
+    /// Permanently bans a normalized IP (regardless of port) within the bounded SmartBan IP set,
+    /// and purges any non-connected candidate entries sharing that normalized IP so sibling ports
+    /// cannot still be dialed.
     pub fn ban_ip(&mut self, ip: IpAddr) {
         let norm = normalize_ip(ip);
+        let drop_keys: Vec<PeerKey> = self
+            .by_key
+            .iter()
+            .filter_map(|(&k, e)| {
+                (normalize_ip(e.addr.ip()) == norm
+                    && !matches!(
+                        e.state,
+                        PeerConnState::Connected | PeerConnState::Connecting
+                    ))
+                .then_some(k)
+            })
+            .collect();
+        for k in drop_keys {
+            if let Some(rem) = self.by_key.remove(&k) {
+                self.by_addr.remove(&rem.addr);
+            }
+        }
         if !self.banned_ips.insert(norm) {
             return;
         }
@@ -261,6 +280,7 @@ impl PeerTable {
         self.by_key.insert(key, entry);
         self.by_addr.insert(norm, key);
         self.evict_fifo.push_back(key);
+        self.prune_evict_fifo();
         Some(key)
     }
 
@@ -350,9 +370,28 @@ impl PeerTable {
         retry_backoff_ms: u64,
         limit: usize,
     ) -> Vec<(PeerKey, SocketAddr)> {
+        self.select_connect_candidates_filtered(now_ms, retry_backoff_ms, limit, false)
+    }
+
+    /// Selects up to `limit` eligible outbound `Candidate` peers not currently on cooldown,
+    /// optionally skipping peers already known to be seeds or upload-only.
+    #[must_use]
+    pub fn select_connect_candidates_filtered(
+        &self,
+        now_ms: u64,
+        retry_backoff_ms: u64,
+        limit: usize,
+        skip_known_seeds: bool,
+    ) -> Vec<(PeerKey, SocketAddr)> {
         let mut candidates: Vec<(u32, u64, PeerKey, SocketAddr)> = Vec::new();
         for entry in self.by_key.values() {
             if entry.state != PeerConnState::Candidate {
+                continue;
+            }
+            if self.banned_ips.contains(&normalize_ip(entry.addr.ip())) {
+                continue;
+            }
+            if skip_known_seeds && (entry.is_seed || entry.upload_only) {
                 continue;
             }
             let backoff = retry_backoff_ms.saturating_mul(1_u64 << entry.fail_count.min(4));
@@ -459,6 +498,17 @@ impl PeerTable {
             if !is_valid_public_peer_addr(addr) {
                 continue;
             }
+            let norm = Self::normalize_addr(addr);
+            if self
+                .by_addr
+                .get(&norm)
+                .and_then(|k| self.by_key.get(k))
+                .is_some_and(|e| e.state == PeerConnState::Connected)
+            {
+                // Peer reconnected before this delta flushed: omit stale drop so we never emit
+                // the same address in both `added` and `dropped`.
+                continue;
+            }
             match addr {
                 SocketAddr::V4(_) if msg.dropped.len() < max_per_category => msg.dropped.push(addr),
                 SocketAddr::V6(_) if msg.dropped6.len() < max_per_category => {
@@ -494,8 +544,18 @@ impl PeerTable {
     }
 
     fn record_pex_drop(&mut self, addr: SocketAddr) {
-        if is_valid_public_peer_addr(addr) && self.dropped_for_pex.len() < 256 {
+        if is_valid_public_peer_addr(addr)
+            && self.dropped_for_pex.len() < 256
+            && !self.dropped_for_pex.contains(&addr)
+        {
             self.dropped_for_pex.push(addr);
+        }
+    }
+
+    fn prune_evict_fifo(&mut self) {
+        let cap = self.max_entries.saturating_mul(2);
+        if self.evict_fifo.len() > cap {
+            self.evict_fifo.retain(|k| self.by_key.contains_key(k));
         }
     }
 
@@ -596,5 +656,75 @@ mod tests {
                 "expected valid addr {good} to be accepted"
             );
         }
+    }
+
+    #[test]
+    fn banning_one_port_blocks_sibling_ports_and_prunes_tombstones_and_pex_duplicates() {
+        let mut table = PeerTable::new(16);
+        let bl = IpBlocklist::new();
+        let ip = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
+        let k1 = table
+            .insert_or_get(SocketAddr::new(ip, 51413), PeerSource::Tracker, &bl)
+            .unwrap_or_else(|| panic!("k1"));
+        let _k2 = table
+            .insert_or_get(SocketAddr::new(ip, 51414), PeerSource::Tracker, &bl)
+            .unwrap_or_else(|| panic!("k2"));
+        // Even if k2 was already a candidate before k1 is banned, banning k1 bans the whole IP.
+        table.ban_peer(k1);
+        assert!(table.is_ip_banned(ip));
+        assert!(
+            table.select_connect_candidates(1_000, 1_000, 10).is_empty(),
+            "sibling port on banned IP must not be selectable as a dial candidate"
+        );
+        assert!(
+            table
+                .insert_or_get(SocketAddr::new(ip, 51415), PeerSource::Tracker, &bl)
+                .is_none(),
+            "future inserts on banned IP with different port must be rejected"
+        );
+
+        // Tombstone bounding in `evict_fifo` under repeated insert+remove churn.
+        for i in 0_u16..200_u16 {
+            let addr = SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(
+                    151,
+                    101,
+                    u8::try_from(i / 250).unwrap_or(1),
+                    u8::try_from((i % 250) + 1).unwrap_or(1),
+                )),
+                4000,
+            );
+            if let Some(k) = table.insert_or_get(addr, PeerSource::Tracker, &bl) {
+                let _ = table.remove(k);
+            }
+        }
+        assert!(
+            table.evict_fifo.len() <= 32,
+            "evict_fifo tombstones must stay bounded (len={})",
+            table.evict_fifo.len()
+        );
+
+        // PEX reconnect duplicate suppression: disconnect + reconnect before `collect_pex_delta`.
+        let pub_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(151, 101, 1, 77)), 51413);
+        let pk = table
+            .insert_or_get(pub_addr, PeerSource::Tracker, &bl)
+            .unwrap_or_else(|| panic!("pub peer"));
+        if let Some(e) = table.get_mut(pk) {
+            e.state = PeerConnState::Connected;
+        }
+        table.on_disconnected(pk, false);
+        table.on_disconnected(pk, false);
+        // Reconnect before delta flushes.
+        if let Some(e) = table.get_mut(pk) {
+            e.state = PeerConnState::Connected;
+        }
+        let delta = table
+            .collect_pex_delta(false, 50)
+            .unwrap_or_else(|| panic!("expected pex delta"));
+        assert_eq!(delta.added.len(), 1);
+        assert!(
+            delta.dropped.is_empty(),
+            "reconnected peer must not also appear in PEX dropped"
+        );
     }
 }

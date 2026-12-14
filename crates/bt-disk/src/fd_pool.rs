@@ -74,12 +74,48 @@ impl InFlightWaiter {
 }
 
 #[derive(Debug)]
+struct InFlightEntry {
+    open_epoch: u64,
+    waiter: Arc<InFlightWaiter>,
+}
+
+#[derive(Debug)]
 struct FdPoolInner {
     max_open_fds: usize,
     next_stamp: u64,
     entries: HashMap<FdKey, PoolEntry>,
     lru: VecDeque<(FdKey, u64)>,
-    in_flight: HashMap<FdKey, Arc<InFlightWaiter>>,
+    in_flight: HashMap<FdKey, InFlightEntry>,
+    close_epochs: HashMap<TorrentId, u64>,
+}
+
+struct LeaderGuard<'a> {
+    pool: &'a FdPool,
+    key: FdKey,
+    waiter: Arc<InFlightWaiter>,
+    completed: bool,
+}
+
+impl Drop for LeaderGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            {
+                let mut inner = self.pool.inner.lock();
+                if inner
+                    .in_flight
+                    .get(&self.key)
+                    .is_some_and(|e| Arc::ptr_eq(&e.waiter, &self.waiter))
+                {
+                    inner.in_flight.remove(&self.key);
+                }
+                self.pool.in_flight_drain_cv.notify_all();
+            }
+            self.waiter.finish(Err(DiskError::Io {
+                kind: std::io::ErrorKind::Other,
+                message: "file open aborted due to panic".to_owned(),
+            }));
+        }
+    }
 }
 
 enum CloserCommand {
@@ -102,6 +138,7 @@ pub struct FdPoolStats {
 #[derive(Debug)]
 pub struct FdPool {
     inner: Mutex<FdPoolInner>,
+    in_flight_drain_cv: Condvar,
     closer_tx: mpsc::Sender<CloserCommand>,
     closer_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     shutdown: AtomicBool,
@@ -140,7 +177,9 @@ impl FdPool {
                 entries: HashMap::new(),
                 lru: VecDeque::new(),
                 in_flight: HashMap::new(),
+                close_epochs: HashMap::new(),
             }),
+            in_flight_drain_cv: Condvar::new(),
             closer_tx,
             closer_thread: Mutex::new(join),
             shutdown: AtomicBool::new(false),
@@ -169,6 +208,18 @@ impl FdPool {
         self.inner.lock().entries.len()
     }
 
+    /// Returns the current close epoch for `torrent` (used by conformance tests).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn close_epoch(&self, torrent: TorrentId) -> u64 {
+        self.inner
+            .lock()
+            .close_epochs
+            .get(&torrent)
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// Acquires a pooled handle for `key` at `requested_mode`, deduplicating concurrent opens
     /// and closing RO handles before reopening RW.
     pub fn get_or_open<F>(
@@ -183,7 +234,7 @@ impl FdPool {
         let mut opener = opener;
         loop {
             let mut deferred_close: Option<Arc<File>> = None;
-            let waiter = {
+            let (waiter, leader_epoch) = {
                 let mut inner = self.inner.lock();
                 if let Some(existing) = inner.entries.get(&key) {
                     if existing.mode == OpenMode::ReadWrite || requested_mode == OpenMode::ReadOnly
@@ -207,12 +258,35 @@ impl FdPool {
 
                 if let Some(in_flight) = inner.in_flight.get(&key) {
                     self.in_flight_dedups.fetch_add(1, Ordering::Relaxed);
-                    Some((Arc::clone(in_flight), false))
+                    (Arc::clone(&in_flight.waiter), None)
                 } else {
+                    let open_epoch = inner.close_epochs.get(&key.torrent).copied().unwrap_or(0);
                     let w = Arc::new(InFlightWaiter::new());
-                    inner.in_flight.insert(key, Arc::clone(&w));
-                    Some((w, true))
+                    inner.in_flight.insert(
+                        key,
+                        InFlightEntry {
+                            open_epoch,
+                            waiter: Arc::clone(&w),
+                        },
+                    );
+                    (w, Some(open_epoch))
                 }
+            };
+
+            let Some(open_epoch) = leader_epoch else {
+                let (file, opened_mode) = waiter.wait()?;
+                if opened_mode == OpenMode::ReadWrite || requested_mode == OpenMode::ReadOnly {
+                    return Ok(file);
+                }
+                // Waiter got RO while we need RW -> loop and perform clean RO->RW upgrade.
+                continue;
+            };
+
+            let mut leader_guard = LeaderGuard {
+                pool: self,
+                key,
+                waiter: Arc::clone(&waiter),
+                completed: false,
             };
 
             // Drop/close the previous RO handle outside the mutex BEFORE calling `opener`.
@@ -226,26 +300,27 @@ impl FdPool {
                 drop(ro_file);
             }
 
-            let Some((waiter, is_leader)) = waiter else {
-                continue;
-            };
-
-            if !is_leader {
-                let (file, opened_mode) = waiter.wait()?;
-                if opened_mode == OpenMode::ReadWrite || requested_mode == OpenMode::ReadOnly {
-                    return Ok(file);
-                }
-                // Waiter got RO while we need RW -> loop and perform clean RO->RW upgrade.
-                continue;
-            }
-
             // Leader performs the actual open off-lock.
             let open_res = opener(requested_mode).map(Arc::new);
             let mut to_close_async: Vec<Arc<File>> = Vec::new();
             let final_res = {
                 let mut inner = self.inner.lock();
-                inner.in_flight.remove(&key);
-                match open_res {
+                let cur_epoch = inner.close_epochs.get(&key.torrent).copied().unwrap_or(0);
+                let res = match open_res {
+                    Ok(file_arc) if cur_epoch != open_epoch => {
+                        // A `close_torrent_fds_sync` occurred while `opener` ran off-lock.
+                        // Enqueue the close before removing `in_flight` and waking drain waiters
+                        // so `flush_closer_queue()` is strictly ordered after this close.
+                        if let Err(mpsc::SendError(CloserCommand::CloseFile(f))) =
+                            self.closer_tx.send(CloserCommand::CloseFile(file_arc))
+                        {
+                            drop(f);
+                        }
+                        Err(DiskError::Io {
+                            kind: std::io::ErrorKind::Interrupted,
+                            message: "torrent file handles closed during open".to_owned(),
+                        })
+                    }
                     Ok(file_arc) => {
                         let stamp = inner.next_stamp;
                         inner.next_stamp = inner.next_stamp.saturating_add(1);
@@ -272,7 +347,16 @@ impl FdPool {
                         Ok((file_arc, requested_mode))
                     }
                     Err(err) => Err(err),
+                };
+                if inner
+                    .in_flight
+                    .get(&key)
+                    .is_some_and(|e| Arc::ptr_eq(&e.waiter, &waiter))
+                {
+                    inner.in_flight.remove(&key);
                 }
+                self.in_flight_drain_cv.notify_all();
+                res
             };
 
             // Close any evicted FDs via the dedicated off-lock closer worker.
@@ -281,6 +365,7 @@ impl FdPool {
             }
 
             waiter.finish(final_res.clone());
+            leader_guard.completed = true;
             return final_res.map(|(f, _)| f);
         }
     }
@@ -297,6 +382,11 @@ impl FdPool {
     pub fn close_torrent_fds_sync(&self, torrent: TorrentId) {
         let removed: Vec<Arc<File>> = {
             let mut inner = self.inner.lock();
+            let target_epoch = {
+                let epoch = inner.close_epochs.entry(torrent).or_insert(0);
+                *epoch = epoch.saturating_add(1);
+                *epoch
+            };
             let keys: Vec<FdKey> = inner
                 .entries
                 .keys()
@@ -308,6 +398,13 @@ impl FdPool {
                 if let Some(entry) = inner.entries.remove(&k) {
                     files.push(entry.file);
                 }
+            }
+            while inner
+                .in_flight
+                .iter()
+                .any(|(k, e)| k.torrent == torrent && e.open_epoch < target_epoch)
+            {
+                self.in_flight_drain_cv.wait(&mut inner);
             }
             files
         };

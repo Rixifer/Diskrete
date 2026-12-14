@@ -29,7 +29,7 @@ use crate::tls::{RustlsTransportStream, StrictTlsConfig};
 use crate::{
     AddressFamilyPolicy, CompartmentPolicy, DnsError, DnsPolicy, DnsResolver, NetError,
     NetTransport, ProxyKind, ProxyUdpMode, TargetEndpoint, TransportDatagram, TransportListener,
-    TransportStream,
+    TransportReadHalf, TransportStream, TransportWriteHalf,
 };
 
 struct SimTcpEndpointPipe {
@@ -1751,14 +1751,16 @@ async fn connect_sim_tcp(
     };
 
     Ok(Box::new(SimTcpStream {
-        harness: harness.clone(),
-        conn,
-        is_side_a: true,
-        local_addr: local_ep,
-        peer_addr: dst,
-        if_name: src_if.to_owned(),
-        iface_notify,
-        closed,
+        inner: Arc::new(SimTcpInner {
+            harness: harness.clone(),
+            conn,
+            is_side_a: true,
+            local_addr: local_ep,
+            peer_addr: dst,
+            if_name: src_if.to_owned(),
+            iface_notify,
+            closed,
+        }),
     }))
 }
 
@@ -1840,7 +1842,7 @@ fn check_sim_if_alive(
     Ok(())
 }
 
-struct SimTcpStream {
+struct SimTcpInner {
     harness: SimNetHarness,
     conn: Arc<SimTcpConn>,
     is_side_a: bool,
@@ -1851,7 +1853,7 @@ struct SimTcpStream {
     closed: Arc<AtomicBool>,
 }
 
-impl SimTcpStream {
+impl SimTcpInner {
     fn local_pipe(&self) -> &SimTcpEndpointPipe {
         if self.is_side_a {
             &self.conn.side_a
@@ -1867,14 +1869,105 @@ impl SimTcpStream {
             &self.conn.side_a
         }
     }
-}
 
-impl Drop for SimTcpStream {
-    fn drop(&mut self) {
+    async fn read_buf(&self, buf: &mut [u8]) -> Result<usize, NetError> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let pipe = self.local_pipe();
+            let iface_notified = self.iface_notify.notified();
+            tokio::pin!(iface_notified);
+            iface_notified.as_mut().enable();
+            let rx_notified = pipe.rx_notify.notified();
+            tokio::pin!(rx_notified);
+            rx_notified.as_mut().enable();
+
+            check_sim_if_alive(&self.harness, &self.if_name, &self.closed)?;
+            {
+                let mut rx = pipe
+                    .rx_queue
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !rx.is_empty() {
+                    let take = rx.len().min(buf.len());
+                    for dst in buf.iter_mut().take(take) {
+                        if let Some(byte) = rx.pop_front() {
+                            *dst = byte;
+                        }
+                    }
+                    return Ok(take);
+                }
+                if pipe.peer_closed.load(Ordering::Acquire) {
+                    return Ok(0);
+                }
+            }
+            tokio::select! {
+                biased;
+                _ = &mut iface_notified => {
+                    check_sim_if_alive(&self.harness, &self.if_name, &self.closed)?;
+                }
+                _ = &mut rx_notified => {}
+            }
+        }
+    }
+
+    async fn write_buf(&self, buf: &[u8]) -> Result<usize, NetError> {
+        check_sim_if_alive(&self.harness, &self.if_name, &self.closed)?;
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let (src, dst) = if self.is_side_a {
+            (self.conn.ep_a, self.conn.ep_b)
+        } else {
+            (self.conn.ep_b, self.conn.ep_a)
+        };
+        let outcome = {
+            let mut guard = self.harness.lock_inner();
+            let now = guard.clock.now_us();
+            let outcome = guard
+                .net
+                .send_packet(src, dst, SimProto::Tcp, buf.to_vec(), now);
+            if guard.auto_deliver_zero_latency {
+                let _ = guard.net.deliver_due(now);
+                SimNetHarness::flush_delivered_inboxes(&mut guard);
+            }
+            outcome
+        };
+        match outcome {
+            SendOutcome::Queued { .. } => Ok(buf.len()),
+            SendOutcome::Dropped(DropReason::SourceInterfaceDown) => {
+                Err(NetError::KillSwitchEngaged {
+                    interface: self.if_name.clone(),
+                })
+            }
+            SendOutcome::Dropped(
+                DropReason::DestinationInterfaceDown | DropReason::UnboundEndpoint,
+            ) => Err(NetError::ConnectionReset),
+            SendOutcome::Dropped(other) => Err(NetError::Io {
+                kind: std::io::ErrorKind::Other,
+                message: format!("simulated TCP packet dropped: {other:?}"),
+            }),
+        }
+    }
+
+    async fn flush_conn(&self) -> Result<(), NetError> {
+        check_sim_if_alive(&self.harness, &self.if_name, &self.closed)?;
+        let _ = self.harness.deliver_due_now();
+        Ok(())
+    }
+
+    fn shutdown_write(&self) {
         self.remote_pipe()
             .peer_closed
             .store(true, Ordering::Release);
         self.remote_pipe().rx_notify.notify_waiters();
+    }
+}
+
+impl Drop for SimTcpInner {
+    fn drop(&mut self) {
+        self.shutdown_write();
         let mut guard = self.harness.lock_inner();
         if self.is_side_a {
             guard.net.unbind_endpoint(self.local_addr);
@@ -1883,116 +1976,80 @@ impl Drop for SimTcpStream {
     }
 }
 
-impl TransportStream for SimTcpStream {
+struct SimTcpStream {
+    inner: Arc<SimTcpInner>,
+}
+
+struct SimTcpReadHalf {
+    inner: Arc<SimTcpInner>,
+}
+
+struct SimTcpWriteHalf {
+    inner: Arc<SimTcpInner>,
+}
+
+impl TransportReadHalf for SimTcpReadHalf {
     fn read<'a>(&'a mut self, buf: &'a mut [u8]) -> BoxFuture<'a, Result<usize, NetError>> {
-        Box::pin(async move {
-            if buf.is_empty() {
-                return Ok(0);
-            }
-            loop {
-                let pipe = self.local_pipe();
-                let iface_notified = self.iface_notify.notified();
-                tokio::pin!(iface_notified);
-                iface_notified.as_mut().enable();
-                let rx_notified = pipe.rx_notify.notified();
-                tokio::pin!(rx_notified);
-                rx_notified.as_mut().enable();
-
-                check_sim_if_alive(&self.harness, &self.if_name, &self.closed)?;
-                {
-                    let mut rx = pipe
-                        .rx_queue
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if !rx.is_empty() {
-                        let take = rx.len().min(buf.len());
-                        for dst in buf.iter_mut().take(take) {
-                            if let Some(byte) = rx.pop_front() {
-                                *dst = byte;
-                            }
-                        }
-                        return Ok(take);
-                    }
-                    if pipe.peer_closed.load(Ordering::Acquire) {
-                        return Ok(0);
-                    }
-                }
-                tokio::select! {
-                    biased;
-                    _ = &mut iface_notified => {
-                        check_sim_if_alive(&self.harness, &self.if_name, &self.closed)?;
-                    }
-                    _ = &mut rx_notified => {}
-                }
-            }
-        })
+        Box::pin(async move { self.inner.read_buf(buf).await })
     }
+}
 
+impl TransportWriteHalf for SimTcpWriteHalf {
     fn write<'a>(&'a mut self, buf: &'a [u8]) -> BoxFuture<'a, Result<usize, NetError>> {
-        Box::pin(async move {
-            check_sim_if_alive(&self.harness, &self.if_name, &self.closed)?;
-            if buf.is_empty() {
-                return Ok(0);
-            }
-            let (src, dst) = if self.is_side_a {
-                (self.conn.ep_a, self.conn.ep_b)
-            } else {
-                (self.conn.ep_b, self.conn.ep_a)
-            };
-            let outcome = {
-                let mut guard = self.harness.lock_inner();
-                let now = guard.clock.now_us();
-                let outcome = guard
-                    .net
-                    .send_packet(src, dst, SimProto::Tcp, buf.to_vec(), now);
-                if guard.auto_deliver_zero_latency {
-                    let _ = guard.net.deliver_due(now);
-                    SimNetHarness::flush_delivered_inboxes(&mut guard);
-                }
-                outcome
-            };
-            match outcome {
-                SendOutcome::Queued { .. } => Ok(buf.len()),
-                SendOutcome::Dropped(DropReason::SourceInterfaceDown) => {
-                    Err(NetError::KillSwitchEngaged {
-                        interface: self.if_name.clone(),
-                    })
-                }
-                SendOutcome::Dropped(
-                    DropReason::DestinationInterfaceDown | DropReason::UnboundEndpoint,
-                ) => Err(NetError::ConnectionReset),
-                SendOutcome::Dropped(other) => Err(NetError::Io {
-                    kind: std::io::ErrorKind::Other,
-                    message: format!("simulated TCP packet dropped: {other:?}"),
-                }),
-            }
-        })
+        Box::pin(async move { self.inner.write_buf(buf).await })
     }
 
     fn flush(&mut self) -> BoxFuture<'_, Result<(), NetError>> {
-        Box::pin(async move {
-            check_sim_if_alive(&self.harness, &self.if_name, &self.closed)?;
-            let _ = self.harness.deliver_due_now();
-            Ok(())
-        })
+        Box::pin(async move { self.inner.flush_conn().await })
     }
 
     fn shutdown(&mut self) -> BoxFuture<'_, Result<(), NetError>> {
         Box::pin(async move {
-            self.remote_pipe()
-                .peer_closed
-                .store(true, Ordering::Release);
-            self.remote_pipe().rx_notify.notify_waiters();
+            self.inner.shutdown_write();
+            Ok(())
+        })
+    }
+}
+
+impl TransportStream for SimTcpStream {
+    fn read<'a>(&'a mut self, buf: &'a mut [u8]) -> BoxFuture<'a, Result<usize, NetError>> {
+        Box::pin(async move { self.inner.read_buf(buf).await })
+    }
+
+    fn write<'a>(&'a mut self, buf: &'a [u8]) -> BoxFuture<'a, Result<usize, NetError>> {
+        Box::pin(async move { self.inner.write_buf(buf).await })
+    }
+
+    fn flush(&mut self) -> BoxFuture<'_, Result<(), NetError>> {
+        Box::pin(async move { self.inner.flush_conn().await })
+    }
+
+    fn shutdown(&mut self) -> BoxFuture<'_, Result<(), NetError>> {
+        Box::pin(async move {
+            self.inner.shutdown_write();
             Ok(())
         })
     }
 
     fn local_addr(&self) -> Result<SocketAddr, NetError> {
-        Ok(self.local_addr)
+        Ok(self.inner.local_addr)
     }
 
     fn peer_addr(&self) -> Result<SocketAddr, NetError> {
-        Ok(self.peer_addr)
+        Ok(self.inner.peer_addr)
+    }
+
+    fn into_split(
+        self: Box<Self>,
+    ) -> Result<(Box<dyn TransportReadHalf>, Box<dyn TransportWriteHalf>), Box<dyn TransportStream>>
+    {
+        let inner = self.inner;
+        Ok((
+            Box::new(SimTcpReadHalf {
+                inner: Arc::clone(&inner),
+            }),
+            Box::new(SimTcpWriteHalf { inner }),
+        ))
     }
 }
 
@@ -2038,14 +2095,16 @@ impl TransportListener for SimTcpListener {
                 if let Some((peer, conn)) = popped {
                     let iface_notify = Arc::clone(&self.iface_notify);
                     let stream = SimTcpStream {
-                        harness: self.harness.clone(),
-                        local_addr: conn.ep_b,
-                        peer_addr: peer,
-                        if_name: conn.if_b.clone(),
-                        conn,
-                        is_side_a: false,
-                        iface_notify,
-                        closed: Arc::clone(&self.closed),
+                        inner: Arc::new(SimTcpInner {
+                            harness: self.harness.clone(),
+                            local_addr: conn.ep_b,
+                            peer_addr: peer,
+                            if_name: conn.if_b.clone(),
+                            conn,
+                            is_side_a: false,
+                            iface_notify,
+                            closed: Arc::clone(&self.closed),
+                        }),
                     };
                     return Ok((Box::new(stream) as Box<dyn TransportStream>, peer));
                 }
@@ -2533,5 +2592,250 @@ mod sim_dns_and_notify_tests {
         dot_srv.abort();
         assert_eq!(r3, Ok(vec![IpAddr::from([203, 0, 113, 9])]));
         assert_eq!(dot_accepts.load(Ordering::Relaxed), 2);
+    }
+
+    async fn sim_read_exact_half(
+        rd: &mut dyn TransportReadHalf,
+        len: usize,
+    ) -> Result<Vec<u8>, NetError> {
+        let mut out = vec![0_u8; len];
+        let mut off = 0_usize;
+        while off < len {
+            let Some(dst) = out.get_mut(off..) else {
+                break;
+            };
+            let n = rd.read(dst).await?;
+            if n == 0 {
+                return Err(NetError::Io {
+                    kind: std::io::ErrorKind::UnexpectedEof,
+                    message: "unexpected EOF on sim read half".to_owned(),
+                });
+            }
+            off = off.saturating_add(n);
+        }
+        Ok(out)
+    }
+
+    async fn sim_write_all_half(
+        wr: &mut dyn TransportWriteHalf,
+        buf: &[u8],
+    ) -> Result<(), NetError> {
+        let mut off = 0_usize;
+        while off < buf.len() {
+            let Some(src) = buf.get(off..) else {
+                break;
+            };
+            let n = wr.write(src).await?;
+            if n == 0 {
+                return Err(NetError::BrokenPipe);
+            }
+            off = off.saturating_add(n);
+        }
+        wr.flush().await
+    }
+
+    #[tokio::test]
+    async fn sim_tcp_stream_into_split_concurrent_rw_and_cleanup() {
+        let harness = SimNetHarness::new(0x51A1_0001);
+        harness.add_interface("vpn0", vec![IpAddr::from([10, 80, 0, 10])]);
+        harness.add_interface("peer0", vec![IpAddr::from([203, 0, 113, 50])]);
+
+        let vpn_tr = harness.transport(
+            CompartmentPolicy::VpnInterface {
+                if_name: "vpn0".to_owned(),
+                address_family: AddressFamilyPolicy::Ipv4Only,
+                strict_kill_switch: true,
+                suppress_v6_if_v4_only: true,
+                dns_policy: DnsPolicy::InterfaceDnsOnly,
+            },
+            "vpn0",
+            empty_tls(),
+        );
+        let peer_tr = harness.transport(
+            CompartmentPolicy::Clearnet {
+                dns_policy: DnsPolicy::InterfaceDnsOnly,
+            },
+            "peer0",
+            empty_tls(),
+        );
+
+        let Ok(mut listener) = peer_tr.listen_tcp(6881).await else {
+            panic!("listen_tcp must succeed");
+        };
+        let Ok(listen_addr) = listener.local_addr() else {
+            panic!("listener local_addr must succeed");
+        };
+
+        let (acc_res, cli_res) = tokio::join!(
+            listener.accept(),
+            vpn_tr.connect_tcp(TargetEndpoint::SocketAddr(listen_addr)),
+        );
+        let Ok((srv_stream, _)) = acc_res else {
+            panic!("accept must succeed");
+        };
+        let Ok(cli_stream) = cli_res else {
+            panic!("connect_tcp must succeed");
+        };
+
+        assert_eq!(harness.lock_inner().tcp_conns.len(), 1);
+
+        let Ok((mut cli_rd, mut cli_wr)) = cli_stream.into_split() else {
+            panic!("SimTcpStream::into_split must succeed for client");
+        };
+        let Ok((mut srv_rd, mut srv_wr)) = srv_stream.into_split() else {
+            panic!("SimTcpStream::into_split must succeed for server");
+        };
+
+        let c2s: Vec<u8> = (0..65_536_usize)
+            .map(|i| u8::try_from(i % 241).unwrap_or(0))
+            .collect();
+        let s2c: Vec<u8> = (0..65_536_usize)
+            .map(|i| u8::try_from((i.saturating_mul(13)) % 241).unwrap_or(0))
+            .collect();
+
+        let (c_wr_res, c_rd_res, s_wr_res, s_rd_res) = tokio::join!(
+            sim_write_all_half(cli_wr.as_mut(), &c2s),
+            sim_read_exact_half(cli_rd.as_mut(), s2c.len()),
+            sim_write_all_half(srv_wr.as_mut(), &s2c),
+            sim_read_exact_half(srv_rd.as_mut(), c2s.len()),
+        );
+        assert!(c_wr_res.is_ok());
+        assert!(s_wr_res.is_ok());
+        assert_eq!(c_rd_res, Ok(s2c));
+        assert_eq!(s_rd_res, Ok(c2s));
+
+        // Dropping only the write half keeps tcp_conns active until the read half also drops.
+        assert!(cli_wr.shutdown().await.is_ok());
+        drop(cli_wr);
+        assert_eq!(harness.lock_inner().tcp_conns.len(), 1);
+        let mut eof_buf = [0_u8; 8];
+        assert_eq!(srv_rd.read(&mut eof_buf).await, Ok(0));
+
+        // Server can still write to cli_rd before cli_rd drops.
+        assert_eq!(srv_wr.write(b"still-open").await, Ok(10));
+        let mut tail = [0_u8; 10];
+        assert_eq!(cli_rd.read(&mut tail).await, Ok(10));
+        assert_eq!(&tail, b"still-open");
+
+        drop(cli_rd);
+        assert_eq!(harness.lock_inner().tcp_conns.len(), 0);
+        drop(srv_wr);
+        drop(srv_rd);
+    }
+
+    #[tokio::test]
+    async fn sim_tcp_split_halves_preserve_link_drop_kill_switch_and_default_err() {
+        let harness = SimNetHarness::new(0x51A1_0002);
+        harness.add_interface("vpn0", vec![IpAddr::from([10, 81, 0, 10])]);
+        harness.add_interface("peer0", vec![IpAddr::from([203, 0, 113, 60])]);
+        harness.set_interface_link(
+            "vpn0",
+            "peer0",
+            LinkConfig {
+                drop_probability: 1.0,
+                ..LinkConfig::default()
+            },
+        );
+
+        let vpn_tr = harness.transport(
+            CompartmentPolicy::VpnInterface {
+                if_name: "vpn0".to_owned(),
+                address_family: AddressFamilyPolicy::Ipv4Only,
+                strict_kill_switch: true,
+                suppress_v6_if_v4_only: true,
+                dns_policy: DnsPolicy::InterfaceDnsOnly,
+            },
+            "vpn0",
+            empty_tls(),
+        );
+        let peer_tr = harness.transport(
+            CompartmentPolicy::Clearnet {
+                dns_policy: DnsPolicy::InterfaceDnsOnly,
+            },
+            "peer0",
+            empty_tls(),
+        );
+        let Ok(mut listener) = peer_tr.listen_tcp(6882).await else {
+            panic!("listen_tcp must succeed");
+        };
+        let Ok(listen_addr) = listener.local_addr() else {
+            panic!("listener local_addr must succeed");
+        };
+        // With 100% drop on vpn0 -> peer0, SYN fails cleanly.
+        assert!(
+            vpn_tr
+                .connect_tcp(TargetEndpoint::SocketAddr(listen_addr))
+                .await
+                .is_err()
+        );
+
+        // Restore lossless link, connect, split, then test bandwidth/latency & 100% drop.
+        harness.set_interface_link("vpn0", "peer0", LinkConfig::default());
+        let (acc_res, cli_res) = tokio::join!(
+            listener.accept(),
+            vpn_tr.connect_tcp(TargetEndpoint::SocketAddr(listen_addr)),
+        );
+        let Ok((srv_stream, _)) = acc_res else {
+            panic!("accept must succeed");
+        };
+        let Ok(cli_stream) = cli_res else {
+            panic!("connect_tcp must succeed");
+        };
+
+        // Non-splittable wrapper inherits default `Err(self)`.
+        let wrapped: Box<dyn TransportStream> = Box::new(
+            crate::socks5::PrefixedTransportStream::new(srv_stream, vec![]),
+        );
+        let Err(mut recovered_srv) = wrapped.into_split() else {
+            panic!("PrefixedTransportStream::into_split must return Err(self)");
+        };
+
+        let Ok((mut rd, mut wr)) = cli_stream.into_split() else {
+            panic!("SimTcpStream::into_split must succeed");
+        };
+
+        // Bandwidth-limited & delayed delivery works across split halves.
+        harness.set_interface_link(
+            "vpn0",
+            "peer0",
+            LinkConfig {
+                bandwidth_bytes_per_sec: Some(100_000),
+                base_latency_us: 10_000,
+                ..LinkConfig::default()
+            },
+        );
+        assert_eq!(wr.write(b"paced-msg").await, Ok(9));
+        let mut srv_buf = [0_u8; 16];
+        harness.clock().advance_ms(20);
+        assert!(wr.flush().await.is_ok());
+        assert_eq!(recovered_srv.read(&mut srv_buf).await, Ok(9));
+        assert_eq!(srv_buf.get(..9), Some(b"paced-msg".as_slice()));
+
+        harness.set_interface_link(
+            "vpn0",
+            "peer0",
+            LinkConfig {
+                drop_probability: 1.0,
+                ..LinkConfig::default()
+            },
+        );
+        assert!(wr.write(b"dropped-packet").await.is_err());
+
+        // Kill switch via interface-down cancels pending read and blocks future writes.
+        let mut buf = [0_u8; 16];
+        let rd_fut = rd.read(&mut buf);
+        let down_fut = async {
+            tokio::task::yield_now().await;
+            harness.set_interface_up("vpn0", false);
+        };
+        let (rd_res, _) = tokio::join!(rd_fut, down_fut);
+        assert!(matches!(
+            rd_res,
+            Err(NetError::KillSwitchEngaged { ref interface }) if interface == "vpn0"
+        ));
+        assert!(matches!(
+            wr.write(b"after-kill").await,
+            Err(NetError::KillSwitchEngaged { ref interface }) if interface == "vpn0"
+        ));
     }
 }

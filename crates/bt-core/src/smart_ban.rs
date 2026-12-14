@@ -143,6 +143,13 @@ impl SmartBan {
         true_block_hashes: &[[u8; 32]],
         passing_contributors: &[u64],
     ) -> Vec<u64> {
+        let exonerating_sole_parole = passing_contributors.len() == 1
+            && passing_contributors
+                .first()
+                .is_some_and(|sole| self.parole_peers.contains(sole));
+        if self.entries.is_empty() && !exonerating_sole_parole {
+            return Vec::new();
+        }
         let mut convicted = Vec::new();
         for (idx, true_hash) in true_block_hashes.iter().enumerate() {
             let Ok(block_idx) = u32::try_from(idx) else {
@@ -209,5 +216,34 @@ impl SmartBan {
         } else if vec.len() < 16 {
             vec.push((peer_id, digest));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SmartBan;
+
+    #[test]
+    fn on_v1_piece_passed_early_returns_when_clean_and_forgets_ephemeral_peers() {
+        let mut sb = SmartBan::default();
+        let digest = [0x11_u8; 32];
+        assert!(sb.on_v1_piece_passed(0, &[digest], &[100]).is_empty());
+        assert!(!sb.is_on_parole(100));
+        assert!(sb.trust_scores.is_empty());
+
+        // Put peer 200 on parole via a multi-contributor failed piece, then exonerate it cleanly.
+        let _ = sb.record_failed_v1_piece(1, &[(0, 200, [0x22_u8; 32]), (1, 201, [0x33_u8; 32])]);
+        assert!(sb.is_on_parole(200));
+        let convicted = sb.on_v1_piece_passed(1, &[[0x22_u8; 32], [0x44_u8; 32]], &[200]);
+        assert_eq!(convicted, vec![201]);
+        assert!(sb.is_banned(201));
+        assert!(!sb.is_on_parole(200));
+        assert_eq!(sb.trust_scores.get(&200).copied(), Some(0));
+
+        // Disconnecting/evicting clears ephemeral parole/trust_scores while keeping banned_peers.
+        sb.forget_peer_ephemeral(200);
+        sb.forget_peer_ephemeral(201);
+        assert!(sb.trust_scores.is_empty());
+        assert!(sb.is_banned(201));
     }
 }

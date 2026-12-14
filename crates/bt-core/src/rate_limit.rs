@@ -554,6 +554,15 @@ pub struct PeerRateLimiter {
 impl PeerRateLimiter {
     /// Reserves up to `want` download bytes across Global, Torrent, and Peer buckets.
     pub fn try_acquire_dl(&self, want: usize) -> Result<usize, u64> {
+        if want == 0 {
+            return Ok(0);
+        }
+        if self.global.global_dl.rate_bps() == 0
+            && self.torrent.dl.rate_bps() == 0
+            && self.peer.dl.rate_bps() == 0
+        {
+            return Ok(want);
+        }
         let now_ms = self.global.clock.now_ms();
         consume_three_tiers(
             &self.global.global_dl,
@@ -566,6 +575,15 @@ impl PeerRateLimiter {
 
     /// Reserves up to `want` upload bytes across Global, Torrent, and Peer buckets.
     pub fn try_acquire_ul(&self, want: usize) -> Result<usize, u64> {
+        if want == 0 {
+            return Ok(0);
+        }
+        if self.global.global_ul.rate_bps() == 0
+            && self.torrent.ul.rate_bps() == 0
+            && self.peer.ul.rate_bps() == 0
+        {
+            return Ok(want);
+        }
         let now_ms = self.global.clock.now_ms();
         consume_three_tiers(
             &self.global.global_ul,
@@ -578,7 +596,11 @@ impl PeerRateLimiter {
 
     /// Refunds unused reserved download bytes back to all active tiers.
     pub fn refund_dl(&self, bytes: usize) {
-        if bytes == 0 {
+        if bytes == 0
+            || (self.global.global_dl.rate_bps() == 0
+                && self.torrent.dl.rate_bps() == 0
+                && self.peer.dl.rate_bps() == 0)
+        {
             return;
         }
         let now_ms = self.global.clock.now_ms();
@@ -589,7 +611,11 @@ impl PeerRateLimiter {
 
     /// Refunds unused reserved upload bytes back to all active tiers.
     pub fn refund_ul(&self, bytes: usize) {
-        if bytes == 0 {
+        if bytes == 0
+            || (self.global.global_ul.rate_bps() == 0
+                && self.torrent.ul.rate_bps() == 0
+                && self.peer.ul.rate_bps() == 0)
+        {
             return;
         }
         let now_ms = self.global.clock.now_ms();
@@ -835,5 +861,51 @@ mod tests {
         assert_eq!(h1.try_acquire_dl(64 * 1024), Ok(10_000));
         assert_eq!(h2.try_acquire_dl(64 * 1024), Ok(10_000));
         assert!(h2.try_acquire_dl(1).is_err());
+    }
+
+    #[test]
+    fn unlimited_fast_path_skips_clock_calls() {
+        use core::sync::atomic::AtomicUsize;
+
+        struct CountingClock(AtomicUsize);
+        impl Clock for CountingClock {
+            fn now_ms(&self) -> u64 {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                1_000
+            }
+            fn now_us(&self) -> u64 {
+                1_000_000
+            }
+            fn sleep_ms(&self, _ms: u64) -> bt_sim::BoxFuture<'static, ()> {
+                Box::pin(async {})
+            }
+            fn sleep_until_ms(&self, _ts_ms: u64) -> bt_sim::BoxFuture<'static, ()> {
+                Box::pin(async {})
+            }
+        }
+
+        let clock = Arc::new(CountingClock(AtomicUsize::new(0)));
+        let limiter = SessionRateLimiter::new(clock.clone());
+        let h = limiter.for_peer(TorrentId(1), PeerKey(1));
+        let before = clock.0.load(Ordering::Relaxed);
+
+        assert_eq!(h.try_acquire_dl(16_384), Ok(16_384));
+        assert_eq!(h.try_acquire_ul(16_384), Ok(16_384));
+        h.refund_dl(1_024);
+        h.refund_ul(1_024);
+        assert_eq!(
+            clock.0.load(Ordering::Relaxed),
+            before,
+            "unlimited fast path must not invoke clock.now_ms()"
+        );
+
+        limiter.set_global_limits_bps(100_000, 0);
+        assert_eq!(h.try_acquire_dl(16_384), Ok(16_384));
+        let after_dl = clock.0.load(Ordering::Relaxed);
+        assert!(after_dl > before);
+        // Upload stays unlimited and skips clock even when download is limited.
+        assert_eq!(h.try_acquire_ul(16_384), Ok(16_384));
+        h.refund_ul(512);
+        assert_eq!(clock.0.load(Ordering::Relaxed), after_dl);
     }
 }

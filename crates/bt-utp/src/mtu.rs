@@ -103,7 +103,7 @@ impl Plpmtud {
 
         Self {
             enabled,
-            overhead_bytes: ip_udp,
+            overhead_bytes: total_overhead,
             floor_udp_mtu: floor_udp,
             ceiling_udp_mtu: ceiling_udp,
             current_udp_mtu: floor_udp,
@@ -122,7 +122,7 @@ impl Plpmtud {
         self.current_udp_mtu
     }
 
-    /// Returns the currently verified path MTU including IP/UDP overhead.
+    /// Returns the currently verified path MTU including IP/UDP and encapsulation overhead.
     #[must_use]
     pub const fn current_link_mtu(&self) -> u16 {
         self.current_udp_mtu.saturating_add(self.overhead_bytes)
@@ -232,13 +232,14 @@ impl Plpmtud {
             self.on_probe_failed(Some(probe.target_udp_mtu));
             return true;
         }
-        let next_ceil = len_u16
-            .saturating_sub(1)
-            .max(MIN_IPV4_LINK_MTU.saturating_sub(28));
+        let next_ceil = len_u16.saturating_sub(1).max(self.floor_udp_mtu);
         if next_ceil < self.ceiling_udp_mtu {
             self.ceiling_udp_mtu = next_ceil;
             self.floor_udp_mtu = self.floor_udp_mtu.min(self.ceiling_udp_mtu);
             self.current_udp_mtu = self.current_udp_mtu.min(self.ceiling_udp_mtu);
+            if self.ceiling_udp_mtu.saturating_sub(self.floor_udp_mtu) <= PLPMTUD_CONVERGE_BYTES {
+                self.converged = true;
+            }
         }
         false
     }
@@ -247,5 +248,38 @@ impl Plpmtud {
     #[must_use]
     pub const fn is_converged(&self) -> bool {
         self.converged
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn plpmtud_tracks_socks5_headroom_and_aligns_emsgsize_floor() {
+        let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)), 51413);
+        let p_v4 = Plpmtud::new(v4, 1500, 10, None, true);
+        // 576 - (28 + 10) = 538 UDP MTU; link MTU must include 38B total overhead = 576.
+        assert_eq!(p_v4.current_udp_mtu(), 538);
+        assert_eq!(p_v4.current_link_mtu(), 576);
+
+        // Non-probe EMSGSIZE below IPv4-only floor (548) can shrink down to 538 (not clamped at 548).
+        let mut p_v4_emsg = Plpmtud::new(v4, 1500, 10, None, true);
+        assert!(!p_v4_emsg.on_emsgsize(543));
+        assert_eq!(p_v4_emsg.ceiling_udp_mtu, 542);
+        assert!(!p_v4_emsg.on_emsgsize(500));
+        assert_eq!(p_v4_emsg.ceiling_udp_mtu, 538);
+
+        // IPv6 floor (1280 - 48 = 1232) must NOT be collapsed to 548 by small EMSGSIZE.
+        let v6 = SocketAddr::new(
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
+            51413,
+        );
+        let mut p_v6 = Plpmtud::new(v6, 1500, 0, None, true);
+        assert_eq!(p_v6.current_udp_mtu(), 1232);
+        assert!(!p_v6.on_emsgsize(700));
+        assert_eq!(p_v6.ceiling_udp_mtu, 1232);
+        assert_eq!(p_v6.current_udp_mtu(), 1232);
     }
 }

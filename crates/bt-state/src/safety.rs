@@ -341,6 +341,38 @@ fn split_root_prefix(raw: &str) -> Result<(String, &str, &str), StateError> {
             "Windows device/raw namespace save_path forbidden: {raw}"
         )));
     }
+    if let Some(after_unc) = raw.strip_prefix("\\\\") {
+        let Some((server, after_server)) = after_unc.split_once(['\\', '/']) else {
+            return Err(StateError::CorruptResume(format!(
+                "incomplete Windows UNC save_path (missing share): {raw}"
+            )));
+        };
+        let (share, rest) = match after_server.split_once(['\\', '/']) {
+            Some((s, r)) => (s, r),
+            None => (after_server, ""),
+        };
+        for (label, comp) in [("UNC server", server), ("UNC share", share)] {
+            if comp.is_empty() || comp == "." || comp == ".." || comp == "?" {
+                return Err(StateError::CorruptResume(format!(
+                    "unsafe {label} '{comp}' in resume save_path: {raw}"
+                )));
+            }
+            validate_component("save_path", comp, true)?;
+        }
+        let unc_slices = [server.as_bytes(), share.as_bytes()];
+        let sanitized = sanitize_relative_path(unc_slices.to_vec()).map_err(|err| {
+            StateError::CorruptResume(format!("bt-metainfo rejected UNC save_path root: {err}"))
+        })?;
+        if sanitized.len() != 2
+            || sanitized.first().map(String::as_str) != Some(server)
+            || sanitized.get(1).map(String::as_str) != Some(share)
+        {
+            return Err(StateError::CorruptResume(format!(
+                "UNC save_path failed bt-metainfo path safety equivalence: {raw}"
+            )));
+        }
+        return Ok((format!("\\\\{server}\\{share}\\"), rest, "\\"));
+    }
     if let Some(rest) = raw.strip_prefix('/') {
         return Ok(("/".to_owned(), rest, "/"));
     }

@@ -8,11 +8,12 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 
-use zeroize::Zeroizing;
+use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::keystore::KeystoreError;
 
 const MAX_DBUS_MESSAGE_BYTES: usize = 1024 * 1024;
+const MAX_DBUS_VARIANT_DEPTH: usize = 16;
 const DBUS_PROTOCOL_VERSION: u8 = 1;
 
 const MSG_TYPE_METHOD_CALL: u8 = 1;
@@ -126,13 +127,23 @@ pub(crate) struct DbusWriter {
     buf: Vec<u8>,
 }
 
+impl Drop for DbusWriter {
+    fn drop(&mut self) {
+        self.buf.zeroize();
+    }
+}
+
 impl DbusWriter {
     pub(crate) fn new() -> Self {
         Self { buf: Vec::new() }
     }
 
-    pub(crate) fn into_vec(self) -> Vec<u8> {
-        self.buf
+    pub(crate) fn into_vec(mut self) -> Vec<u8> {
+        core::mem::take(&mut self.buf)
+    }
+
+    pub(crate) fn into_zeroizing_vec(mut self) -> Zeroizing<Vec<u8>> {
+        Zeroizing::new(core::mem::take(&mut self.buf))
     }
 
     fn pad_to(&mut self, align: usize) {
@@ -267,6 +278,14 @@ impl DbusWriter {
         value: &[u8],
         content_type: &str,
     ) -> Result<(), KeystoreError> {
+        // Reserve enough headroom for the struct fields plus trailing fields (e.g. `replace` bool)
+        // so `buf` does not reallocate and leave unzeroized copies of `value` behind.
+        let needed = 64_usize
+            .saturating_add(session.len())
+            .saturating_add(parameters.len())
+            .saturating_add(value.len())
+            .saturating_add(content_type.len());
+        self.buf.reserve(needed);
         self.pad_to(8);
         self.write_string(session)?;
         self.write_bytes_array(parameters)?;
@@ -411,11 +430,29 @@ impl<'a> DbusReader<'a> {
     }
 
     fn read_variant(&mut self) -> Result<DbusValue, KeystoreError> {
+        self.read_variant_depth(0)
+    }
+
+    fn read_variant_depth(&mut self, depth: usize) -> Result<DbusValue, KeystoreError> {
+        if depth > MAX_DBUS_VARIANT_DEPTH {
+            return Err(KeystoreError::InvalidData(format!(
+                "D-Bus variant nesting exceeds maximum depth of {MAX_DBUS_VARIANT_DEPTH}"
+            )));
+        }
         let sig = self.read_signature()?;
-        self.read_by_sig(&sig)
+        self.read_by_sig_depth(&sig, depth)
     }
 
     fn read_by_sig(&mut self, sig: &str) -> Result<DbusValue, KeystoreError> {
+        self.read_by_sig_depth(sig, 0)
+    }
+
+    fn read_by_sig_depth(&mut self, sig: &str, depth: usize) -> Result<DbusValue, KeystoreError> {
+        if depth > MAX_DBUS_VARIANT_DEPTH {
+            return Err(KeystoreError::InvalidData(format!(
+                "D-Bus variant nesting exceeds maximum depth of {MAX_DBUS_VARIANT_DEPTH}"
+            )));
+        }
         match sig {
             "y" => Ok(DbusValue::Byte(self.read_u8()?)),
             "b" => Ok(DbusValue::Bool(self.read_bool()?)),
@@ -425,7 +462,19 @@ impl<'a> DbusReader<'a> {
             "g" => Ok(DbusValue::Signature(self.read_signature()?)),
             "ay" => Ok(DbusValue::ArrayBytes(self.read_bytes_array()?)),
             "ao" => Ok(DbusValue::ArrayObjectPath(self.read_object_path_array()?)),
-            "v" => Ok(DbusValue::Variant(Box::new(self.read_variant()?))),
+            "v" => {
+                let next_depth = depth.checked_add(1).ok_or_else(|| {
+                    KeystoreError::InvalidData("D-Bus variant depth overflow".to_owned())
+                })?;
+                if next_depth > MAX_DBUS_VARIANT_DEPTH {
+                    return Err(KeystoreError::InvalidData(format!(
+                        "D-Bus variant nesting exceeds maximum depth of {MAX_DBUS_VARIANT_DEPTH}"
+                    )));
+                }
+                Ok(DbusValue::Variant(Box::new(
+                    self.read_variant_depth(next_depth)?,
+                )))
+            }
             "(oayays)" => {
                 self.align(8)?;
                 let session = self.read_string()?;
@@ -458,6 +507,12 @@ pub(crate) struct DecodedDbusMessage {
     pub(crate) body: Vec<u8>,
 }
 
+impl Drop for DecodedDbusMessage {
+    fn drop(&mut self) {
+        self.body.zeroize();
+    }
+}
+
 /// Encodes a D-Bus `METHOD_CALL` frame in little-endian wire format.
 pub(crate) fn encode_dbus_method_call(
     serial: u32,
@@ -467,7 +522,7 @@ pub(crate) fn encode_dbus_method_call(
     member: &str,
     body_sig: &str,
     body: &[u8],
-) -> Result<Vec<u8>, KeystoreError> {
+) -> Result<Zeroizing<Vec<u8>>, KeystoreError> {
     let body_len = u32::try_from(body.len())
         .map_err(|_| KeystoreError::InvalidData("D-Bus body exceeds u32".to_owned()))?;
     let mut fields = DbusWriter::new();
@@ -505,6 +560,7 @@ pub(crate) fn encode_dbus_method_call(
         )?;
     }
 
+    let fields_bytes = fields.into_zeroizing_vec();
     let mut frame = DbusWriter::new();
     frame.write_u8(b'l');
     frame.write_u8(MSG_TYPE_METHOD_CALL);
@@ -512,9 +568,10 @@ pub(crate) fn encode_dbus_method_call(
     frame.write_u8(DBUS_PROTOCOL_VERSION);
     frame.write_u32(body_len);
     frame.write_u32(serial);
-    frame.write_bytes_array(&fields.into_vec())?;
+    frame.write_bytes_array(&fields_bytes)?;
     frame.pad_to(8);
-    let mut bytes = frame.into_vec();
+    let mut bytes = frame.into_zeroizing_vec();
+    bytes.reserve(body.len());
     bytes.extend_from_slice(body);
     Ok(bytes)
 }
@@ -730,17 +787,22 @@ impl<S: Read + Write> DbusClient<S> {
     ) -> Result<DecodedDbusMessage, KeystoreError> {
         let serial = self.next_serial;
         self.next_serial = self.next_serial.saturating_add(1).max(1);
-        let req = encode_dbus_method_call(serial, dest, path, iface, member, body_sig, body)?;
-        self.stream
+        let mut req = encode_dbus_method_call(serial, dest, path, iface, member, body_sig, body)?;
+        let write_res = self
+            .stream
             .write_all(&req)
-            .map_err(|e| KeystoreError::Unavailable(format!("D-Bus send failed: {e}")))?;
+            .map_err(|e| KeystoreError::Unavailable(format!("D-Bus send failed: {e}")));
+        req.zeroize();
+        write_res?;
         self.stream
             .flush()
             .map_err(|e| KeystoreError::Unavailable(format!("D-Bus flush failed: {e}")))?;
 
         for _ in 0..64_u32 {
-            let raw = read_dbus_frame(&mut self.stream)?;
-            let msg = decode_dbus_message(&raw)?;
+            let mut raw = Zeroizing::new(read_dbus_frame(&mut self.stream)?);
+            let msg_res = decode_dbus_message(&raw);
+            raw.zeroize();
+            let msg = msg_res?;
             if msg.reply_serial != Some(serial) {
                 continue;
             }
@@ -948,7 +1010,7 @@ pub(crate) fn fetch_or_create_kek_on_stream<S: Read + Write>(
             ));
         };
         let decoded = crate::keystore::decode_kek_bytes(&value);
-        value.fill(0);
+        value.zeroize();
         return decoded;
     }
 
@@ -959,7 +1021,7 @@ pub(crate) fn fetch_or_create_kek_on_stream<S: Read + Write>(
     }
 
     let kek = crate::keystore::generate_random_kek()?;
-    let hex_kek = crate::keystore::encode_kek_hex(&kek);
+    let mut hex_kek = crate::keystore::encode_kek_hex(&kek);
 
     let mut props = BTreeMap::new();
     props.insert(
@@ -972,8 +1034,12 @@ pub(crate) fn fetch_or_create_kek_on_stream<S: Read + Write>(
     );
     let mut create_body = DbusWriter::new();
     create_body.write_dict_sv(&props)?;
-    create_body.write_secret_struct(&session_path, &[], &hex_kek, "text/plain; charset=utf8")?;
+    let write_secret_res =
+        create_body.write_secret_struct(&session_path, &[], &hex_kek, "text/plain; charset=utf8");
+    hex_kek.zeroize();
+    write_secret_res?;
     create_body.write_bool(true); // replace = true
+    let create_body_bytes = create_body.into_zeroizing_vec();
 
     let create_reply = guard.client.call(
         "org.freedesktop.secrets",
@@ -981,8 +1047,9 @@ pub(crate) fn fetch_or_create_kek_on_stream<S: Read + Write>(
         "org.freedesktop.Secret.Collection",
         "CreateItem",
         "a{sv}(oayays)b",
-        &create_body.into_vec(),
+        &create_body_bytes,
     )?;
+    drop(create_body_bytes);
     let mut cr = DbusReader::new(&create_reply.body, create_reply.endian);
     let item_path = cr.read_string()?;
     let prompt_path = cr.read_string()?;
@@ -1134,6 +1201,134 @@ mod tests {
     fn miri_uid_hex_encoding_matches_dbus_external() {
         assert_eq!(encode_uid_external_hex(1000), "31303030");
         assert_eq!(encode_uid_external_hex(0), "30");
+    }
+
+    #[test]
+    fn miri_dbus_variant_nesting_depth_is_bounded_at_max_depth() {
+        fn build_nested_variant(depth: usize) -> Vec<u8> {
+            let mut w = DbusWriter::new();
+            for _ in 0..depth {
+                w.write_signature("v").unwrap_or_else(|e| panic!("{e}"));
+            }
+            w.write_signature("u").unwrap_or_else(|e| panic!("{e}"));
+            w.write_u32(42);
+            w.into_vec()
+        }
+
+        // Exactly `MAX_DBUS_VARIANT_DEPTH` nested `"v"` wrappers must decode cleanly.
+        let at_limit = build_nested_variant(MAX_DBUS_VARIANT_DEPTH);
+        let mut r_ok = DbusReader::new(&at_limit, Endian::Little);
+        let val = r_ok
+            .read_variant()
+            .unwrap_or_else(|e| panic!("depth {MAX_DBUS_VARIANT_DEPTH} should decode: {e}"));
+        let mut cur = &val;
+        for _ in 0..MAX_DBUS_VARIANT_DEPTH {
+            let DbusValue::Variant(inner) = cur else {
+                panic!("expected nested Variant");
+            };
+            cur = inner;
+        }
+        assert_eq!(cur, &DbusValue::Uint32(42));
+
+        // Exceeding `MAX_DBUS_VARIANT_DEPTH` via `read_variant` or `read_by_sig("v")` must fail
+        // with `KeystoreError::InvalidData` instead of recursing unboundedly.
+        for bad_depth in [MAX_DBUS_VARIANT_DEPTH.saturating_add(1), 64] {
+            let too_deep = build_nested_variant(bad_depth);
+            let mut r_bad = DbusReader::new(&too_deep, Endian::Little);
+            assert!(
+                matches!(r_bad.read_variant(), Err(KeystoreError::InvalidData(_))),
+                "depth {bad_depth} must be rejected with InvalidData"
+            );
+            let mut r_sig = DbusReader::new(&too_deep, Endian::Little);
+            assert!(
+                matches!(r_sig.read_by_sig("v"), Err(KeystoreError::InvalidData(_))),
+                "read_by_sig('v') at depth {bad_depth} must be rejected with InvalidData"
+            );
+        }
+
+        // Also ensure header-field decoding in `decode_dbus_message` rejects excessive nesting.
+        let bad_hdr_payload = build_nested_variant(MAX_DBUS_VARIANT_DEPTH.saturating_add(2));
+        let mut fields = DbusWriter::new();
+        fields.pad_to(8);
+        fields.write_u8(HDR_ERROR_NAME);
+        fields.buf.extend_from_slice(&bad_hdr_payload);
+        let fields_bytes = fields.into_vec();
+        let mut frame = DbusWriter::new();
+        frame.write_u8(b'l');
+        frame.write_u8(MSG_TYPE_METHOD_CALL);
+        frame.write_u8(0);
+        frame.write_u8(DBUS_PROTOCOL_VERSION);
+        frame.write_u32(0);
+        frame.write_u32(1);
+        frame
+            .write_bytes_array(&fields_bytes)
+            .unwrap_or_else(|e| panic!("{e}"));
+        frame.pad_to(8);
+        let raw_frame = frame.into_vec();
+        assert!(matches!(
+            decode_dbus_message(&raw_frame),
+            Err(KeystoreError::InvalidData(_))
+        ));
+    }
+
+    #[test]
+    fn miri_dbus_method_call_and_writer_zeroize_wire_buffers_on_write_error() {
+        struct FailingStream;
+        impl Read for FailingStream {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "broken pipe",
+                ))
+            }
+        }
+        impl Write for FailingStream {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "broken pipe",
+                ))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut writer = DbusWriter::new();
+        writer
+            .write_secret_struct(
+                "/org/freedesktop/secrets/session/s1",
+                &[],
+                b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "text/plain",
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
+        let body: Zeroizing<Vec<u8>> = writer.into_zeroizing_vec();
+        let encoded: Zeroizing<Vec<u8>> = encode_dbus_method_call(
+            1,
+            "org.freedesktop.secrets",
+            "/org/freedesktop/secrets",
+            "org.freedesktop.Secret.Collection",
+            "CreateItem",
+            "(oayays)",
+            &body,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert!(encoded.windows(16).any(|w| w == b"0123456789abcdef"));
+
+        let mut client = DbusClient {
+            stream: FailingStream,
+            next_serial: 1,
+        };
+        let err = client.call(
+            "org.freedesktop.secrets",
+            "/org/freedesktop/secrets",
+            "org.freedesktop.Secret.Collection",
+            "CreateItem",
+            "(oayays)",
+            &body,
+        );
+        assert!(matches!(err, Err(KeystoreError::Unavailable(_))));
     }
 
     #[cfg(all(target_os = "linux", not(miri)))]

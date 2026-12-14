@@ -689,3 +689,343 @@ async fn live_mock_tracker_unregistered_flags_torrent_and_clears_on_domain_swap(
     session.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn m6_tracker_policies_save_meta_failure_rolls_back_in_memory_state() {
+    struct FailPoliciesMetaStore(EphemeralStateStore);
+
+    impl bt_state::StateStore for FailPoliciesMetaStore {
+        fn is_ephemeral(&self) -> bool {
+            self.0.is_ephemeral()
+        }
+        fn save_torrent(
+            &self,
+            record: &bt_state::TorrentResumeRecord,
+        ) -> bt_sim::BoxFuture<'_, Result<(), bt_state::StateError>> {
+            self.0.save_torrent(record)
+        }
+        fn load_all_torrents(
+            &self,
+        ) -> bt_sim::BoxFuture<'_, Result<Vec<bt_state::TorrentResumeRecord>, bt_state::StateError>>
+        {
+            self.0.load_all_torrents()
+        }
+        fn remove_torrent(
+            &self,
+            id: bt_metainfo::TorrentId,
+        ) -> bt_sim::BoxFuture<'_, Result<(), bt_state::StateError>> {
+            self.0.remove_torrent(id)
+        }
+        fn checkpoint_flush(&self) -> bt_sim::BoxFuture<'_, Result<(), bt_state::StateError>> {
+            self.0.checkpoint_flush()
+        }
+        fn store_secret<'a>(
+            &'a self,
+            key: &'a str,
+            secret: &'a [u8],
+        ) -> bt_sim::BoxFuture<'a, Result<(), bt_state::StateError>> {
+            self.0.store_secret(key, secret)
+        }
+        fn load_secret<'a>(
+            &'a self,
+            key: &'a str,
+        ) -> bt_sim::BoxFuture<'a, Result<Option<Vec<u8>>, bt_state::StateError>> {
+            self.0.load_secret(key)
+        }
+        fn save_meta<'a>(
+            &'a self,
+            _key: &'a str,
+            _value: &'a [u8],
+        ) -> bt_sim::BoxFuture<'a, Result<(), bt_state::StateError>> {
+            Box::pin(async {
+                Err(bt_state::StateError::DbError(
+                    "injected tracker policy save_meta failure".to_owned(),
+                ))
+            })
+        }
+    }
+
+    let root = make_temp_dir("m6pol");
+    let ipc_dir = root.join("ipc");
+    must(std::fs::create_dir_all(&ipc_dir), "mkdir ipc");
+    let ipc = LocalIpcEndpoint::from_data_dir(&ipc_dir);
+    let clock = Arc::new(SimClock::new());
+    let harness = SimNetHarness::new(0x0606_0001);
+    harness.add_interface("lan0", vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 73))]);
+    let transport = Arc::new(harness.transport(
+        CompartmentPolicy::Clearnet {
+            dns_policy: DnsPolicy::InterfaceDnsOnly,
+        },
+        "lan0",
+        empty_tls(),
+    ));
+    let disk = Arc::new(BtDiskEngine::with_backend(
+        DiskConfig {
+            probe_io_uring: false,
+            io_threads: 1,
+            hash_threads: 1,
+            ..DiskConfig::default()
+        },
+        Arc::new(OsStorageBackend::new(64, OsCacheMode::Auto, false)),
+        Arc::clone(&clock) as Arc<dyn Clock>,
+    ));
+    let state = Arc::new(FailPoliciesMetaStore(must(
+        EphemeralStateStore::new(),
+        "ephemeral state",
+    )));
+    let mut opts = SessionOptions::new(SessionConfig::default(), empty_tls());
+    opts.enable_tcp_listener = false;
+    opts.enable_utp = false;
+    opts.enable_dht = false;
+    let session = must(
+        SessionSupervisor::start(
+            opts,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            transport,
+            Arc::clone(&disk) as Arc<dyn SwarmDisk>,
+            state,
+        )
+        .await,
+        "session start",
+    );
+    let auth = Arc::new(AuthStore::new(
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        RateLimitConfig::default(),
+    ));
+    let server = must(
+        ControlPlaneServer::start(
+            session.clone(),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            auth.clone(),
+            ControlServerConfig {
+                local_ipc: ipc.clone(),
+                security: SecurityConfig::default(),
+                lan_https: None,
+                lan_listener_override: None,
+                snapshot_tick_ms: 50,
+            },
+        )
+        .await,
+        "server start",
+    );
+
+    let admin_cred = must(auth.mint_credential(RbacScope::Admin, false, None), "admin");
+    let ctl = ControlClient::for_local_ipc(ipc).with_bearer_token(&admin_cred.raw_token);
+    let req = TrackerPoliciesPutRequest {
+        policies: vec![TrackerDomainPolicy {
+            domain: "tracker.example".to_owned(),
+            share_limit: Some(ShareLimitPolicy {
+                max_ratio: Some(2.0),
+                max_seeding_time_ms: None,
+                max_inactive_seeding_time_ms: None,
+                mode: ShareLimitMode::MatchAny,
+                action: ShareLimitAction::Pause,
+            }),
+            download_limit_bps: None,
+            upload_limit_bps: None,
+        }],
+        apply_existing: false,
+    };
+    let put_resp = must(
+        ctl.raw_request(
+            "PUT",
+            "/api/v1/trackers/policies",
+            &[],
+            Some(&must(serde_json::to_vec(&req), "json")),
+        )
+        .await,
+        "put policies",
+    );
+    assert_eq!(put_resp.status, 500);
+    assert!(
+        server
+            .runtime()
+            .automation()
+            .list_tracker_domain_policies()
+            .is_empty(),
+        "in-memory tracker policies must roll back when save_meta fails"
+    );
+
+    server.shutdown().await;
+    session.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn l8_tracker_policies_apply_existing_matches_secondary_non_public_domain() {
+    let root = make_temp_dir("l8-multi-domain");
+    let dl_root = root.join("downloads");
+    let ipc_dir = root.join("ipc");
+    must(std::fs::create_dir_all(&dl_root), "mkdir downloads");
+    must(std::fs::create_dir_all(&ipc_dir), "mkdir ipc");
+    let ipc = LocalIpcEndpoint::from_data_dir(&ipc_dir);
+
+    let t_bytes = build_test_torrent(
+        &root,
+        "multi-trk.bin",
+        vec![
+            vec!["https://primary-a.example/announce".to_owned()],
+            vec!["https://secondary-b.example/announce".to_owned()],
+        ],
+        false,
+    );
+
+    let clock = Arc::new(SimClock::new());
+    let harness = SimNetHarness::new(0x0008_1001);
+    let ip = IpAddr::V4(Ipv4Addr::new(10, 44, 0, 88));
+    harness.add_interface("wg0", vec![ip]);
+    let transport = Arc::new(harness.transport(
+        CompartmentPolicy::Clearnet {
+            dns_policy: DnsPolicy::InterfaceDnsOnly,
+        },
+        "wg0",
+        empty_tls(),
+    ));
+    let disk = Arc::new(BtDiskEngine::with_backend(
+        DiskConfig {
+            probe_io_uring: false,
+            io_threads: 1,
+            hash_threads: 1,
+            ..DiskConfig::default()
+        },
+        Arc::new(OsStorageBackend::new(64, OsCacheMode::Auto, false)),
+        Arc::clone(&clock) as Arc<dyn Clock>,
+    ));
+    let state = Arc::new(must(EphemeralStateStore::new(), "ephemeral state"));
+    let mut opts = SessionOptions::new(SessionConfig::default(), empty_tls());
+    opts.enable_tcp_listener = false;
+    opts.enable_utp = false;
+    opts.enable_dht = false;
+    let session = must(
+        SessionSupervisor::start(
+            opts,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            transport,
+            Arc::clone(&disk) as Arc<dyn SwarmDisk>,
+            state,
+        )
+        .await,
+        "session start",
+    );
+
+    let auth = Arc::new(AuthStore::new(
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        RateLimitConfig::default(),
+    ));
+    let server = must(
+        ControlPlaneServer::start(
+            session.clone(),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            auth.clone(),
+            ControlServerConfig {
+                local_ipc: ipc.clone(),
+                security: SecurityConfig {
+                    approved_save_roots: vec![dl_root.clone()],
+                    ..SecurityConfig::default()
+                },
+                lan_https: None,
+                lan_listener_override: None,
+                snapshot_tick_ms: 50,
+            },
+        )
+        .await,
+        "server start",
+    );
+    let admin_cred = must(auth.mint_credential(RbacScope::Admin, false, None), "admin");
+    let ctl = ControlClient::for_local_ipc(ipc).with_bearer_token(&admin_cred.raw_token);
+
+    let added = must(
+        ctl.add_torrent(&AddTorrentRequest {
+            id: Some(77),
+            torrent_base64: Some(STANDARD.encode(&t_bytes)),
+            save_path: dl_root.to_string_lossy().into_owned(),
+            paused: Some(true),
+            ..AddTorrentRequest::default()
+        })
+        .await,
+        "add multi-tracker torrent",
+    );
+
+    let put_req = TrackerPoliciesPutRequest {
+        policies: vec![TrackerDomainPolicy {
+            domain: "secondary-b.example".to_owned(),
+            share_limit: None,
+            download_limit_bps: Some(123_456),
+            upload_limit_bps: Some(65_432),
+        }],
+        apply_existing: true,
+    };
+    let put_resp = must(
+        ctl.raw_request(
+            "PUT",
+            "/api/v1/trackers/policies",
+            &[],
+            Some(&must(serde_json::to_vec(&put_req), "json")),
+        )
+        .await,
+        "put policies",
+    );
+    assert_eq!(put_resp.status, 200);
+    let put_json: serde_json::Value = must(put_resp.json(), "parse put policies");
+    assert_eq!(
+        put_json
+            .get("applied_torrents")
+            .and_then(serde_json::Value::as_u64),
+        Some(1),
+        "apply_existing must match non-primary non-public tracker domains: {put_json}"
+    );
+    let lim = session
+        .rate_limiter()
+        .torrent_limits(bt_metainfo::TorrentId(added.id));
+    assert_eq!(lim.dl.rate_bps(), 123_456);
+    assert_eq!(lim.ul.rate_bps(), 65_432);
+
+    // Summary & batch-edit domain_filter also operate via bulk list_all_torrent_trackers().
+    let sum_resp = must(
+        ctl.raw_request("GET", "/api/v1/trackers/summary", &[], None)
+            .await,
+        "get summary",
+    );
+    assert_eq!(sum_resp.status, 200);
+    let sum_json: serde_json::Value = must(sum_resp.json(), "parse summary");
+    let domains = sum_json
+        .get("domains")
+        .and_then(serde_json::Value::as_array)
+        .unwrap_or_else(|| panic!("missing domains: {sum_json}"));
+    assert!(domains.iter().any(
+        |d| d.get("domain").and_then(serde_json::Value::as_str) == Some("secondary-b.example")
+    ));
+
+    let batch_req = TrackerBatchEditRequest {
+        torrent_ids: Vec::new(),
+        domain_filter: Some("secondary-b.example".to_owned()),
+        unregistered_only: false,
+        dry_run: true,
+        operation: TrackerBatchOperation::SwapDomain {
+            from_domain: "secondary-b.example".to_owned(),
+            to_domain: "new-b.example".to_owned(),
+        },
+    };
+    let batch_resp = must(
+        ctl.raw_request(
+            "POST",
+            "/api/v1/trackers/batch-edit",
+            &[],
+            Some(&must(serde_json::to_vec(&batch_req), "batch json")),
+        )
+        .await,
+        "batch edit",
+    );
+    assert_eq!(batch_resp.status, 200);
+    let batch_json: serde_json::Value = must(batch_resp.json(), "parse batch");
+    assert_eq!(
+        batch_json
+            .get("matched_torrents")
+            .and_then(serde_json::Value::as_u64),
+        Some(1)
+    );
+
+    server.shutdown().await;
+    session.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -1808,6 +1808,7 @@ fn m4_session_public_tracker_isolation_and_magnet_tr_deferral() {
             hash_slot: bt_tracker::HashSlot::V1,
             endpoint_id: 1,
         },
+        slot_gen: 0,
         url: "http://203.0.113.55:8080/announce".to_owned(),
         is_session_public_tracker: true,
         endpoint: bt_tracker::ListenEndpoint::local(1, SocketAddr::from(([192, 168, 1, 2], 6881))),

@@ -13,6 +13,7 @@ import type {
   CreatePairQrRequest,
   CreateTorrentRequest,
   CreateTorrentResponse,
+  DebugLogStatusResponse,
   DeltaSyncPacket,
   DiagnosticsBundle,
   ErrorEnvelope,
@@ -215,6 +216,9 @@ export interface ControlTransport {
   scanOrphans?(req?: OrphanScanRequest): Promise<OrphanScanReport>;
   sweepOrphans?(req: OrphanSweepRequest): Promise<OrphanSweepReport>;
   getDiagnostics?(): Promise<DiagnosticsBundle>;
+  getDebugLogs?(limit?: number): Promise<DebugLogStatusResponse>;
+  setDebugMode?(enabled: boolean): Promise<DebugLogStatusResponse>;
+  clearDebugLogs?(): Promise<DebugLogStatusResponse>;
   getUpdateStatus?(): Promise<UpdateStatusSnapshot>;
   updateUpdateConfig?(patch: UpdateConfigPatch): Promise<UpdateStatusSnapshot>;
   checkForUpdates?(): Promise<UpdateStatusSnapshot>;

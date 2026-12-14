@@ -107,7 +107,7 @@ const SidebarKvHintRow: React.FC<SidebarKvHintRowProps> = ({
       window.removeEventListener("scroll", onResize, true);
       window.removeEventListener("resize", onResize);
     };
-  }, [isOpen, updatePos, pos]);
+  }, [isOpen, updatePos]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -251,6 +251,7 @@ export const PrivacyStatusPill: React.FC<PrivacyStatusPillProps> = ({
     (wsState === "connecting" || wsState === "reconnecting");
   const hasIpv6Advisory = Boolean(privacyHealth?.ipv6_leak_risk) && !isDirectOrDown;
   const hasExtIpWarning = Boolean(privacyHealth?.external_ip_warning) && !isDirectOrDown;
+  const hasAdvisory = hasIpv6Advisory || hasExtIpWarning;
 
   const effectiveVpnName =
     (effectiveMode === "vpn_interface" ? privacyHealth?.bound_interface : undefined) ||
@@ -383,7 +384,7 @@ export const PrivacyStatusPill: React.FC<PrivacyStatusPillProps> = ({
     ? "is-pending"
     : isDirectOrDown
       ? "is-exposed is-danger"
-      : hasIpv6Advisory
+      : hasAdvisory
         ? "is-exposed is-advisory"
         : "is-protected";
 
@@ -393,9 +394,13 @@ export const PrivacyStatusPill: React.FC<PrivacyStatusPillProps> = ({
       ? "No network route is configured yet; Diskrete is in fail-closed standby until you complete Privacy & Network Setup."
       : isDirectOrDown
         ? "Your downloads are currently exposed or your protected route is offline."
-        : hasIpv6Advisory
-          ? `Diskrete itself stays locked inside ${compartmentText} (kill-switch active), but another adapter on this device has IPv6 enabled.`
-          : `Diskrete traffic is locked to ${compartmentText} with leak protection active.`;
+        : hasIpv6Advisory && hasExtIpWarning
+          ? `Diskrete itself stays locked inside ${compartmentText} (kill-switch active), but another adapter on this device has IPv6 enabled and passive observations reported an exit-IP warning.`
+          : hasIpv6Advisory
+            ? `Diskrete itself stays locked inside ${compartmentText} (kill-switch active), but another adapter on this device has IPv6 enabled.`
+            : hasExtIpWarning
+              ? `Diskrete stays locked inside ${compartmentText} (kill-switch active), but passive observations reported an exit-IP warning.`
+              : `Diskrete traffic is locked to ${compartmentText} with leak protection active.`;
 
   const tooltipNode = isTipOpen ? (
     <div
@@ -502,7 +507,7 @@ export const PrivacyStatusPill: React.FC<PrivacyStatusPillProps> = ({
           strokeWidth="2.1"
           strokeLinecap="round"
         />
-      ) : isDirectOrDown || hasIpv6Advisory ? (
+      ) : isDirectOrDown || hasAdvisory ? (
         <path
           d="M12 8.8v3.6m0 2.6h.01"
           stroke="currentColor"
@@ -828,7 +833,7 @@ export const PrivacyStatusPill: React.FC<PrivacyStatusPillProps> = ({
         }}
         className={`privacy-pill ${pillStateClass}`}
         data-testid="privacy-pill-btn"
-        aria-label="Network route status — open Privacy & Network Setup"
+        aria-label="Network route status: open Privacy & Network Setup"
         aria-describedby={isTipOpen ? tooltipId : undefined}
       >
         <span className="privacy-pill-icon" aria-hidden="true">

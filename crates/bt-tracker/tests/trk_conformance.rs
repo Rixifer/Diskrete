@@ -2123,7 +2123,7 @@ async fn trk_golden_profile_freeze_http_udp_and_stealth_policy() {
                 ("User-Agent".to_owned(), "Diskrete/0.4.0".to_owned()),
                 ("Accept".to_owned(), "*/*".to_owned()),
                 ("Accept-Encoding".to_owned(), "identity".to_owned()),
-                ("Connection".to_owned(), "close".to_owned()),
+                ("Connection".to_owned(), "keep-alive".to_owned()),
             ]
         );
 
@@ -2142,6 +2142,10 @@ async fn trk_golden_profile_freeze_http_udp_and_stealth_policy() {
                 "Authorization",
             ]
         );
+        assert_eq!(
+            r1.headers.get(4).map(|(k, v)| (k.as_str(), v.as_str())),
+            Some(("Connection", "keep-alive"))
+        );
 
         let r2 = cap.get(2).unwrap_or_else(|| panic!("missing r2"));
         assert_eq!(
@@ -2150,7 +2154,7 @@ async fn trk_golden_profile_freeze_http_udp_and_stealth_policy() {
                 ("Host".to_owned(), "203.0.113.90:8080".to_owned()),
                 ("Accept".to_owned(), "*/*".to_owned()),
                 ("Accept-Encoding".to_owned(), "identity".to_owned()),
-                ("Connection".to_owned(), "close".to_owned()),
+                ("Connection".to_owned(), "keep-alive".to_owned()),
             ]
         );
         assert!(
@@ -2167,7 +2171,7 @@ async fn trk_golden_profile_freeze_http_udp_and_stealth_policy() {
                 ("User-Agent".to_owned(), "Diskrete/0.4.0".to_owned()),
                 ("Accept".to_owned(), "*/*".to_owned()),
                 ("Accept-Encoding".to_owned(), "identity".to_owned()),
-                ("Connection".to_owned(), "close".to_owned()),
+                ("Connection".to_owned(), "keep-alive".to_owned()),
             ]
         );
         let q3 = r3.path_and_query.split_once('?').map_or("", |(_, q)| q);
@@ -2456,4 +2460,823 @@ async fn public_udp_connection_ids_are_isolated_per_info_hash_and_scrapes_uncach
     assert_eq!(client.udp_cache_len(), 1);
 
     srv.abort();
+}
+
+#[tokio::test]
+async fn h13_multi_ip_dns_fallback_http_and_udp() {
+    let clock = SimClock::new();
+    let harness = SimNetHarness::with_clock(clock.clone(), 0x7130_0001);
+    let tls = empty_tls();
+
+    let cli_ip = IpAddr::V4(Ipv4Addr::new(10, 70, 0, 2));
+    let dead_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 101));
+    let live_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 102));
+
+    harness.add_interface("cli", vec![cli_ip]);
+    harness.add_interface("dead", vec![dead_ip]);
+    harness.add_interface("live", vec![live_ip]);
+    harness.add_dns_record("multi.tracker.example", vec![dead_ip, live_ip]);
+
+    let live_tr = harness.transport(
+        CompartmentPolicy::Clearnet {
+            dns_policy: DnsPolicy::InterfaceDnsOnly,
+        },
+        "live",
+        tls.clone(),
+    );
+    let Ok(live_http) = live_tr.listen_tcp(8080).await else {
+        panic!("live http listen failed");
+    };
+    let live_hits = Arc::new(AtomicUsize::new(0));
+    let live_hits_c = Arc::clone(&live_hits);
+    let t_live_http = tokio::spawn(run_scripted_http_server(
+        live_http,
+        Arc::new(Mutex::new(Vec::new())),
+        Arc::new(move |_| {
+            live_hits_c.fetch_add(1, Ordering::AcqRel);
+            HttpScriptReply::Respond(http_ok_bencode(&bencode_announce_ok(180, &[], None)))
+        }),
+    ));
+
+    let cli_tr = Arc::new(harness.transport(
+        CompartmentPolicy::Clearnet {
+            dns_policy: DnsPolicy::InterfaceDnsOnly,
+        },
+        "cli",
+        tls.clone(),
+    ));
+    let client = Arc::new(CompartmentTrackerClient::new(
+        cli_tr,
+        tls.clone(),
+        PrivacyPolicy::default(),
+        Arc::new(clock.clone()),
+    ));
+
+    // 1. First IP refuses TCP (no listener on dead_ip:8080) -> falls back immediately to live_ip.
+    let res1 = client
+        .announce(
+            "http://multi.tracker.example:8080/announce",
+            sample_req(TrackerEvent::Started, false),
+        )
+        .await;
+    assert!(
+        res1.is_ok(),
+        "HTTP multi-IP fallback on refusal must succeed: {res1:?}"
+    );
+    assert_eq!(live_hits.load(Ordering::Acquire), 1);
+
+    // 2. First IP stalls in `connect_tcp` forever -> per-target sub-timeout expires at half budget
+    //    (7_500 ms) and falls back to live_ip within http_timeout_ms!
+    struct StallIpTransport {
+        inner: Arc<dyn NetTransport>,
+        stall_ip: IpAddr,
+    }
+    impl NetTransport for StallIpTransport {
+        fn policy(&self) -> &CompartmentPolicy {
+            self.inner.policy()
+        }
+        fn is_compartment_ready(&self) -> bool {
+            self.inner.is_compartment_ready()
+        }
+        fn connect_tcp(
+            &self,
+            target: TargetEndpoint,
+        ) -> bt_sim::BoxFuture<'_, Result<Box<dyn TransportStream>, bt_net::NetError>> {
+            if matches!(target, TargetEndpoint::SocketAddr(sa) if sa.ip() == self.stall_ip) {
+                Box::pin(async move { std::future::pending().await })
+            } else {
+                self.inner.connect_tcp(target)
+            }
+        }
+        fn listen_tcp(
+            &self,
+            bind_port: u16,
+        ) -> bt_sim::BoxFuture<'_, Result<Box<dyn TransportListener>, bt_net::NetError>> {
+            self.inner.listen_tcp(bind_port)
+        }
+        fn bind_udp(
+            &self,
+            bind_port: u16,
+        ) -> bt_sim::BoxFuture<'_, Result<Box<dyn TransportDatagram>, bt_net::NetError>> {
+            self.inner.bind_udp(bind_port)
+        }
+        fn dns(&self) -> &dyn bt_net::DnsResolver {
+            self.inner.dns()
+        }
+        fn subscribe_compartment_epoch(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+            self.inner.subscribe_compartment_epoch()
+        }
+    }
+
+    let stalling_tr: Arc<dyn NetTransport> = Arc::new(StallIpTransport {
+        inner: Arc::clone(client.transport()),
+        stall_ip: dead_ip,
+    });
+    let stalling_client = Arc::new(CompartmentTrackerClient::new(
+        stalling_tr,
+        tls.clone(),
+        PrivacyPolicy::default(),
+        Arc::new(clock.clone()),
+    ));
+    let dead_tr = harness.transport(
+        CompartmentPolicy::Clearnet {
+            dns_policy: DnsPolicy::InterfaceDnsOnly,
+        },
+        "dead",
+        tls,
+    );
+
+    let c_http = Arc::clone(&stalling_client);
+    let stall_fallback = tokio::spawn(async move {
+        c_http
+            .announce(
+                "http://multi.tracker.example:8080/announce",
+                sample_req(TrackerEvent::None, false),
+            )
+            .await
+    });
+    yield_steps(8).await;
+    // Advance past 7_500ms sub-timeout (15_000 / 2 targets).
+    clock.advance_ms(7_500);
+    yield_steps(10).await;
+    let res2 = stall_fallback.await;
+    assert!(
+        matches!(res2, Ok(Ok(_))),
+        "HTTP multi-IP fallback after sub-timeout must succeed: {res2:?}"
+    );
+    assert_eq!(live_hits.load(Ordering::Acquire), 2);
+
+    // 3. UDP multi-IP fallback: dead_ip drops UDP packets -> falls back to live_ip after 15s connect timeout.
+    let Ok(dead_udp) = dead_tr.bind_udp(6969).await else {
+        panic!("dead udp bind failed");
+    };
+    let t_dead_udp = tokio::spawn(async move {
+        let mut buf = [0_u8; 2048];
+        while dead_udp.recv_from(&mut buf).await.is_ok() {}
+    });
+    let Ok(live_udp) = live_tr.bind_udp(6969).await else {
+        panic!("live udp bind failed");
+    };
+    let t_live_udp = tokio::spawn(run_simple_udp_tracker(
+        Arc::new(live_udp),
+        0xCAFE_0000_0000_0001,
+    ));
+
+    let c_udp = Arc::clone(&client);
+    let udp_fallback = tokio::spawn(async move {
+        c_udp
+            .announce(
+                "udp://multi.tracker.example:6969/announce",
+                sample_req(TrackerEvent::Started, true),
+            )
+            .await
+    });
+    yield_steps(8).await;
+    clock.advance_ms(15_000);
+    yield_steps(10).await;
+    let res3 = udp_fallback.await;
+    assert!(
+        matches!(res3, Ok(Ok(_))),
+        "UDP multi-IP fallback must succeed: {res3:?}"
+    );
+
+    t_live_http.abort();
+    t_dead_udp.abort();
+    t_live_udp.abort();
+}
+
+#[tokio::test]
+async fn h13_udp_bep15_same_port_reuse_and_error_or_timeout_eviction_retry() {
+    use std::sync::atomic::AtomicU64;
+
+    let clock = SimClock::new();
+    let harness = SimNetHarness::with_clock(clock.clone(), 0x7130_0002);
+    let tls = empty_tls();
+
+    let cli_ip = IpAddr::V4(Ipv4Addr::new(10, 71, 0, 2));
+    let trk_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 110));
+    harness.add_interface("cli", vec![cli_ip]);
+    harness.add_interface("trk", vec![trk_ip]);
+
+    let trk_tr = harness.transport(
+        CompartmentPolicy::Clearnet {
+            dns_policy: DnsPolicy::InterfaceDnsOnly,
+        },
+        "trk",
+        tls.clone(),
+    );
+    let Ok(srv_sock) = trk_tr.bind_udp(6969).await else {
+        panic!("udp bind failed");
+    };
+    let srv_sock = Arc::new(srv_sock);
+
+    let next_cid = Arc::new(AtomicU64::new(0x1000));
+    let connect_srcs = Arc::new(Mutex::new(Vec::<(SocketAddr, u64)>::new()));
+    let announce_srcs = Arc::new(Mutex::new(Vec::<(SocketAddr, u64)>::new()));
+    let reject_cid = Arc::new(AtomicU64::new(0));
+    let drop_cid = Arc::new(AtomicU64::new(0));
+
+    let srv_c = Arc::clone(&srv_sock);
+    let next_cid_c = Arc::clone(&next_cid);
+    let conn_srcs_c = Arc::clone(&connect_srcs);
+    let ann_srcs_c = Arc::clone(&announce_srcs);
+    let reject_cid_c = Arc::clone(&reject_cid);
+    let drop_cid_c = Arc::clone(&drop_cid);
+
+    let srv_task = tokio::spawn(async move {
+        let mut buf = [0_u8; 4096];
+        while let Ok((n, src)) = srv_c.recv_from(&mut buf).await {
+            let Some(pkt) = buf.get(..n) else {
+                continue;
+            };
+            if let Ok(tx_id) = decode_udp_connect_request(pkt) {
+                let cid = next_cid_c.fetch_add(1, Ordering::AcqRel);
+                conn_srcs_c
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((src, cid));
+                let _ = srv_c
+                    .send_to(
+                        &encode_udp_connect_response(tx_id, cid),
+                        &TargetEndpoint::SocketAddr(src),
+                    )
+                    .await;
+            } else if let Ok(ann) = decode_udp_announce_request(pkt) {
+                ann_srcs_c
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((src, ann.connection_id));
+                if drop_cid_c.load(Ordering::Acquire) == ann.connection_id {
+                    continue;
+                }
+                if reject_cid_c.load(Ordering::Acquire) == ann.connection_id {
+                    let err_pkt =
+                        encode_udp_error_response(ann.transaction_id, "Connection ID missmatch");
+                    let _ = srv_c
+                        .send_to(&err_pkt, &TargetEndpoint::SocketAddr(src))
+                        .await;
+                    continue;
+                }
+                let reply = encode_udp_announce_response(ann.transaction_id, 600, 1, 2, &[]);
+                let _ = srv_c
+                    .send_to(&reply, &TargetEndpoint::SocketAddr(src))
+                    .await;
+            }
+        }
+    });
+
+    let cli_tr = Arc::new(harness.transport(
+        CompartmentPolicy::Clearnet {
+            dns_policy: DnsPolicy::InterfaceDnsOnly,
+        },
+        "cli",
+        tls.clone(),
+    ));
+    let client = Arc::new(CompartmentTrackerClient::new(
+        cli_tr,
+        tls,
+        PrivacyPolicy::default(),
+        Arc::new(clock.clone()),
+    ));
+    let url = "udp://203.0.113.110:6969/announce";
+
+    // 1. Announce #1 connects (cid 0x1000) and announces on the exact same client source port.
+    assert!(
+        client
+            .announce(url, sample_req(TrackerEvent::Started, true))
+            .await
+            .is_ok()
+    );
+    // 2. Announce #2 reuses BOTH cached socket (same ephemeral port) and cached connection_id (0x1000).
+    assert!(
+        client
+            .announce(url, sample_req(TrackerEvent::None, true))
+            .await
+            .is_ok()
+    );
+    {
+        let conns = connect_srcs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let anns = announce_srcs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(conns.len(), 1);
+        assert_eq!(anns.len(), 2);
+        assert_eq!(conns.first(), anns.first());
+        assert_eq!(conns.first(), anns.get(1));
+    }
+
+    // 3. Tracker forgets 0x1000 and replies BEP 15 action=3 error -> client evicts cache,
+    //    reconnects once (cid 0x1001), retries announce once, and succeeds!
+    reject_cid.store(0x1000, Ordering::Release);
+    let retry_res = client
+        .announce(url, sample_req(TrackerEvent::None, true))
+        .await;
+    assert!(
+        retry_res.is_ok(),
+        "action=3 on cached cid must evict & retry once: {retry_res:?}"
+    );
+    {
+        let conns = connect_srcs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let anns = announce_srcs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(conns.len(), 2);
+        assert_eq!(anns.len(), 4);
+        assert_eq!(anns.get(2).map(|x| x.1), Some(0x1000));
+        assert_eq!(anns.get(3).map(|x| x.1), Some(0x1001));
+        assert_eq!(conns.get(1), anns.get(3));
+    }
+
+    // 4. Cached session timeout -> client evicts 0x1001, reconnects (cid 0x1002), and succeeds!
+    drop_cid.store(0x1001, Ordering::Release);
+    let c_clone = Arc::clone(&client);
+    let timeout_retry = tokio::spawn(async move {
+        c_clone
+            .announce(url, sample_req(TrackerEvent::None, true))
+            .await
+    });
+    yield_steps(8).await;
+    clock.advance_ms(15_000);
+    yield_steps(10).await;
+    let res4 = timeout_retry.await;
+    assert!(
+        matches!(res4, Ok(Ok(_))),
+        "timeout on cached cid must evict & retry once: {res4:?}"
+    );
+    {
+        let conns = connect_srcs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(conns.len(), 3);
+    }
+
+    srv_task.abort();
+}
+
+#[tokio::test]
+async fn h13_http_keepalive_reuse_stale_eof_fallback_and_ttl_expiry() {
+    let clock = SimClock::new();
+    let harness = SimNetHarness::with_clock(clock.clone(), 0x7130_0003);
+    let tls = empty_tls();
+
+    let cli_ip = IpAddr::V4(Ipv4Addr::new(10, 72, 0, 2));
+    let trk_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 120));
+    harness.add_interface("cli", vec![cli_ip]);
+    harness.add_interface("trk", vec![trk_ip]);
+
+    let trk_tr = harness.transport(
+        CompartmentPolicy::Clearnet {
+            dns_policy: DnsPolicy::InterfaceDnsOnly,
+        },
+        "trk",
+        tls.clone(),
+    );
+    let Ok(mut listener) = trk_tr.listen_tcp(8080).await else {
+        panic!("http listen failed");
+    };
+
+    let accept_count = Arc::new(AtomicUsize::new(0));
+    let req_count = Arc::new(AtomicUsize::new(0));
+    let drop_after_reply = Arc::new(AtomicBool::new(false));
+    let seen_conn_headers = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+
+    let accept_c = Arc::clone(&accept_count);
+    let req_c = Arc::clone(&req_count);
+    let drop_c = Arc::clone(&drop_after_reply);
+    let hdrs_c = Arc::clone(&seen_conn_headers);
+
+    let srv_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            accept_c.fetch_add(1, Ordering::AcqRel);
+            let req_c = Arc::clone(&req_c);
+            let drop_c = Arc::clone(&drop_c);
+            let hdrs_c = Arc::clone(&hdrs_c);
+            tokio::spawn(async move {
+                loop {
+                    let Some(req) = read_http_request(&mut *stream).await else {
+                        break;
+                    };
+                    req_c.fetch_add(1, Ordering::AcqRel);
+                    let conn_val = req
+                        .headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("connection"))
+                        .map(|(_, v)| v.clone());
+                    hdrs_c
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(conn_val);
+
+                    let body = bencode_announce_ok(120, &[], None);
+                    let mut resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                        body.len()
+                    )
+                    .into_bytes();
+                    resp.extend_from_slice(&body);
+                    write_all_stream(&mut *stream, &resp).await;
+                    if drop_c.swap(false, Ordering::AcqRel) {
+                        let _ = stream.shutdown().await;
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let cli_tr = Arc::new(harness.transport(
+        CompartmentPolicy::Clearnet {
+            dns_policy: DnsPolicy::InterfaceDnsOnly,
+        },
+        "cli",
+        tls.clone(),
+    ));
+    let client = CompartmentTrackerClient::new(
+        cli_tr,
+        tls,
+        PrivacyPolicy::default(),
+        Arc::new(clock.clone()),
+    );
+    let url = "http://203.0.113.120:8080/announce";
+
+    // 1. First announce dials TCP connection #1 and pools it.
+    assert!(
+        client
+            .announce(url, sample_req(TrackerEvent::Started, false))
+            .await
+            .is_ok()
+    );
+    assert_eq!(accept_count.load(Ordering::Acquire), 1);
+    assert_eq!(client.http_pool_idle_count(), 1);
+
+    // 2. Second announce reuses pooled TCP connection #1 (no second accept!).
+    assert!(
+        client
+            .announce(url, sample_req(TrackerEvent::None, false))
+            .await
+            .is_ok()
+    );
+    assert_eq!(accept_count.load(Ordering::Acquire), 1);
+    assert_eq!(req_count.load(Ordering::Acquire), 2);
+    assert_eq!(client.http_pool_idle_count(), 1);
+
+    // 3. Tell server to close pooled connection #1 right after responding to req #3,
+    //    leaving a stale EOF connection in client's pool. Req #4 hits EOF and falls back cleanly!
+    drop_after_reply.store(true, Ordering::Release);
+    assert!(
+        client
+            .announce(url, sample_req(TrackerEvent::None, false))
+            .await
+            .is_ok()
+    );
+    yield_steps(4).await;
+    assert_eq!(accept_count.load(Ordering::Acquire), 1);
+    assert!(
+        client
+            .announce(url, sample_req(TrackerEvent::None, false))
+            .await
+            .is_ok()
+    );
+    assert_eq!(accept_count.load(Ordering::Acquire), 2);
+    assert_eq!(req_count.load(Ordering::Acquire), 4);
+    assert_eq!(client.http_pool_idle_count(), 1);
+
+    // 4. Idle TTL expiry (>30s) evicts pooled connection #2 -> next announce dials #3.
+    clock.advance_ms(30_001);
+    assert_eq!(client.http_pool_idle_count(), 0);
+    assert!(
+        client
+            .announce(url, sample_req(TrackerEvent::None, false))
+            .await
+            .is_ok()
+    );
+    assert_eq!(accept_count.load(Ordering::Acquire), 3);
+    assert_eq!(client.http_pool_idle_count(), 1);
+
+    // 5. `clear_udp_connection_cache()` also clears pooled HTTP connections.
+    client.clear_udp_connection_cache();
+    assert_eq!(client.http_pool_idle_count(), 0);
+
+    {
+        let hdrs = seen_conn_headers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(hdrs.iter().all(|h| h.as_deref() == Some("keep-alive")));
+    }
+
+    srv_task.abort();
+}
+
+#[tokio::test]
+async fn h14_immediate_completed_after_inflight_started_and_paused_guard() {
+    let clock = SimClock::new();
+    let harness = SimNetHarness::with_clock(clock.clone(), 0x7140_0001);
+    let tls = empty_tls();
+
+    let cli_ip = IpAddr::V4(Ipv4Addr::new(10, 73, 0, 2));
+    harness.add_interface("cli", vec![cli_ip]);
+    let cli_tr = Arc::new(harness.transport(
+        CompartmentPolicy::Clearnet {
+            dns_policy: DnsPolicy::InterfaceDnsOnly,
+        },
+        "cli",
+        tls.clone(),
+    ));
+    let policy = cli_tr.policy().clone();
+    let client = CompartmentTrackerClient::new(
+        cli_tr,
+        tls,
+        PrivacyPolicy::default(),
+        Arc::new(clock.clone()),
+    );
+
+    let mut rng = SimRng::from_seed(0x1401);
+    let url = "http://203.0.113.130:8080/announce".to_owned();
+    let ep = ListenEndpoint::local(1, SocketAddr::new(cli_ip, 51413));
+    let mut swarm = TrackerSwarmState::new(
+        TrackerSwarmConfig {
+            info_hashes: InfoHashSet::V1(InfoHashV1([0x14_u8; 20])),
+            peer_id: PeerId(*b"-DK0400-141414141414"),
+            is_private: true,
+            left: 16_384,
+            raw_tiers: vec![vec![url.clone()]],
+            listen_endpoints: vec![ep],
+        },
+        &mut rng,
+        1_000,
+    );
+
+    // Dispatch `Started` (in flight).
+    let due1 = swarm.collect_due_announces(1_000, &policy, &client, Some(&client));
+    assert_eq!(due1.len(), 1);
+    let started_job = due1
+        .first()
+        .cloned()
+        .unwrap_or_else(|| panic!("started job"));
+    assert_eq!(started_job.req.event, TrackerEvent::Started);
+
+    // Download completes while `Started` is still in flight.
+    swarm.on_download_completed(1_200);
+
+    // `Started` succeeds at t=1_500 with 1800s interval -> must schedule `Completed` IMMEDIATELY at t=1_500!
+    let ok_resp = bt_tracker::AnnounceResponse {
+        interval_secs: 1800,
+        min_interval_secs: None,
+        warning_message: None,
+        tracker_id: None,
+        complete: Some(1),
+        incomplete: Some(1),
+        peers: Vec::new(),
+        external_ip: None,
+    };
+    swarm.on_announce_success(&started_job, &ok_resp, 1_500);
+    assert_eq!(
+        swarm.slot(&started_job.key).map(|s| s.started_succeeded),
+        Some(true)
+    );
+    assert_eq!(
+        swarm.next_announce_at_ms(&policy, &client, Some(&client)),
+        Some(1_500)
+    );
+
+    let due2 = swarm.collect_due_announces(1_500, &policy, &client, Some(&client));
+    assert_eq!(due2.len(), 1);
+    let comp_job = due2.first().cloned().unwrap_or_else(|| panic!("comp job"));
+    assert_eq!(comp_job.req.event, TrackerEvent::Completed);
+
+    // After `Completed` succeeds, next announce uses normal 1800s interval.
+    swarm.on_announce_success(&comp_job, &ok_resp, 1_600);
+    assert_eq!(
+        swarm.next_announce_at_ms(&policy, &client, Some(&client)),
+        Some(1_600_u64.saturating_add(1_800_000))
+    );
+
+    // Paused guard: a late `Started` callback arriving while paused must NOT set `started_succeeded = true`.
+    let mut paused_swarm = TrackerSwarmState::new(
+        TrackerSwarmConfig {
+            info_hashes: InfoHashSet::V1(InfoHashV1([0x15_u8; 20])),
+            peer_id: PeerId(*b"-DK0400-151515151515"),
+            is_private: true,
+            left: 16_384,
+            raw_tiers: vec![vec![url]],
+            listen_endpoints: vec![ep],
+        },
+        &mut rng,
+        2_000,
+    );
+    let p_due = paused_swarm.collect_due_announces(2_000, &policy, &client, Some(&client));
+    let p_job = p_due.first().cloned().unwrap_or_else(|| panic!("p_job"));
+    paused_swarm.set_paused_without_client(true);
+    paused_swarm.on_announce_success(&p_job, &ok_resp, 2_100);
+    assert_eq!(
+        paused_swarm.slot(&p_job.key).map(|s| s.started_succeeded),
+        Some(false)
+    );
+}
+
+#[tokio::test]
+async fn h14_preserves_slot_state_across_tier_edits_and_endpoint_updates() {
+    let clock = SimClock::new();
+    let harness = SimNetHarness::with_clock(clock.clone(), 0x7140_0002);
+    let tls = empty_tls();
+
+    let cli_ip = IpAddr::V4(Ipv4Addr::new(10, 74, 0, 2));
+    let cli_ip2 = IpAddr::V4(Ipv4Addr::new(10, 74, 0, 3));
+    harness.add_interface("cli", vec![cli_ip, cli_ip2]);
+    let cli_tr = Arc::new(harness.transport(
+        CompartmentPolicy::Clearnet {
+            dns_policy: DnsPolicy::InterfaceDnsOnly,
+        },
+        "cli",
+        tls.clone(),
+    ));
+    let policy = cli_tr.policy().clone();
+    let client =
+        CompartmentTrackerClient::new(cli_tr, tls, PrivacyPolicy::default(), Arc::new(clock));
+
+    let mut rng = SimRng::from_seed(0x1402);
+    let t1 = "http://203.0.113.140:8080/announce".to_owned();
+    let t2 = "http://203.0.113.141:8080/announce".to_owned();
+    let ep1 = ListenEndpoint::local(1, SocketAddr::new(cli_ip, 51413));
+    let ep2 = ListenEndpoint::local(2, SocketAddr::new(cli_ip2, 51413));
+
+    let mut swarm = TrackerSwarmState::new(
+        TrackerSwarmConfig {
+            info_hashes: InfoHashSet::V1(InfoHashV1([0x24_u8; 20])),
+            peer_id: PeerId(*b"-DK0400-242424242424"),
+            is_private: true,
+            left: 8_192,
+            raw_tiers: vec![vec![t1.clone()]],
+            listen_endpoints: vec![ep1],
+        },
+        &mut rng,
+        1_000,
+    );
+
+    let ok_resp = bt_tracker::AnnounceResponse {
+        interval_secs: 900,
+        min_interval_secs: None,
+        warning_message: None,
+        tracker_id: Some("tid-preserve".to_owned()),
+        complete: Some(3),
+        incomplete: Some(0),
+        peers: Vec::new(),
+        external_ip: None,
+    };
+
+    // Complete `Started` + `Completed` on t1.
+    let due_start = swarm.collect_due_announces(1_000, &policy, &client, Some(&client));
+    let job_start = due_start
+        .first()
+        .cloned()
+        .unwrap_or_else(|| panic!("start"));
+    assert_eq!(job_start.req.event, TrackerEvent::Started);
+    swarm.on_announce_success(&job_start, &ok_resp, 1_100);
+
+    swarm.on_download_completed(1_200);
+    let due_comp = swarm.collect_due_announces(1_200, &policy, &client, Some(&client));
+    let job_comp = due_comp.first().cloned().unwrap_or_else(|| panic!("comp"));
+    assert_eq!(job_comp.req.event, TrackerEvent::Completed);
+    swarm.on_announce_success(&job_comp, &ok_resp, 1_300);
+
+    // Tier edit adding t2 and moving t1 to tier 1 must preserve t1's completed/started state
+    // without re-arming `completed_pending`!
+    swarm.replace_tiers(vec![vec![t2.clone()], vec![t1.clone()]], 2_000);
+    let t1_new_key = bt_tracker::TrackerSlotKey {
+        tier_idx: 1,
+        tracker_idx: 0,
+        hash_slot: HashSlot::V1,
+        endpoint_id: ep1.id,
+    };
+    let t1_slot = swarm
+        .slot(&t1_new_key)
+        .unwrap_or_else(|| panic!("t1 slot after move"));
+    assert!(t1_slot.started_succeeded);
+    assert!(t1_slot.completed_sent);
+    assert!(!t1_slot.completed_pending);
+    assert_eq!(t1_slot.tracker_id.as_deref(), Some("tid-preserve"));
+    assert_eq!(t1_slot.next_announce_ms, 1_300_u64.saturating_add(900_000));
+
+    // Endpoint update keeping ep1 and adding ep2 must NOT re-arm `completed_pending` on t1!
+    swarm.update_listen_endpoints(vec![ep1, ep2], 2_500);
+    let t1_ep1 = swarm
+        .slot(&t1_new_key)
+        .unwrap_or_else(|| panic!("t1 ep1 after endpoint update"));
+    assert!(t1_ep1.started_succeeded);
+    assert!(t1_ep1.completed_sent);
+    assert!(!t1_ep1.completed_pending);
+    let t1_ep2_key = bt_tracker::TrackerSlotKey {
+        endpoint_id: ep2.id,
+        ..t1_new_key
+    };
+    let t1_ep2 = swarm
+        .slot(&t1_ep2_key)
+        .unwrap_or_else(|| panic!("t1 ep2 after endpoint update"));
+    assert!(!t1_ep2.completed_pending);
+
+    // Removing and re-adding t1 still must not repeat `completed`!
+    swarm.replace_tiers(vec![vec![t2]], 3_000);
+    swarm.replace_tiers(vec![vec![t1]], 3_500);
+    let t1_readded = swarm
+        .slot(&bt_tracker::TrackerSlotKey {
+            tier_idx: 0,
+            tracker_idx: 0,
+            hash_slot: HashSlot::V1,
+            endpoint_id: ep1.id,
+        })
+        .unwrap_or_else(|| panic!("t1 readded"));
+    assert!(!t1_readded.completed_pending);
+}
+
+#[tokio::test]
+async fn h14_stale_job_key_and_slot_gen_rejected() {
+    let clock = SimClock::new();
+    let harness = SimNetHarness::with_clock(clock.clone(), 0x7140_0003);
+    let tls = empty_tls();
+
+    let cli_ip = IpAddr::V4(Ipv4Addr::new(10, 75, 0, 2));
+    harness.add_interface("cli", vec![cli_ip]);
+    let cli_tr = Arc::new(harness.transport(
+        CompartmentPolicy::Clearnet {
+            dns_policy: DnsPolicy::InterfaceDnsOnly,
+        },
+        "cli",
+        tls.clone(),
+    ));
+    let policy = cli_tr.policy().clone();
+    let client =
+        CompartmentTrackerClient::new(cli_tr, tls, PrivacyPolicy::default(), Arc::new(clock));
+
+    let mut rng = SimRng::from_seed(0x1403);
+    let t1 = "http://203.0.113.150:8080/announce".to_owned();
+    let t2 = "http://203.0.113.151:8080/announce".to_owned();
+    let ep = ListenEndpoint::local(1, SocketAddr::new(cli_ip, 51413));
+
+    let mut swarm = TrackerSwarmState::new(
+        TrackerSwarmConfig {
+            info_hashes: InfoHashSet::V1(InfoHashV1([0x34_u8; 20])),
+            peer_id: PeerId(*b"-DK0400-343434343434"),
+            is_private: true,
+            left: 8_192,
+            raw_tiers: vec![vec![t1.clone()]],
+            listen_endpoints: vec![ep],
+        },
+        &mut rng,
+        1_000,
+    );
+
+    let due1 = swarm.collect_due_announces(1_000, &policy, &client, Some(&client));
+    assert_eq!(due1.len(), 1);
+    let job_t1 = due1.first().cloned().unwrap_or_else(|| panic!("job_t1"));
+    assert_eq!(job_t1.key.tier_idx, 0);
+    assert_eq!(job_t1.key.tracker_idx, 0);
+    let gen_t1 = job_t1.slot_gen;
+
+    // Replace t1 with t2 at the exact same positional TrackerSlotKey (0, 0, V1, 1).
+    swarm.replace_tiers(vec![vec![t2]], 1_100);
+    let t2_slot_before = swarm
+        .slot(&job_t1.key)
+        .cloned()
+        .unwrap_or_else(|| panic!("t2 slot"));
+    assert_ne!(t2_slot_before.slot_gen, gen_t1);
+
+    // Late failure AND late success for `job_t1` must be completely ignored for `t2`.
+    swarm.on_announce_failure(
+        &job_t1,
+        TrackerError::TrackerFailureReason("HTTP 410 Gone".to_owned()),
+        1_200,
+    );
+    let ok_resp = bt_tracker::AnnounceResponse {
+        interval_secs: 600,
+        min_interval_secs: None,
+        warning_message: Some("stale".to_owned()),
+        tracker_id: Some("stale-tid".to_owned()),
+        complete: Some(1),
+        incomplete: Some(0),
+        peers: Vec::new(),
+        external_ip: None,
+    };
+    swarm.on_announce_success(&job_t1, &ok_resp, 1_300);
+    assert_eq!(swarm.slot(&job_t1.key), Some(&t2_slot_before));
+
+    // Even if `t1` is later re-added at the same positional index (same key AND same URL),
+    // `slot_gen` differs so `job_t1` is STILL rejected!
+    swarm.replace_tiers(vec![vec![t1]], 1_400);
+    let t1_readded_before = swarm
+        .slot(&job_t1.key)
+        .cloned()
+        .unwrap_or_else(|| panic!("t1 readded slot"));
+    assert!(t1_readded_before.slot_gen > t2_slot_before.slot_gen);
+
+    swarm.on_announce_failure(
+        &job_t1,
+        TrackerError::TrackerFailureReason("HTTP 410 Gone".to_owned()),
+        1_500,
+    );
+    swarm.on_announce_success(&job_t1, &ok_resp, 1_600);
+    assert_eq!(swarm.slot(&job_t1.key), Some(&t1_readded_before));
 }

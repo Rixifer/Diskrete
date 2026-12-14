@@ -565,10 +565,14 @@ impl PeerWireSession {
         let TransportHandshake::Ready(ref mut mode) = self.transport else {
             return Err(WireError::MalformedHandshake);
         };
-        let mut encoded = Vec::new();
-        self.codec.encode(msg, &mut encoded)?;
-        mode.encrypt(&mut encoded);
-        self.tx_queue.extend_from_slice(&encoded);
+        let start = self.tx_queue.len();
+        if let Err(err) = self.codec.encode(msg, &mut self.tx_queue) {
+            self.tx_queue.truncate(start);
+            return Err(err);
+        }
+        if let Some(tail) = self.tx_queue.get_mut(start..) {
+            mode.encrypt_in_place(tail);
+        }
         Ok(())
     }
 
@@ -1048,5 +1052,85 @@ impl PeerWireSession {
             return 0;
         }
         self.config.total_length.saturating_sub(offset).min(pl)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bt_metainfo::PeerId;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn send_message_encodes_in_place_into_tx_queue_and_rolls_back_on_error() {
+        let ih = InfoHashV1([0x24_u8; 20]);
+        let hs_a = PeerHandshake::new(ih, PeerId([0x11_u8; 20]));
+        let hs_b = PeerHandshake::new(ih, PeerId([0x22_u8; 20]));
+        let cfg = PeerWireSessionConfig {
+            mse_policy: MsePolicy::Required,
+            num_pieces: 4,
+            piece_length: 16_384,
+            total_length: 65_536,
+            ..PeerWireSessionConfig::default()
+        };
+        let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
+        let mut init = match PeerWireSession::new_outbound(ip, hs_a, cfg.clone(), 0) {
+            Ok(s) => s,
+            Err(e) => panic!("new_outbound failed: {e}"),
+        };
+        let mut resp = match PeerWireSession::new_inbound(ip, hs_b, &[ih], Some(ih), cfg, 0) {
+            Ok(s) => s,
+            Err(e) => panic!("new_inbound failed: {e}"),
+        };
+
+        // Drive MSE + BT handshake to Ready(Encrypted).
+        for step in 0..8_usize {
+            let out_i = init.take_outbound();
+            if !out_i.is_empty() {
+                let _ = match resp.on_bytes(&out_i, u64::try_from(step).unwrap_or(0)) {
+                    Ok(ev) => ev,
+                    Err(e) => panic!("resp.on_bytes failed: {e}"),
+                };
+            }
+            let out_r = resp.take_outbound();
+            if !out_r.is_empty() {
+                let _ = match init.on_bytes(&out_r, u64::try_from(step).unwrap_or(0)) {
+                    Ok(ev) => ev,
+                    Err(e) => panic!("init.on_bytes failed: {e}"),
+                };
+            }
+            if init.is_handshake_complete() && resp.is_handshake_complete() {
+                break;
+            }
+        }
+        assert!(init.is_encrypted());
+        assert!(init.is_handshake_complete());
+        assert!(resp.is_handshake_complete());
+
+        // Send two consecutive messages without clearing tx_queue in between.
+        assert!(init.send_message(&PeerMessage::Interested).is_ok());
+        let len_after_first = init.tx_queue.len();
+        assert!(init.send_message(&PeerMessage::Have(2)).is_ok());
+        assert!(init.tx_queue.len() > len_after_first);
+
+        // Oversized message failing codec.encode must leave tx_queue untouched.
+        let prev_len = init.tx_queue.len();
+        let huge = vec![0_u8; DEFAULT_MAX_FRAME_SIZE as usize];
+        assert!(matches!(
+            init.send_message(&PeerMessage::Bitfield(huge)),
+            Err(WireError::FrameTooLarge(_))
+        ));
+        assert_eq!(init.tx_queue.len(), prev_len);
+
+        // Responder decrypts and decodes both messages cleanly in order.
+        let wire_bytes = init.take_outbound();
+        let events = match resp.on_bytes(&wire_bytes, 10) {
+            Ok(ev) => ev,
+            Err(e) => panic!("resp decode failed: {e}"),
+        };
+        assert_eq!(
+            events,
+            vec![PeerWireEvent::Interested, PeerWireEvent::Have(2)]
+        );
     }
 }

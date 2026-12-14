@@ -1,7 +1,6 @@
 use std::path::PathBuf;
 
 use bt_api::{ControlClient, TrackerPoliciesPutRequest};
-use zeroize::Zeroizing;
 
 use super::auth::read_secret_file;
 use super::{
@@ -433,18 +432,36 @@ pub(super) async fn execute_trackers_cli(
             } else {
                 None
             };
-            let mut params = format_list_query_string(filter, None, None, false, None, Some(500));
-            if let Some(dom) = domain {
-                if !params.is_empty() {
-                    params.push('&');
+            const PAGE_SIZE: usize = 500;
+            let mut offset = 0_usize;
+            let mut all_items = Vec::new();
+            loop {
+                let mut params = format_list_query_string(
+                    filter,
+                    None,
+                    None,
+                    false,
+                    Some(offset),
+                    Some(PAGE_SIZE),
+                );
+                if let Some(dom) = domain {
+                    if !params.is_empty() {
+                        params.push('&');
+                    }
+                    params.push_str("tracker_domain=");
+                    params.push_str(&percent_encode_query_component(dom));
                 }
-                params.push_str("tracker_domain=");
-                params.push_str(&percent_encode_query_component(dom));
+                let page = client.list_torrents(&params).await?;
+                let fetched = page.items.len();
+                all_items.extend(page.items);
+                offset = offset.saturating_add(fetched);
+                if fetched < PAGE_SIZE || offset >= page.total_matching {
+                    break;
+                }
             }
-            let page = client.list_torrents(&params).await?;
-            let mut entries = Vec::with_capacity(page.items.len());
+            let mut entries = Vec::with_capacity(all_items.len());
             let mut lines = Vec::new();
-            for item in &page.items {
+            for item in &all_items {
                 let trackers = client.torrent_trackers(item.id).await?;
                 for t in &trackers.trackers {
                     if let Some(dom) = domain
@@ -507,26 +524,19 @@ pub(super) async fn execute_trackers_cli(
             unregistered_only,
             dry_run,
         } => {
-            let passkey = Zeroizing::new(read_secret_file(passkey_file, "--passkey-file")?);
-            let mut req = bt_core::TrackerBatchEditRequest {
+            let mut passkey = read_secret_file(passkey_file, "--passkey-file")?;
+            let req = ZeroizingBatchEditRequest(bt_core::TrackerBatchEditRequest {
                 torrent_ids: torrent_ids.clone(),
                 domain_filter: domain.clone(),
                 unregistered_only: *unregistered_only,
                 dry_run: *dry_run,
                 operation: bt_core::TrackerBatchOperation::RotatePasskey {
                     domain: domain.clone(),
-                    new_passkey: (*passkey).clone(),
+                    new_passkey: std::mem::take(&mut *passkey),
                 },
-            };
-            let report = client.batch_edit_trackers(&req).await?;
-            if let bt_core::TrackerBatchOperation::RotatePasskey {
-                ref mut new_passkey,
-                ..
-            } = req.operation
-            {
-                use zeroize::Zeroize as _;
-                new_passkey.zeroize();
-            }
+            });
+            let report = client.batch_edit_trackers(&req.0).await?;
+            drop(req);
             let human = format!(
                 "dry_run={} matched={} updated={} unchanged={} skipped={}",
                 report.dry_run,
@@ -636,5 +646,51 @@ pub(super) async fn execute_trackers_cli(
                 human_text: format!("policies={}", resp.policies.len()),
             })
         }
+    }
+}
+
+struct ZeroizingBatchEditRequest(bt_core::TrackerBatchEditRequest);
+
+impl ZeroizingBatchEditRequest {
+    fn wipe_in_place(&mut self) {
+        if let bt_core::TrackerBatchOperation::RotatePasskey {
+            ref mut new_passkey,
+            ..
+        } = self.0.operation
+        {
+            use zeroize::Zeroize as _;
+            new_passkey.zeroize();
+        }
+    }
+}
+
+impl Drop for ZeroizingBatchEditRequest {
+    fn drop(&mut self) {
+        self.wipe_in_place();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ZeroizingBatchEditRequest;
+
+    #[test]
+    fn rotate_passkey_request_zeroizes_new_passkey_when_wiped_before_early_return() {
+        let mut req = ZeroizingBatchEditRequest(bt_core::TrackerBatchEditRequest {
+            torrent_ids: Vec::new(),
+            domain_filter: None,
+            unregistered_only: false,
+            dry_run: true,
+            operation: bt_core::TrackerBatchOperation::RotatePasskey {
+                domain: Some("priv.example".to_owned()),
+                new_passkey: "super_secret_passkey_value_123456".to_owned(),
+            },
+        });
+        req.wipe_in_place();
+        let bt_core::TrackerBatchOperation::RotatePasskey { new_passkey, .. } = &req.0.operation
+        else {
+            panic!("expected RotatePasskey");
+        };
+        assert!(new_passkey.is_empty());
     }
 }

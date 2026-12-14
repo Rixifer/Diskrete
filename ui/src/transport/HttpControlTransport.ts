@@ -13,6 +13,7 @@ import type {
   CreatePairQrRequest,
   CreateTorrentRequest,
   CreateTorrentResponse,
+  DebugLogStatusResponse,
   DeltaSyncPacket,
   DiagnosticsBundle,
   ErrorEnvelope,
@@ -175,6 +176,7 @@ export class HttpControlTransport implements ControlTransport {
     routeOrUrl: string,
     body?: unknown,
     isAbsoluteUrl = false,
+    signal?: AbortSignal,
   ): Promise<T> {
     const url = isAbsoluteUrl ? routeOrUrl : joinBaseUrl(this.base, routeOrUrl);
     const headers: Record<string, string> = {};
@@ -191,11 +193,37 @@ export class HttpControlTransport implements ControlTransport {
       serializedBody = "{}";
     }
 
+    const timeoutSignal =
+      typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+        ? AbortSignal.timeout(30_000)
+        : undefined;
+    let effectiveSignal: AbortSignal | undefined = signal ?? timeoutSignal;
+    if (signal && timeoutSignal) {
+      if (typeof AbortSignal.any === "function") {
+        effectiveSignal = AbortSignal.any([signal, timeoutSignal]);
+      } else {
+        const combinedController = new AbortController();
+        const abortFrom = (src: AbortSignal) => {
+          combinedController.abort(src.reason);
+        };
+        if (signal.aborted) {
+          abortFrom(signal);
+        } else if (timeoutSignal.aborted) {
+          abortFrom(timeoutSignal);
+        } else {
+          signal.addEventListener("abort", () => abortFrom(signal), { once: true });
+          timeoutSignal.addEventListener("abort", () => abortFrom(timeoutSignal), { once: true });
+        }
+        effectiveSignal = combinedController.signal;
+      }
+    }
+
     const resp = await this.fetchFn(url, {
       method,
       headers,
       credentials: "same-origin",
       body: serializedBody,
+      signal: effectiveSignal,
     });
 
     const text = await resp.text();
@@ -460,6 +488,23 @@ export class HttpControlTransport implements ControlTransport {
     return this.requestJson<DiagnosticsBundle>("GET", "/api/v1/diagnostics");
   }
 
+  async getDebugLogs(limit = 200): Promise<DebugLogStatusResponse> {
+    return this.requestJson<DebugLogStatusResponse>(
+      "GET",
+      `/api/v1/diagnostics/logs?limit=${encodeURIComponent(String(limit))}`,
+    );
+  }
+
+  async setDebugMode(enabled: boolean): Promise<DebugLogStatusResponse> {
+    return this.requestJson<DebugLogStatusResponse>("PUT", "/api/v1/diagnostics/debug-mode", {
+      enabled,
+    });
+  }
+
+  async clearDebugLogs(): Promise<DebugLogStatusResponse> {
+    return this.requestJson<DebugLogStatusResponse>("POST", "/api/v1/diagnostics/logs/clear", {});
+  }
+
   async getUpdateStatus(): Promise<UpdateStatusSnapshot> {
     return this.requestJson<UpdateStatusSnapshot>("GET", "/api/v1/system/updates");
   }
@@ -511,7 +556,6 @@ export class HttpControlTransport implements ControlTransport {
       }
 
       socket.onopen = () => {
-        attempt = 0;
         onStateChange?.("connected");
       };
 
@@ -519,7 +563,8 @@ export class HttpControlTransport implements ControlTransport {
         if (typeof ev.data !== "string") return;
         try {
           const pkt = JSON.parse(ev.data) as DeltaSyncPacket;
-          if (typeof pkt.rid === "number") {
+          if (pkt && typeof pkt === "object" && typeof pkt.rid === "number") {
+            attempt = 0;
             resume = advanceDeltaResume(resume, pkt).state;
           }
           onPacket(pkt);

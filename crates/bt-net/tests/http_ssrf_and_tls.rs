@@ -12,11 +12,14 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use bt_net::{
-    CompartmentHttpClient, CompartmentPolicy, DnsPolicy, HttpSsrfPolicy, NetError, NetTransport,
-    PrivacyPolicy, SimNetHarness, StrictTlsConfig, TransportListener, TransportStream,
+    AddressFamilyPolicy, CompartmentHttpClient, CompartmentPolicy, DnsError, DnsPolicy,
+    DnsResolver, HttpSsrfPolicy, NetError, NetTransport, PrivacyPolicy, SimNetHarness,
+    StrictTlsConfig, TargetEndpoint, TransportDatagram, TransportListener, TransportStream,
 };
+use bt_sim::BoxFuture;
 use tokio::task::JoinHandle;
 
 const CLIENT_V4: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 5);
@@ -403,4 +406,156 @@ async fn pooled_socket_is_pinned_to_the_validated_address_across_dns_changes() {
     let second = client.get("http://flip.example.com/public").await;
     assert_ssrf_rejected("rebound hostname", &second);
     assert_eq!(rig.hits(), 0);
+}
+
+#[tokio::test]
+async fn dial_validated_target_falls_back_after_per_target_connect_timeout() {
+    const DEAD_ORIGIN: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 250);
+
+    struct StallingFirstIpTransport {
+        inner: Arc<dyn NetTransport>,
+        dead_ip: IpAddr,
+        counting_dns: CountingDns,
+    }
+
+    struct CountingDns {
+        inner: Arc<dyn NetTransport>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl DnsResolver for CountingDns {
+        fn resolve<'a>(
+            &'a self,
+            host: &'a str,
+            family: AddressFamilyPolicy,
+        ) -> BoxFuture<'a, Result<Vec<IpAddr>, DnsError>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.dns().resolve(host, family)
+        }
+    }
+
+    impl NetTransport for StallingFirstIpTransport {
+        fn policy(&self) -> &CompartmentPolicy {
+            self.inner.policy()
+        }
+        fn is_compartment_ready(&self) -> bool {
+            self.inner.is_compartment_ready()
+        }
+        fn connect_tcp(
+            &self,
+            target: TargetEndpoint,
+        ) -> BoxFuture<'_, Result<Box<dyn TransportStream>, NetError>> {
+            let dead = self.dead_ip;
+            let inner = Arc::clone(&self.inner);
+            Box::pin(async move {
+                if let TargetEndpoint::SocketAddr(sa) = target
+                    && sa.ip() == dead
+                {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    return Err(NetError::TimedOut);
+                }
+                inner.connect_tcp(target).await
+            })
+        }
+        fn listen_tcp(
+            &self,
+            bind_port: u16,
+        ) -> BoxFuture<'_, Result<Box<dyn TransportListener>, NetError>> {
+            self.inner.listen_tcp(bind_port)
+        }
+        fn bind_udp(
+            &self,
+            bind_port: u16,
+        ) -> BoxFuture<'_, Result<Box<dyn TransportDatagram>, NetError>> {
+            self.inner.bind_udp(bind_port)
+        }
+        fn dns(&self) -> &dyn DnsResolver {
+            &self.counting_dns
+        }
+    }
+
+    let rig = build_rig(0x0219_0004, Vec::new()).await;
+    rig.harness.add_dns_record(
+        "multi.example.com",
+        vec![IpAddr::V4(DEAD_ORIGIN), IpAddr::V4(PUBLIC_ORIGIN)],
+    );
+
+    let dns_calls = Arc::new(AtomicUsize::new(0));
+    let wrapped: Arc<dyn NetTransport> = Arc::new(StallingFirstIpTransport {
+        inner: Arc::clone(&rig.transport),
+        dead_ip: IpAddr::V4(DEAD_ORIGIN),
+        counting_dns: CountingDns {
+            inner: Arc::clone(&rig.transport),
+            calls: Arc::clone(&dns_calls),
+        },
+    });
+
+    // Request budget is 600ms, while DEAD_ORIGIN stalls for 5s; per-target sub-timeout (~200ms)
+    // must fail over to PUBLIC_ORIGIN within the 600ms budget.
+    let client = CompartmentHttpClient::new(
+        wrapped,
+        empty_tls(),
+        PrivacyPolicy::default(),
+        "failover-scope",
+    )
+    .with_timeout_ms(600);
+
+    let res = client.get("http://multi.example.com/public").await;
+    match res {
+        Ok(resp) => {
+            assert_eq!(resp.status, 200);
+            assert_eq!(resp.body, PUBLIC_BODY.as_bytes());
+        }
+        Err(e) => panic!("HTTP dial must fall back to second IP within budget: {e}"),
+    }
+
+    // With explicit DNS TTL cache enabled, repeated HTTP calls reuse the cached resolution
+    // until clear_pool() is invoked.
+    let cached_client = CompartmentHttpClient::new(
+        Arc::new(StallingFirstIpTransport {
+            inner: Arc::clone(&rig.transport),
+            dead_ip: IpAddr::V4(DEAD_ORIGIN),
+            counting_dns: CountingDns {
+                inner: Arc::clone(&rig.transport),
+                calls: Arc::clone(&dns_calls),
+            },
+        }),
+        empty_tls(),
+        PrivacyPolicy::default(),
+        "dns-cache-scope",
+    )
+    .with_timeout_ms(1_500)
+    .with_dns_cache_ttl(Duration::from_secs(30));
+
+    let before = dns_calls.load(Ordering::SeqCst);
+    assert!(
+        cached_client
+            .get("http://cdn.example.com/public")
+            .await
+            .is_ok()
+    );
+    assert!(
+        cached_client
+            .get("http://cdn.example.com/public")
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        dns_calls.load(Ordering::SeqCst),
+        before.saturating_add(1),
+        "second HTTP request must reuse bounded DNS TTL cache"
+    );
+
+    cached_client.clear_pool();
+    assert!(
+        cached_client
+            .get("http://cdn.example.com/public")
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        dns_calls.load(Ordering::SeqCst),
+        before.saturating_add(2),
+        "clear_pool() must invalidate cached DNS entries"
+    );
 }

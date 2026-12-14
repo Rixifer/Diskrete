@@ -12,7 +12,7 @@ use std::sync::Arc;
 use bt_metainfo::InfoHashV1;
 use num_bigint::BigUint;
 use sha1::{Digest as _, Sha1};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::handshake::HANDSHAKE_HEADER;
 use crate::{MsePolicy, WireError};
@@ -162,6 +162,20 @@ impl Arcfour {
             }
             barrier_bytes = barrier_bytes.saturating_sub(take);
         }
+    }
+}
+
+impl Zeroize for Arcfour {
+    fn zeroize(&mut self) {
+        self.s.zeroize();
+        self.i.zeroize();
+        self.j.zeroize();
+    }
+}
+
+impl Drop for Arcfour {
+    fn drop(&mut self) {
+        self.zeroize();
     }
 }
 
@@ -383,6 +397,13 @@ impl MseStreamCipher {
     /// Encrypts scatter-gather outbound buffers up to `barrier_bytes`, leaving the rest plaintext.
     pub fn encrypt_with_barrier(&mut self, chunks: &mut [&mut [u8]], barrier_bytes: usize) {
         self.enc.apply_with_barrier(chunks, barrier_bytes);
+    }
+}
+
+impl Zeroize for MseStreamCipher {
+    fn zeroize(&mut self) {
+        self.enc.zeroize();
+        self.dec.zeroize();
     }
 }
 
@@ -630,15 +651,17 @@ impl MseInitiator {
                     return Err(WireError::MalformedHandshake);
                 };
                 yb.copy_from_slice(yb_slice);
-                let shared_secret = self.keypair.compute_shared_secret(&yb)?;
+                let shared_secret = Zeroizing::new(self.keypair.compute_shared_secret(&yb)?);
 
-                let (key_a, key_b) = mse_stream_keys(&shared_secret, &self.info_hash);
-                let mut enc = Arcfour::new(&key_a);
+                let (raw_key_a, raw_key_b) = mse_stream_keys(&shared_secret, &self.info_hash);
+                let key_a = Zeroizing::new(raw_key_a);
+                let key_b = Zeroizing::new(raw_key_b);
+                let mut enc = Arcfour::new(&*key_a);
                 enc.discard(MSE_RC4_DROP);
-                let mut dec = Arcfour::new(&key_b);
+                let mut dec = Arcfour::new(&*key_b);
                 dec.discard(MSE_RC4_DROP);
 
-                let expected_vc_vec = dec.peek_keystream(MSE_VC.len());
+                let expected_vc_vec = Zeroizing::new(dec.peek_keystream(MSE_VC.len()));
                 let mut expected_vc = [0_u8; 8];
                 expected_vc.copy_from_slice(&expected_vc_vec);
 
@@ -833,12 +856,12 @@ enum ResponderState {
     },
     WaitReq1 {
         rx_buf: Vec<u8>,
-        shared_secret: [u8; DH_KEY_LEN],
+        shared_secret: Zeroizing<[u8; DH_KEY_LEN]>,
         req1_expected: [u8; 20],
     },
     WaitXorAndHeader {
         rx_buf: Vec<u8>,
-        shared_secret: [u8; DH_KEY_LEN],
+        shared_secret: Zeroizing<[u8; DH_KEY_LEN]>,
     },
     WaitPadCAndIaLen {
         remaining_pad_c: usize,
@@ -1125,7 +1148,7 @@ impl MseResponder {
                         return Err(WireError::MalformedHandshake);
                     };
                     ya.copy_from_slice(ya_slice);
-                    let shared_secret = self.keypair.compute_shared_secret(&ya)?;
+                    let shared_secret = Zeroizing::new(self.keypair.compute_shared_secret(&ya)?);
 
                     // Step 2: send Yb || PadB
                     self.outbound.extend_from_slice(self.keypair.public_bytes());
@@ -1186,10 +1209,12 @@ impl MseResponder {
                         return Err(WireError::MalformedHandshake);
                     };
 
-                    let (key_a, key_b) = mse_stream_keys(&shared_secret, &skey);
-                    let mut dec = Arcfour::new(&key_a);
+                    let (raw_key_a, raw_key_b) = mse_stream_keys(&shared_secret, &skey);
+                    let key_a = Zeroizing::new(raw_key_a);
+                    let key_b = Zeroizing::new(raw_key_b);
+                    let mut dec = Arcfour::new(&*key_a);
                     dec.discard(MSE_RC4_DROP);
-                    let mut enc = Arcfour::new(&key_b);
+                    let mut enc = Arcfour::new(&*key_b);
                     enc.discard(MSE_RC4_DROP);
 
                     let mut hdr = [0_u8; 14];
@@ -1345,4 +1370,70 @@ fn find_subslice(haystack: &[u8], needle: &[u8], max_start: usize) -> Option<usi
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arcfour_and_stream_cipher_zeroize_all_key_state() {
+        let mut af = Arcfour::new(b"super-secret-rc4-key");
+        af.discard(MSE_RC4_DROP);
+        assert_ne!(af.s, [0_u8; 256]);
+        assert!(af.i != 0 || af.j != 0);
+
+        af.zeroize();
+        assert_eq!(af.s, [0_u8; 256]);
+        assert_eq!(af.i, 0);
+        assert_eq!(af.j, 0);
+
+        let mut cipher = MseStreamCipher::from_keys(b"enc-key-material", b"dec-key-material");
+        assert_ne!(cipher.enc.s, [0_u8; 256]);
+        assert_ne!(cipher.dec.s, [0_u8; 256]);
+        cipher.zeroize();
+        assert_eq!(cipher.enc.s, [0_u8; 256]);
+        assert_eq!(cipher.dec.s, [0_u8; 256]);
+        assert_eq!(cipher.enc.i, 0);
+        assert_eq!(cipher.enc.j, 0);
+        assert_eq!(cipher.dec.i, 0);
+        assert_eq!(cipher.dec.j, 0);
+    }
+
+    #[test]
+    fn mse_error_paths_transition_to_done_and_drop_secret_state() {
+        let ih = InfoHashV1([0x11_u8; 20]);
+        let kp_a = DhKeyPair::from_seed_bytes([0x33_u8; 32]);
+        let kp_b = DhKeyPair::from_seed_bytes([0x44_u8; 32]);
+        let mut resp = match MseResponder::with_params(
+            MsePolicy::Required,
+            &[ih],
+            kp_b,
+            Vec::new(),
+            Vec::new(),
+        ) {
+            Ok(r) => r,
+            Err(e) => panic!("responder init failed: {e}"),
+        };
+
+        // Step 1: send Ya, advancing responder to WaitReq1 (holding shared_secret).
+        assert!(matches!(
+            resp.feed_input(kp_a.public_bytes()),
+            Ok(MseStepOutcome::Pending)
+        ));
+        assert!(matches!(resp.state, ResponderState::WaitReq1 { .. }));
+
+        // Step 3 with valid req1 but bogus XOR(req2, req3) must fail and leave ResponderState::Done
+        // so Zeroizing<[u8; DH_KEY_LEN]> is dropped and wiped rather than retained.
+        let shared = match kp_a.compute_shared_secret(resp.keypair.public_bytes()) {
+            Ok(s) => s,
+            Err(e) => panic!("compute_shared_secret failed: {e}"),
+        };
+        let mut step3 = Vec::new();
+        step3.extend_from_slice(&mse_req1_hash(&shared));
+        step3.extend_from_slice(&[0xFF_u8; 34]); // invalid XOR hash + header
+        let err = resp.feed_input(&step3);
+        assert!(matches!(err, Err(WireError::MalformedHandshake)));
+        assert!(matches!(resp.state, ResponderState::Done));
+    }
 }

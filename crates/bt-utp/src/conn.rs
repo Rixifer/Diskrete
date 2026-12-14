@@ -480,11 +480,18 @@ impl UtpConnection {
         }
         let prev_wnd = self.last_sent_wnd_size;
         let take = self.recv_buf.len().min(out.len());
-        for dst in out.iter_mut().take(take) {
-            if let Some(byte) = self.recv_buf.pop_front() {
-                *dst = byte;
-            }
+        let (front, back) = self.recv_buf.as_slices();
+        let first_len = front.len().min(take);
+        if let (Some(dst), Some(src)) = (out.get_mut(..first_len), front.get(..first_len)) {
+            dst.copy_from_slice(src);
         }
+        let rem = take.saturating_sub(first_len);
+        if rem > 0
+            && let (Some(dst), Some(src)) = (out.get_mut(first_len..take), back.get(..rem))
+        {
+            dst.copy_from_slice(src);
+        }
+        self.recv_buf.drain(..take);
         let new_wnd = self.advertised_window();
         // If window was 0 (or tight) and now re-opened meaningfully, advertise immediately.
         if self.state != ConnState::Closed && prev_wnd == 0 && new_wnd > 0 {
@@ -1036,6 +1043,7 @@ impl UtpConnection {
         }
 
         let effective_wnd = self.cc.cwnd_bytes().min(self.peer_wnd_size);
+        let mut cached_sack: Option<Option<SelectiveAck>> = None;
 
         while !self.send_buf.is_empty() {
             if self.unacked.len() >= MAX_UNACKED_SEGMENTS
@@ -1048,8 +1056,10 @@ impl UtpConnection {
                 break;
             }
 
-            let sack_opt = self.build_sack();
-            let sack_bytes = sack_wire_len(sack_opt.as_ref());
+            let sack_bytes = {
+                let sack_opt = cached_sack.get_or_insert_with(|| self.build_sack());
+                sack_wire_len(sack_opt.as_ref())
+            };
             let max_payload = self.plpmtud.max_utp_payload_bytes(sack_bytes);
 
             let room_usize = usize::try_from(room).unwrap_or(usize::MAX);
@@ -1081,11 +1091,18 @@ impl UtpConnection {
 
             let take = self.send_buf.len().min(seg_cap);
             let mut payload = Vec::with_capacity(take);
-            for _ in 0..take {
-                if let Some(b) = self.send_buf.pop_front() {
-                    payload.push(b);
-                }
+            let (front, back) = self.send_buf.as_slices();
+            let first_len = front.len().min(take);
+            if let Some(src) = front.get(..first_len) {
+                payload.extend_from_slice(src);
             }
+            let rem = take.saturating_sub(first_len);
+            if rem > 0
+                && let Some(src) = back.get(..rem)
+            {
+                payload.extend_from_slice(src);
+            }
+            self.send_buf.drain(..take);
 
             // Decide if this full-MSS segment should carry a non-corrupting PLPMTUD probe.
             let base_udp_len = UTP_HEADER_LEN
@@ -1116,16 +1133,36 @@ impl UtpConnection {
                 self.plpmtud.on_data_sent();
             }
 
-            self.send_wire_packet(
-                PacketType::Data,
+            let mut buf = pool.acquire();
+            let wnd = self.advertised_window();
+            self.last_sent_wnd_size = wnd;
+            self.delayed_ack_deadline_us = None;
+            self.ack_pending = false;
+            self.unacked_rx_bytes = 0;
+
+            let hdr = UtpHeader {
+                packet_type: PacketType::Data,
+                version: UTP_VERSION,
+                extension: 0,
+                connection_id: self.conn_id_send,
+                timestamp_us: self.local_ts_u32(now_us),
+                timestamp_diff_us: self.reply_micro_us,
+                wnd_size: wnd,
                 seq_nr,
-                sack_opt.as_ref(),
-                padding_ext_bytes,
-                &payload,
-                now_us,
-                pool,
-                outbound,
-            );
+                ack_nr: self.peer_ack_nr,
+            };
+            let sack_ref = cached_sack.as_ref().and_then(Option::as_ref);
+            if encode_packet_into(&hdr, sack_ref, None, padding_ext_bytes, &payload, &mut buf)
+                .is_ok()
+            {
+                outbound.push_back(OutboundDatagram {
+                    to: self.remote,
+                    payload: buf,
+                });
+                self.last_tx_us = now_us;
+            } else {
+                pool.release(buf);
+            }
 
             let plen = payload.len();
             let plen_u32 = u32::try_from(plen).unwrap_or(u32::MAX);
@@ -1155,17 +1192,35 @@ impl UtpConnection {
             let fin_seq = self.next_seq_nr;
             self.next_seq_nr = self.next_seq_nr.wrapping_add(1);
             self.local_fin_seq = Some(fin_seq);
-            let sack_opt = self.build_sack();
-            self.send_wire_packet(
-                PacketType::Fin,
-                fin_seq,
-                sack_opt.as_ref(),
-                0,
-                &[],
-                now_us,
-                pool,
-                outbound,
-            );
+            let _ = cached_sack.get_or_insert_with(|| self.build_sack());
+            let mut buf = pool.acquire();
+            let wnd = self.advertised_window();
+            self.last_sent_wnd_size = wnd;
+            self.delayed_ack_deadline_us = None;
+            self.ack_pending = false;
+            self.unacked_rx_bytes = 0;
+
+            let hdr = UtpHeader {
+                packet_type: PacketType::Fin,
+                version: UTP_VERSION,
+                extension: 0,
+                connection_id: self.conn_id_send,
+                timestamp_us: self.local_ts_u32(now_us),
+                timestamp_diff_us: self.reply_micro_us,
+                wnd_size: wnd,
+                seq_nr: fin_seq,
+                ack_nr: self.peer_ack_nr,
+            };
+            let sack_ref = cached_sack.as_ref().and_then(Option::as_ref);
+            if encode_packet_into(&hdr, sack_ref, None, 0, &[], &mut buf).is_ok() {
+                outbound.push_back(OutboundDatagram {
+                    to: self.remote,
+                    payload: buf,
+                });
+                self.last_tx_us = now_us;
+            } else {
+                pool.release(buf);
+            }
             self.unacked.push_back(UnackedSegment {
                 seq_nr: fin_seq,
                 kind: SegmentKind::Fin,
@@ -1611,8 +1666,8 @@ impl UtpConnection {
         Some(sack)
     }
 
-    /// Returns `true` if `pkt_seq` matches this connection's `peer_ack_nr` ordering safely
-    /// (used for `ST_RESET` / `CloseReason` validation if needed).
+    /// Returns `true` if `hdr_conn_id` matches either `conn_id_recv` or `conn_id_send`
+    /// for this connection (used to validate incoming `ST_RESET` packets).
     #[must_use]
     pub fn is_valid_reset_conn_id(&self, hdr_conn_id: u16) -> bool {
         hdr_conn_id == self.conn_id_recv || hdr_conn_id == self.conn_id_send
@@ -1813,5 +1868,66 @@ mod tests {
         }
         assert!(conn.send_buf.is_empty());
         assert!(conn.unacked.is_empty());
+    }
+
+    #[test]
+    fn flush_tx_and_recv_handle_wrapped_vecdeque_with_hoisted_sack() {
+        let mut conn = make_established_conn();
+        let mut pool = BufferPool::default();
+        let mut out = VecDeque::new();
+        let mut events = Vec::new();
+
+        // Populate `ooo` so `build_sack()` returns `Some(...)` across a multi-packet flush.
+        let ooo_pkt = UtpPacket {
+            header: UtpHeader {
+                packet_type: PacketType::Data,
+                version: UTP_VERSION,
+                extension: 0,
+                connection_id: 100,
+                timestamp_us: 3_000,
+                timestamp_diff_us: 0,
+                wnd_size: 65_536,
+                seq_nr: 21, // peer_ack_nr is 19 -> seq 21 is OOO (+2)
+                ack_nr: 10,
+            },
+            sack: None,
+            close_reason: None,
+            ext_count: 0,
+            payload: b"ooo",
+        };
+        conn.on_packet(&ooo_pkt, 3_000, &mut pool, &mut out, &mut events);
+        out.clear();
+        assert!(conn.build_sack().is_some());
+
+        // Force `send_buf` ring wraparound so `as_slices()` has two non-empty slices.
+        conn.send_buf = VecDeque::with_capacity(8);
+        conn.send_buf.extend([1_u8, 2, 3, 4, 5, 6]);
+        let _ = conn.send_buf.drain(..4);
+        conn.send_buf.extend([7_u8, 8, 9, 10, 11, 12]);
+        let (f, b) = conn.send_buf.as_slices();
+        assert!(!f.is_empty() && !b.is_empty());
+
+        conn.flush_tx(4_000, &mut pool, &mut out);
+        assert!(conn.send_buf.is_empty());
+        let dgram = out.pop_front().unwrap_or_else(|| panic!("expected dgram"));
+        let dec = UtpPacket::decode(&dgram.payload).unwrap_or_else(|e| panic!("decode: {e:?}"));
+        assert_eq!(dec.payload, &[5_u8, 6, 7, 8, 9, 10, 11, 12]);
+        assert!(dec.sack.is_some());
+
+        // Force `recv_buf` ring wraparound and verify `recv()` copies across both slices cleanly.
+        conn.recv_buf = VecDeque::with_capacity(8);
+        conn.recv_buf.extend([10_u8, 20, 30, 40, 50, 60]);
+        let _ = conn.recv_buf.drain(..4);
+        conn.recv_buf.extend([70_u8, 80, 90, 100]);
+        let (rf, rb) = conn.recv_buf.as_slices();
+        assert!(!rf.is_empty() && !rb.is_empty());
+
+        let mut dst = [0_u8; 6];
+        let n = conn
+            .recv(&mut dst, 5_000, &mut pool, &mut out)
+            .unwrap_or_else(|e| panic!("recv: {e:?}"));
+        assert_eq!(n, 6);
+        assert_eq!(dst, [50_u8, 60, 70, 80, 90, 100]);
+        assert!(conn.recv_buf.is_empty());
     }
 }

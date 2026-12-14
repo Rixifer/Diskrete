@@ -106,9 +106,7 @@ export const SwarmTelemetryCard: React.FC<SwarmTelemetryCardProps> = ({
     if (!hasSeededLiveRef.current && (dl > 0 || ul > 0)) {
       hasSeededLiveRef.current = true;
       setHistory(Array.from({ length: HISTORY_LENGTH }, () => ({ dl, ul })));
-      return;
     }
-    setHistory((prev) => [...prev.slice(1), { dl, ul }]);
   }, [downloadBps, uploadBps]);
 
   useEffect(() => {

@@ -1446,3 +1446,583 @@ async fn cli_import_dry_run_and_live_migration_survive_daemon_restart() {
         assert!(report.within_3s_budget);
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vpn_nat_pmp_cli_flags_and_initial_local_client_ip_wiring() {
+    let parsed = bt_app::parse_daemon_args_from([
+        "--compartment-mode",
+        "vpn_interface",
+        "--vpn-interface",
+        "wg0",
+        "--vpn-nat-pmp",
+        "--vpn-nat-pmp-gateway",
+        "10.64.0.1",
+    ])
+    .unwrap_or_else(|e| panic!("parse_daemon_args_from with vpn-nat-pmp failed: {e}"));
+    assert!(parsed.vpn_nat_pmp_enabled);
+    assert_eq!(
+        parsed.vpn_nat_pmp_gateway,
+        Some(IpAddr::V4(Ipv4Addr::new(10, 64, 0, 1)))
+    );
+    assert!(bt_app::parse_daemon_args_from(["--vpn-nat-pmp-gateway", "invalid-ip"]).is_err());
+
+    let tmp = TempAppDir::new("vpn_nat_pmp_init");
+    let data_dir = tmp.0.join("data");
+    let save_root = tmp.0.join("downloads");
+    let _ = std::fs::create_dir_all(&data_dir);
+    let _ = std::fs::create_dir_all(&save_root);
+    let ipc_ep = tmp.ipc_endpoint("vpn_nat_pmp_init");
+
+    let clock = Arc::new(SimClock::new());
+    let harness = SimNetHarness::new(0xB7C7_0123);
+    let vpn_ip = IpAddr::V4(Ipv4Addr::new(10, 2, 0, 17));
+    harness.add_interface("wg0", vec![vpn_ip]);
+    let policy = CompartmentPolicy::VpnInterface {
+        if_name: "wg0".to_owned(),
+        address_family: bt_net::AddressFamilyPolicy::Ipv4Only,
+        strict_kill_switch: true,
+        suppress_v6_if_v4_only: true,
+        dns_policy: DnsPolicy::InterfaceDnsOnly,
+    };
+    let transport: Arc<dyn NetTransport> =
+        Arc::new(harness.transport(policy.clone(), "wg0", empty_tls()));
+
+    let disk_engine = Arc::new(BtDiskEngine::with_backend(
+        DiskConfig {
+            probe_io_uring: false,
+            io_threads: 1,
+            hash_threads: 1,
+            ..DiskConfig::default()
+        },
+        Arc::new(SimStorageBackend::new(SimDisk::new(
+            SimDiskConfig::default(),
+            406,
+        ))),
+        Arc::clone(&clock) as Arc<dyn Clock>,
+    ));
+    let state: Arc<dyn StateStore> = Arc::new(
+        SqliteStateStore::open(StateStoreConfig::new(data_dir.join("state.db")))
+            .unwrap_or_else(|e| panic!("sqlite state open failed: {e}")),
+    );
+
+    let cfg = DaemonConfig {
+        data_dir,
+        approved_save_roots: vec![save_root],
+        local_ipc: Some(ipc_ep.clone()),
+        compartment_policy: policy,
+        vpn_nat_pmp_enabled: true,
+        vpn_nat_pmp_gateway: None,
+        enable_tcp_listener: false,
+        enable_utp: false,
+        enable_dht: false,
+        snapshot_tick_ms: 50,
+        ..DaemonConfig::default()
+    };
+
+    let daemon = DaemonInstance::start_with_backends(
+        cfg,
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        transport,
+        disk_engine as Arc<dyn SwarmDisk>,
+        state,
+        None,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("vpn daemon start failed: {e}"));
+
+    let client = ControlClient::for_local_ipc(ipc_ep);
+    let status = client
+        .status()
+        .await
+        .unwrap_or_else(|e| panic!("status failed: {e}"));
+    assert_eq!(status.compartment_policy, "vpn_interface");
+    assert!(status.compartment_ready);
+
+    let report = daemon.shutdown().await;
+    assert!(report.within_3s_budget);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_startup_restores_persisted_automation_configs() {
+    let tmp = TempAppDir::new("m5_restore");
+    let data_dir = tmp.0.join("data");
+    let save_root = tmp.0.join("downloads");
+    let cat_dir = save_root.join("linux-isos");
+    let watch_dir = tmp.0.join("watch");
+    let _ = std::fs::create_dir_all(&data_dir);
+    let _ = std::fs::create_dir_all(&cat_dir);
+    let _ = std::fs::create_dir_all(&watch_dir);
+    let ipc_ep = tmp.ipc_endpoint("m5_restore");
+
+    let clock = Arc::new(SimClock::new());
+    let harness = SimNetHarness::new(0xB7C7_5501);
+    let lan_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 55, 10));
+    harness.add_interface("lan0", vec![lan_ip]);
+    let transport: Arc<dyn NetTransport> = Arc::new(harness.transport(
+        CompartmentPolicy::Clearnet {
+            dns_policy: DnsPolicy::InterfaceDnsOnly,
+        },
+        "lan0",
+        empty_tls(),
+    ));
+
+    let mut sim_disk = SimDisk::new(SimDiskConfig::default(), 5502);
+    sim_disk.set_mounted(&save_root.to_string_lossy(), true);
+    let disk_engine = Arc::new(BtDiskEngine::with_backend(
+        DiskConfig {
+            probe_io_uring: false,
+            io_threads: 1,
+            hash_threads: 1,
+            ..DiskConfig::default()
+        },
+        Arc::new(SimStorageBackend::new(sim_disk)),
+        Arc::clone(&clock) as Arc<dyn Clock>,
+    ));
+    let state = Arc::new(
+        SqliteStateStore::open(StateStoreConfig::new(data_dir.join("state.db")))
+            .unwrap_or_else(|e| panic!("sqlite open: {e}")),
+    );
+
+    let cfg = DaemonConfig {
+        data_dir: data_dir.clone(),
+        approved_save_roots: vec![save_root.clone()],
+        local_ipc: Some(ipc_ep.clone()),
+        enable_tcp_listener: false,
+        enable_utp: false,
+        enable_dht: false,
+        snapshot_tick_ms: 50,
+        ..DaemonConfig::default()
+    };
+
+    // Start daemon1, persist all 5 automation configs via HTTP API, then shut down.
+    let daemon1 = DaemonInstance::start_with_backends(
+        cfg.clone(),
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        Arc::clone(&transport),
+        Arc::clone(&disk_engine) as Arc<dyn SwarmDisk>,
+        Arc::clone(&state) as Arc<dyn StateStore>,
+        None,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("daemon1 start: {e}"));
+
+    let client = ControlClient::for_local_ipc(ipc_ep.clone());
+    let cat_body = serde_json::json!({
+        "categories": [{
+            "name": "linux-isos",
+            "save_path": cat_dir.to_string_lossy().into_owned(),
+        }]
+    });
+    let r = client
+        .request_json("PUT", "/api/v1/automation/categories", &cat_body)
+        .await
+        .unwrap_or_else(|e| panic!("put categories: {e}"));
+    assert_eq!(r.status, 200);
+
+    let watch_body = serde_json::json!({
+        "rules": [{
+            "dir": watch_dir,
+            "default_save_path": save_root.to_string_lossy().into_owned(),
+            "category": "linux-isos",
+        }]
+    });
+    let r = client
+        .request_json("PUT", "/api/v1/automation/watch-folders", &watch_body)
+        .await
+        .unwrap_or_else(|e| panic!("put watch-folders: {e}"));
+    assert_eq!(r.status, 200);
+
+    let rss_body = serde_json::json!({
+        "feeds": [{
+            "url": "https://feeds.example.org/isos.xml",
+            "name": "iso-feed",
+        }],
+        "rules": [{
+            "id": "rule-ubuntu",
+            "name": "ubuntu-rule",
+            "must_contain": "ubuntu",
+            "save_path": save_root.to_string_lossy().into_owned(),
+        }]
+    });
+    let r = client
+        .request_json("PUT", "/api/v1/automation/rss", &rss_body)
+        .await
+        .unwrap_or_else(|e| panic!("put rss: {e}"));
+    assert_eq!(r.status, 200);
+
+    let hooks_body = serde_json::json!({
+        "hooks": [{
+            "event": "torrent_completed",
+            "program": "/usr/bin/true",
+            "args": ["{name}"],
+        }]
+    });
+    let r = client
+        .request_json("PUT", "/api/v1/automation/hooks", &hooks_body)
+        .await
+        .unwrap_or_else(|e| panic!("put hooks: {e}"));
+    assert_eq!(r.status, 200);
+
+    let webhooks_body = serde_json::json!({
+        "webhooks": [{
+            "name": "homelab-notify",
+            "template": "generic_json",
+            "url": "https://notify.example.org/hook",
+            "route": "compartment",
+            "events": ["torrent_completed"],
+        }]
+    });
+    let r = client
+        .request_json("PUT", "/api/v1/automation/webhooks", &webhooks_body)
+        .await
+        .unwrap_or_else(|e| panic!("put webhooks: {e}"));
+    assert_eq!(r.status, 200);
+
+    let _ = daemon1.shutdown().await;
+
+    // Restart daemon2 on the same SQLite store and verify all 5 configs restored.
+    let daemon2 = DaemonInstance::start_with_backends(
+        cfg,
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        transport,
+        disk_engine as Arc<dyn SwarmDisk>,
+        state as Arc<dyn StateStore>,
+        None,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("daemon2 start: {e}"));
+
+    let client2 = ControlClient::for_local_ipc(ipc_ep);
+    let got_cats: serde_json::Value = client2
+        .raw_request("GET", "/api/v1/automation/categories", &[], None)
+        .await
+        .unwrap_or_else(|e| panic!("get categories: {e}"))
+        .json()
+        .unwrap_or_else(|e| panic!("json categories: {e}"));
+    assert_eq!(
+        got_cats
+            .get("categories")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(|c| c.get("name"))
+            .and_then(serde_json::Value::as_str),
+        Some("linux-isos"),
+        "categories not restored: {got_cats}"
+    );
+
+    let got_watch: serde_json::Value = client2
+        .raw_request("GET", "/api/v1/automation/watch-folders", &[], None)
+        .await
+        .unwrap_or_else(|e| panic!("get watch: {e}"))
+        .json()
+        .unwrap_or_else(|e| panic!("json watch: {e}"));
+    assert_eq!(
+        got_watch
+            .get("rules")
+            .and_then(serde_json::Value::as_array)
+            .map(Vec::len),
+        Some(1),
+        "watch rules not restored: {got_watch}"
+    );
+
+    let got_rss: serde_json::Value = client2
+        .raw_request("GET", "/api/v1/automation/rss", &[], None)
+        .await
+        .unwrap_or_else(|e| panic!("get rss: {e}"))
+        .json()
+        .unwrap_or_else(|e| panic!("json rss: {e}"));
+    assert_eq!(
+        got_rss
+            .get("feeds")
+            .and_then(serde_json::Value::as_array)
+            .map(Vec::len),
+        Some(1),
+        "rss feeds not restored: {got_rss}"
+    );
+    assert_eq!(
+        got_rss
+            .get("rules")
+            .and_then(serde_json::Value::as_array)
+            .map(Vec::len),
+        Some(1),
+        "rss rules not restored: {got_rss}"
+    );
+
+    let got_hooks: serde_json::Value = client2
+        .raw_request("GET", "/api/v1/automation/hooks", &[], None)
+        .await
+        .unwrap_or_else(|e| panic!("get hooks: {e}"))
+        .json()
+        .unwrap_or_else(|e| panic!("json hooks: {e}"));
+    assert_eq!(
+        got_hooks
+            .get("hooks")
+            .and_then(serde_json::Value::as_array)
+            .map(Vec::len),
+        Some(1),
+        "hooks not restored: {got_hooks}"
+    );
+
+    let got_webhooks: serde_json::Value = client2
+        .raw_request("GET", "/api/v1/automation/webhooks", &[], None)
+        .await
+        .unwrap_or_else(|e| panic!("get webhooks: {e}"))
+        .json()
+        .unwrap_or_else(|e| panic!("json webhooks: {e}"));
+    assert_eq!(
+        got_webhooks
+            .get("webhooks")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(|w| w.get("name"))
+            .and_then(serde_json::Value::as_str),
+        Some("homelab-notify"),
+        "webhooks not restored: {got_webhooks}"
+    );
+
+    let _ = daemon2.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_lifecycle_loop_enforces_share_limits_when_lifecycle_disabled() {
+    let tmp = TempAppDir::new("m26_queue");
+    let data_dir = tmp.0.join("data");
+    let save_root = tmp.0.join("downloads");
+    let _ = std::fs::create_dir_all(&data_dir);
+    let _ = std::fs::create_dir_all(&save_root);
+    let ipc_ep = tmp.ipc_endpoint("m26_queue");
+
+    let payload = vec![0x5A_u8; 32 * 1024];
+    std::fs::write(save_root.join("seed_m26.bin"), &payload)
+        .unwrap_or_else(|e| panic!("write seed_m26.bin: {e}"));
+    let mut pieces = Vec::new();
+    for ch in payload.chunks(16 * 1024) {
+        pieces.extend_from_slice(&Sha1::digest(ch));
+    }
+    let info = BencodeValue::Dict(BTreeMap::from([
+        (b"length".to_vec(), BencodeValue::Int(32_768)),
+        (
+            b"name".to_vec(),
+            BencodeValue::Bytes(b"seed_m26.bin".to_vec()),
+        ),
+        (b"piece length".to_vec(), BencodeValue::Int(16_384)),
+        (b"pieces".to_vec(), BencodeValue::Bytes(pieces)),
+    ]));
+    let raw_torrent = bt_bencode::encode_value(&BencodeValue::Dict(BTreeMap::from([(
+        b"info".to_vec(),
+        info,
+    )])));
+    let meta =
+        bt_metainfo::parse_torrent(&raw_torrent).unwrap_or_else(|e| panic!("parse_torrent: {e}"));
+
+    let clock = Arc::new(SimClock::new());
+    let harness = SimNetHarness::new(0xB7C7_2601);
+    let lan_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 26, 10));
+    harness.add_interface("lan0", vec![lan_ip]);
+    let transport: Arc<dyn NetTransport> = Arc::new(harness.transport(
+        CompartmentPolicy::Clearnet {
+            dns_policy: DnsPolicy::InterfaceDnsOnly,
+        },
+        "lan0",
+        empty_tls(),
+    ));
+
+    let os_backend: Arc<dyn bt_disk::StorageBackend> = Arc::new(bt_disk::OsStorageBackend::new(
+        64,
+        bt_disk::OsCacheMode::Auto,
+        false,
+    ));
+    let disk_engine = Arc::new(BtDiskEngine::with_backend(
+        DiskConfig {
+            probe_io_uring: false,
+            io_threads: 1,
+            hash_threads: 1,
+            ..DiskConfig::default()
+        },
+        os_backend,
+        Arc::clone(&clock) as Arc<dyn Clock>,
+    ));
+    let state: Arc<dyn StateStore> = Arc::new(
+        SqliteStateStore::open(StateStoreConfig::new(data_dir.join("state.db")))
+            .unwrap_or_else(|e| panic!("sqlite open: {e}")),
+    );
+
+    let mut cfg = DaemonConfig {
+        data_dir,
+        approved_save_roots: vec![save_root.clone()],
+        local_ipc: Some(ipc_ep),
+        enable_tcp_listener: false,
+        enable_utp: false,
+        enable_dht: false,
+        snapshot_tick_ms: 50,
+        ..DaemonConfig::default()
+    };
+    cfg.lifecycle.enabled = false;
+
+    let daemon = DaemonInstance::start_with_backends(
+        cfg,
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        transport,
+        disk_engine as Arc<dyn SwarmDisk>,
+        state,
+        None,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("daemon start: {e}"));
+
+    let mut swarm_cfg = daemon.session().default_swarm_config();
+    swarm_cfg.initial_paused = false;
+    let tid = bt_metainfo::TorrentId(26001);
+    daemon
+        .session()
+        .add_torrent(
+            tid,
+            save_root.to_string_lossy().into_owned(),
+            meta,
+            Vec::new(),
+            Some(swarm_cfg),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("add_torrent: {e}"));
+    daemon
+        .session()
+        .recheck_torrent(tid)
+        .await
+        .unwrap_or_else(|e| panic!("recheck: {e}"));
+
+    let mut finished = false;
+    for _ in 0..80 {
+        if let Some(snap) = daemon.session().torrent_status(tid).await
+            && snap.is_finished
+            && !snap.paused
+        {
+            finished = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(
+        finished,
+        "seed torrent did not reach finished seeding state"
+    );
+
+    daemon
+        .session()
+        .set_share_limit(
+            tid,
+            Some(bt_core::ShareLimitPolicy {
+                max_seeding_time_ms: Some(0),
+                action: bt_core::ShareLimitAction::Pause,
+                ..bt_core::ShareLimitPolicy::default()
+            }),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("set_share_limit: {e}"));
+
+    // Wait up to 7s for the live 5s `lifecycle_join` ticker to fire and pause the torrent even
+    // though `lifecycle.enabled == false`.
+    let mut paused_by_queue = false;
+    for _ in 0..70 {
+        if let Some(snap) = daemon.session().torrent_status(tid).await
+            && snap.paused
+        {
+            paused_by_queue = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(
+        paused_by_queue,
+        "live lifecycle_join loop must enforce queue & share limits even when lifecycle.enabled == false"
+    );
+
+    let _ = daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h11_h19_respawn_with_prefer_persisted_network_respects_persisted_nat_pmp_override() {
+    let tmp = TempAppDir::new("h11_h19_nat_pmp_respawn");
+    let data_dir = tmp.0.join("data");
+    let save_root = tmp.0.join("downloads");
+    let _ = std::fs::create_dir_all(&data_dir);
+    let _ = std::fs::create_dir_all(&save_root);
+    let pass_file = tmp.0.join("vault.pass");
+    std::fs::write(&pass_file, b"gate2-h11-h19-passphrase\n")
+        .unwrap_or_else(|e| panic!("write passphrase: {e}"));
+    let ipc_ep = tmp.ipc_endpoint("h11_h19_nat_pmp_respawn");
+
+    let initial_cfg = DaemonConfig {
+        data_dir: data_dir.clone(),
+        approved_save_roots: vec![save_root.clone()],
+        local_ipc: Some(ipc_ep.clone()),
+        compartment_policy: CompartmentPolicy::VpnInterface {
+            if_name: "wg0".to_owned(),
+            address_family: bt_net::AddressFamilyPolicy::Ipv4Only,
+            strict_kill_switch: true,
+            suppress_v6_if_v4_only: true,
+            dns_policy: DnsPolicy::InterfaceDnsOnly,
+        },
+        vpn_nat_pmp_enabled: true,
+        vpn_nat_pmp_gateway: Some(IpAddr::V4(Ipv4Addr::new(10, 2, 0, 1))),
+        enable_tcp_listener: false,
+        enable_utp: false,
+        enable_dht: false,
+        no_engine_sandbox: true,
+        snapshot_tick_ms: 50,
+        vault_passphrase_file: Some(pass_file.clone()),
+        ..DaemonConfig::default()
+    };
+
+    let daemon = DaemonInstance::start_live(initial_cfg.clone())
+        .await
+        .unwrap_or_else(|e| panic!("initial start_live failed: {e}"));
+    assert!(
+        daemon.session().is_vpn_nat_pmp_enabled(),
+        "initial start_live with --vpn-nat-pmp must enable vpn_nat_pmp on session"
+    );
+
+    let client = ControlClient::for_local_ipc(ipc_ep.clone());
+    let put_resp = client
+        .raw_request(
+            "PUT",
+            "/api/v1/admin/network",
+            &[],
+            Some(br#"{"vpn_nat_pmp_enabled":false,"vpn_nat_pmp_gateway":""}"#),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("PUT /api/v1/admin/network failed: {e}"));
+    assert_eq!(
+        put_resp.status,
+        200,
+        "body: {:?}",
+        String::from_utf8_lossy(&put_resp.body)
+    );
+    let put_json: serde_json::Value =
+        serde_json::from_slice(&put_resp.body).unwrap_or_else(|e| panic!("decode put_resp: {e}"));
+    assert_eq!(
+        put_json.get("respawn_required").and_then(|v| v.as_bool()),
+        Some(true),
+        "disabling vpn_nat_pmp must request respawn: {put_json}"
+    );
+
+    let report = daemon.shutdown().await;
+    assert!(report.within_3s_budget);
+
+    // Simulate supervisor respawn: `mark_respawn_prefer_persisted` sets
+    // `prefer_persisted_network = true` while retaining base CLI flags (`--vpn-nat-pmp`,
+    // `--vpn-nat-pmp-gateway 10.2.0.1`).
+    let mut respawn_cfg = initial_cfg;
+    respawn_cfg.prefer_persisted_network = true;
+    respawn_cfg.local_ipc = Some(tmp.ipc_endpoint("h11_h19_nat_pmp_respawn2"));
+
+    let daemon2 = DaemonInstance::start_live(respawn_cfg)
+        .await
+        .unwrap_or_else(|e| panic!("respawn start_live failed: {e}"));
+    assert!(
+        !daemon2.session().is_vpn_nat_pmp_enabled(),
+        "respawn with --prefer-persisted-network must honor persisted vpn_nat_pmp_enabled=false instead of stale CLI --vpn-nat-pmp"
+    );
+
+    let report2 = daemon2.shutdown().await;
+    assert!(report2.within_3s_budget);
+}

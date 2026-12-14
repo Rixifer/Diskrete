@@ -101,6 +101,7 @@ impl SocketProbe {
 struct Probes {
     listen_attempts: AtomicU64,
     bind_attempts: AtomicU64,
+    dns_resolves: AtomicU64,
     listeners: Mutex<Vec<Arc<SocketProbe>>>,
     udp: Mutex<Vec<Arc<SocketProbe>>>,
 }
@@ -138,6 +139,23 @@ impl Probes {
 struct CountingTransport {
     inner: Arc<NetworkCompartment>,
     probes: Arc<Probes>,
+    counting_dns: CountingDns,
+}
+
+struct CountingDns {
+    inner: Arc<NetworkCompartment>,
+    probes: Arc<Probes>,
+}
+
+impl DnsResolver for CountingDns {
+    fn resolve<'a>(
+        &'a self,
+        host: &'a str,
+        family: AddressFamilyPolicy,
+    ) -> BoxFuture<'a, Result<Vec<std::net::IpAddr>, bt_net::DnsError>> {
+        self.probes.dns_resolves.fetch_add(1, Ordering::AcqRel);
+        self.inner.dns().resolve(host, family)
+    }
 }
 
 impl NetTransport for CountingTransport {
@@ -183,7 +201,7 @@ impl NetTransport for CountingTransport {
     }
 
     fn dns(&self) -> &dyn DnsResolver {
-        self.inner.dns()
+        &self.counting_dns
     }
 
     fn clear_dns_pool(&self) {
@@ -298,9 +316,14 @@ impl Rig {
         let if_name = loopback.name.clone();
         let provider = Arc::new(MockInterfaceProvider::new(vec![loopback]));
         let probes = Arc::new(Probes::default());
+        let inner = loopback_compartment(&provider, &if_name);
         let transport: Arc<dyn NetTransport> = Arc::new(CountingTransport {
-            inner: loopback_compartment(&provider, &if_name),
+            inner: Arc::clone(&inner),
             probes: Arc::clone(&probes),
+            counting_dns: CountingDns {
+                inner,
+                probes: Arc::clone(&probes),
+            },
         });
         let client = loopback_compartment(&provider, &if_name);
 
@@ -665,5 +688,36 @@ async fn route_change_reopens_the_sockets_and_status_stays_truthful_meanwhile() 
         ));
     }
 
+    finish(&rig, &findings).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dht_reopen_bootstraps_empty_table_when_recovered() {
+    let rig = Rig::start().await;
+    let mut findings = Vec::new();
+    let dns_before = rig.probes.dns_resolves.load(Ordering::Acquire);
+
+    rig.provider.set_interface_up(&rig.if_name, false);
+    rig.wait_for_teardown_seen(&mut findings).await;
+    tokio::time::sleep(LINK_DOWN_HOLD).await;
+    rig.provider.set_interface_up(&rig.if_name, true);
+
+    let (recovered, _) = rig.watch_recovery().await;
+    assert!(recovered, "sockets must recover after link_up");
+
+    // Wait briefly for the async `pending_bootstrap` future spawned on socket re-open to issue
+    // at least one DNS resolution against the bootstrap routers when routing_table_len() == 0.
+    let mut resolved = false;
+    for _ in 0..40 {
+        if rig.probes.dns_resolves.load(Ordering::Acquire) > dns_before {
+            resolved = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        resolved,
+        "DHT socket re-open with empty routing table must trigger bootstrap DNS resolution"
+    );
     finish(&rig, &findings).await;
 }

@@ -106,6 +106,17 @@ impl StrictTlsConfig {
         })
     }
 
+    /// Returns a clone of this TLS configuration with ALPN set to `"dot"` (RFC 7858)
+    /// for DNS-over-TLS connections.
+    #[must_use]
+    pub fn for_dot(&self) -> Self {
+        let mut cfg = (*self.client_config).clone();
+        cfg.alpn_protocols = vec![b"dot".to_vec()];
+        Self {
+            client_config: Arc::new(cfg),
+        }
+    }
+
     /// Returns the underlying `rustls::ClientConfig`.
     #[must_use]
     pub fn client_config(&self) -> &Arc<ClientConfig> {
@@ -843,6 +854,14 @@ impl RustlsServerStream {
             TlsRoleConn::Client(conn) => conn.handshake_kind(),
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn alpn_protocol(&self) -> Option<&[u8]> {
+        match &self.tls.conn {
+            TlsRoleConn::Server(conn) => conn.alpn_protocol(),
+            TlsRoleConn::Client(conn) => conn.alpn_protocol(),
+        }
+    }
 }
 
 impl TransportStream for RustlsServerStream {
@@ -1389,5 +1408,32 @@ mod tests {
         let (k1_pin, k2_pin) = run_two_sequential_tls_conns(srv_cfg, &strict_pinned).await;
         assert_eq!(k1_pin, Some(rustls::HandshakeKind::Full));
         assert_eq!(k2_pin, Some(rustls::HandshakeKind::Full));
+    }
+
+    #[test]
+    fn strict_tls_for_dot_sets_dot_alpn_without_mutating_http_config() {
+        let http_tls = StrictTlsConfig::with_custom_roots(std::iter::empty())
+            .unwrap_or_else(|e| panic!("tls init: {e}"));
+        assert_eq!(
+            http_tls.client_config().alpn_protocols,
+            vec![b"http/1.1".to_vec()]
+        );
+
+        let dot_tls = http_tls.for_dot();
+        assert_eq!(
+            dot_tls.client_config().alpn_protocols,
+            vec![b"dot".to_vec()]
+        );
+        assert_eq!(
+            http_tls.client_config().alpn_protocols,
+            vec![b"http/1.1".to_vec()]
+        );
+
+        let pinned = StrictTlsConfig::with_pinned_spki_sha256([0xAB_u8; 32])
+            .unwrap_or_else(|e| panic!("pinned init: {e}"));
+        assert_eq!(
+            pinned.for_dot().client_config().alpn_protocols,
+            vec![b"dot".to_vec()]
+        );
     }
 }

@@ -957,31 +957,54 @@ pub async fn download_verified_release_artifact(
     let final_path = version_dir.join(&artifact.filename);
     let part_path = version_dir.join(format!("{}.part", artifact.filename));
 
-    if let Ok(meta) = std::fs::symlink_metadata(&final_path) {
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(ReleaseCheckError::Io(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!(
-                    "refusing symlink or non-regular update file '{}'",
-                    final_path.display()
-                ),
-            )));
-        }
-        if verify_artifact_file(manifest, &final_path, Some(&artifact.filename)).is_ok() {
-            bt_sys::fs::restrict_owner_only_file_0600(&final_path)?;
-            return Ok(UpdateDownloadReport {
-                version: manifest.version.clone(),
-                tag: manifest.tag.clone(),
-                target: artifact.target.clone(),
-                filename: artifact.filename.clone(),
-                sha256: artifact.sha256.to_ascii_lowercase(),
-                size_bytes: artifact.size_bytes,
-                downloaded_path: final_path.to_string_lossy().into_owned(),
-                verified: true,
-                already_downloaded: true,
-            });
-        }
-        std::fs::remove_file(&final_path)?;
+    let existing_report = {
+        let final_path_chk = final_path.clone();
+        let manifest_chk = manifest.clone();
+        let artifact_chk = artifact.clone();
+        tokio::task::spawn_blocking(
+            move || -> Result<Option<UpdateDownloadReport>, ReleaseCheckError> {
+                if let Ok(meta) = std::fs::symlink_metadata(&final_path_chk) {
+                    if meta.file_type().is_symlink() || !meta.is_file() {
+                        return Err(ReleaseCheckError::Io(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            format!(
+                                "refusing symlink or non-regular update file '{}'",
+                                final_path_chk.display()
+                            ),
+                        )));
+                    }
+                    if verify_artifact_file(
+                        &manifest_chk,
+                        &final_path_chk,
+                        Some(&artifact_chk.filename),
+                    )
+                    .is_ok()
+                    {
+                        bt_sys::fs::restrict_owner_only_file_0600(&final_path_chk)?;
+                        return Ok(Some(UpdateDownloadReport {
+                            version: manifest_chk.version,
+                            tag: manifest_chk.tag,
+                            target: artifact_chk.target,
+                            filename: artifact_chk.filename,
+                            sha256: artifact_chk.sha256.to_ascii_lowercase(),
+                            size_bytes: artifact_chk.size_bytes,
+                            downloaded_path: final_path_chk.to_string_lossy().into_owned(),
+                            verified: true,
+                            already_downloaded: true,
+                        }));
+                    }
+                    std::fs::remove_file(&final_path_chk)?;
+                }
+                Ok(None)
+            },
+        )
+        .await
+        .map_err(|e| {
+            ReleaseCheckError::Io(std::io::Error::other(format!("verify task join: {e}")))
+        })??
+    };
+    if let Some(report) = existing_report {
+        return Ok(report);
     }
 
     let strict_policy = TrackerUrlPolicy {
@@ -1514,12 +1537,18 @@ impl ReleaseUpdater {
                 .join("updates")
                 .join(&report.version)
                 .join(&rec.filename);
-            let is_regular = std::fs::symlink_metadata(&candidate_path)
-                .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file());
-            if is_regular
-                && verify_artifact_file(&report.manifest, &candidate_path, Some(&rec.filename))
-                    .is_ok()
-            {
+            let manifest_chk = report.manifest.clone();
+            let filename_chk = rec.filename.clone();
+            let path_chk = candidate_path.clone();
+            let verified = tokio::task::spawn_blocking(move || {
+                let is_regular = std::fs::symlink_metadata(&path_chk)
+                    .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file());
+                is_regular
+                    && verify_artifact_file(&manifest_chk, &path_chk, Some(&filename_chk)).is_ok()
+            })
+            .await
+            .unwrap_or(false);
+            if verified {
                 Some(UpdateDownloadReport {
                     version: report.version.clone(),
                     tag: report.tag.clone(),
@@ -1555,21 +1584,37 @@ impl ReleaseUpdater {
                 .collect(),
         };
 
+        let existing_downloaded = self
+            .mutable
+            .read()
+            .ok()
+            .and_then(|m| m.downloaded.clone())
+            .filter(|d| d.version == report.version);
+        let existing_downloaded_valid = if let Some(ref d) = existing_downloaded {
+            let manifest_chk = report.manifest.clone();
+            let path_chk = PathBuf::from(&d.downloaded_path);
+            let filename_chk = d.filename.clone();
+            tokio::task::spawn_blocking(move || {
+                std::fs::symlink_metadata(&path_chk)
+                    .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file())
+                    && verify_artifact_file(&manifest_chk, &path_chk, Some(&filename_chk)).is_ok()
+            })
+            .await
+            .unwrap_or(false)
+        } else {
+            false
+        };
+
         if let Ok(mut m) = self.mutable.write() {
             m.min_seq = next_min_seq;
             m.last_checked_unix_secs = Some(now);
             m.last_error = None;
-            let keep_existing = m.downloaded.as_ref().is_some_and(|d| {
-                d.version == report.version
-                    && std::fs::symlink_metadata(&d.downloaded_path)
-                        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file())
-                    && verify_artifact_file(
-                        &report.manifest,
-                        Path::new(&d.downloaded_path),
-                        Some(&d.filename),
-                    )
-                    .is_ok()
-            });
+            let keep_existing = existing_downloaded_valid
+                && m.downloaded.as_ref().is_some_and(|cur| {
+                    existing_downloaded.as_ref().is_some_and(|prev| {
+                        cur.downloaded_path == prev.downloaded_path && cur.version == prev.version
+                    })
+                });
             if !keep_existing {
                 m.downloaded = prestaged_download;
             }

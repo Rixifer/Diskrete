@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
 use bt_net::dns::{
@@ -30,18 +31,19 @@ use libfuzzer_sys::fuzz_target;
 
 type FuzzBoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-struct MemStream<'a> {
-    data: &'a [u8],
+/// Owns its bytes because `TransportStream` implementors must be `'static`.
+struct MemStream {
+    data: Arc<[u8]>,
     pos: usize,
 }
 
-impl<'a> MemStream<'a> {
-    const fn new(data: &'a [u8]) -> Self {
+impl MemStream {
+    const fn new(data: Arc<[u8]>) -> Self {
         Self { data, pos: 0 }
     }
 }
 
-impl TransportStream for MemStream<'_> {
+impl TransportStream for MemStream {
     fn read<'a>(&'a mut self, buf: &'a mut [u8]) -> FuzzBoxFuture<'a, Result<usize, NetError>> {
         let rem = self.data.len().saturating_sub(self.pos);
         let take = rem.min(buf.len());
@@ -103,8 +105,9 @@ fuzz_target!(|data: &[u8]| {
     // 2. SOCKS5 UDP datagram & TCP reply parsers.
     let relay = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 1080);
     let _ = decode_socks5_udp_datagram(bounded, relay, relay);
+    let stream_bytes: Arc<[u8]> = Arc::from(bounded);
     for require_same in [false, true] {
-        let mut s5_stream = MemStream::new(bounded);
+        let mut s5_stream = MemStream::new(Arc::clone(&stream_bytes));
         let fut = read_socks5_reply_with_options(
             &mut s5_stream,
             relay.ip(),
@@ -125,7 +128,7 @@ fuzz_target!(|data: &[u8]| {
         }
     }
     for is_head in [false, true] {
-        let mut http_stream = MemStream::new(bounded);
+        let mut http_stream = MemStream::new(Arc::clone(&stream_bytes));
         let fut = read_http_response_incremental(&mut http_stream, 16 * 1024, 64 * 1024, is_head);
         let mut pinned = std::pin::pin!(fut);
         let _ = poll_mem_future(pinned.as_mut());

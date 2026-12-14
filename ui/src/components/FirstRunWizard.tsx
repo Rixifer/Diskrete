@@ -1,7 +1,7 @@
 import React, { useEffect, useId, useState } from "react";
 import "../styles/first-run-wizard.css";
 import type { RbacCapabilities } from "../security/rbac";
-import { cloneSettings } from "../state/settingsStore";
+import { cloneSettings, validateSettingsDraft } from "../state/settingsStore";
 import type { ControlTransport } from "../transport/ControlTransport";
 import type { DetectedInterfaceInfo } from "../types/api";
 import type {
@@ -275,6 +275,11 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
     setErrorMsg(null);
     try {
       if (capabilities.canManageAdminSettings) {
+        const validationErrors = validateSettingsDraft(draft);
+        if (validationErrors.length > 0) {
+          setErrorMsg(validationErrors[0] ?? "Invalid network setup settings.");
+          return;
+        }
         const payload: Partial<AppSettings> = capabilities.canUseCustomSavePath
           ? draft
           : {
@@ -340,6 +345,44 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
       </select>
     </label>
   );
+
+  const renderDohOrDotInput = () => {
+    if (draft.dnsPolicy !== "bound_doh" && draft.dnsPolicy !== "bound_dot") {
+      return null;
+    }
+    return (
+      <label className="field-label">
+        <span className="field-label-head">
+          <span>Encrypted DNS Servers</span>
+          <HelpTip
+            topic="Encrypted DNS Servers"
+            summary="Comma-separated DoH URLs or DoT endpoints queried inside your active route."
+            recommended={
+              draft.dnsPolicy === "bound_doh"
+                ? "Enter one or more DoH endpoint URLs (for example, dns.example/dns-query)."
+                : "Enter one or more DoT host:port endpoints (for example, dns.example:853)."
+            }
+          />
+        </span>
+        <input
+          type="text"
+          className="wizard-mono-input"
+          aria-label="Encrypted DNS Servers"
+          data-testid="wizard-doh-dot-endpoints"
+          value={draft.dohOrDotEndpoints}
+          onChange={(e) => updateField("dohOrDotEndpoints", e.target.value)}
+          placeholder={
+            draft.dnsPolicy === "bound_doh"
+              ? "DoH endpoint URL"
+              : "dns.example:853"
+          }
+          autoCorrect="off"
+          autoCapitalize="none"
+          spellCheck={false}
+        />
+      </label>
+    );
+  };
 
   return (
     <ModalDialog
@@ -510,6 +553,7 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
                             </label>
                             {renderDnsSelect()}
                           </div>
+                          {renderDohOrDotInput()}
 
                           <label className="wizard-switch-row">
                             <span className="wizard-switch-label">
@@ -570,6 +614,7 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
                             </label>
                           </div>
                           {renderDnsSelect()}
+                          {renderDohOrDotInput()}
                           <label className="wizard-switch-row">
                             <span className="wizard-switch-label">
                               <span>Resolve hostnames through proxy (prevents local DNS leaks)</span>
@@ -587,21 +632,24 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
                       )}
 
                       {opt.mode === "i2p_sam" && (
-                        <div className="wizard-fields-2col">
-                          <label className="field-label">
-                            <span>I2P Bridge Address</span>
-                            <input
-                              type="text"
-                              className="wizard-mono-input"
-                              value={draft.i2pSamEndpoint}
-                              onChange={(e) => updateField("i2pSamEndpoint", e.target.value)}
-                              autoCorrect="off"
-                              autoCapitalize="none"
-                              spellCheck={false}
-                            />
-                          </label>
-                          {renderDnsSelect()}
-                        </div>
+                        <>
+                          <div className="wizard-fields-2col">
+                            <label className="field-label">
+                              <span>I2P Bridge Address</span>
+                              <input
+                                type="text"
+                                className="wizard-mono-input"
+                                value={draft.i2pSamEndpoint}
+                                onChange={(e) => updateField("i2pSamEndpoint", e.target.value)}
+                                autoCorrect="off"
+                                autoCapitalize="none"
+                                spellCheck={false}
+                              />
+                            </label>
+                            {renderDnsSelect()}
+                          </div>
+                          {renderDohOrDotInput()}
+                        </>
                       )}
 
                       {opt.mode === "clearnet" && (
@@ -616,6 +664,7 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
                             protection.
                           </div>
                           {renderDnsSelect()}
+                          {renderDohOrDotInput()}
                         </>
                       )}
                     </div>

@@ -414,7 +414,72 @@ pub struct RssAutoDownloader {
     seen_order: VecDeque<String>,
     seen_set: BTreeSet<String>,
     failed_guid_counts: BTreeMap<String, u32>,
+    failed_guid_order: VecDeque<String>,
     compartment_epoch_rx: parking_lot::Mutex<Option<tokio::sync::watch::Receiver<u64>>>,
+}
+
+struct CompiledRssRule<'a> {
+    rule: &'a RssRule,
+    must_contain: Option<regex::Regex>,
+    must_not_contain: Option<regex::Regex>,
+    episode_filter: Option<RssEpisodeFilter>,
+}
+
+impl<'a> CompiledRssRule<'a> {
+    fn compile(
+        rule: &'a RssRule,
+        regex_size_limit: usize,
+        regex_dfa_size_limit: usize,
+    ) -> Result<Self, AutomationError> {
+        let must_contain = compile_rss_regex(
+            &rule.must_contain,
+            rule.use_regex,
+            rule.ignore_case,
+            regex_size_limit,
+            regex_dfa_size_limit,
+        )?;
+        let must_not_contain = compile_rss_regex(
+            &rule.must_not_contain,
+            rule.use_regex,
+            rule.ignore_case,
+            regex_size_limit,
+            regex_dfa_size_limit,
+        )?;
+        let episode_filter = match rule.episode_filter {
+            Some(ref ep_spec) if !ep_spec.trim().is_empty() => {
+                Some(RssEpisodeFilter::parse(ep_spec)?)
+            }
+            _ => None,
+        };
+        Ok(Self {
+            rule,
+            must_contain,
+            must_not_contain,
+            episode_filter,
+        })
+    }
+
+    fn matches(&self, feed_url: &str, item: &RssFeedItem) -> bool {
+        if !self.rule.feed_urls.is_empty() && !self.rule.feed_urls.iter().any(|u| u == feed_url) {
+            return false;
+        }
+        if let Some(ref pos_re) = self.must_contain
+            && !pos_re.is_match(&item.title)
+        {
+            return false;
+        }
+        if let Some(ref neg_re) = self.must_not_contain
+            && neg_re.is_match(&item.title)
+        {
+            return false;
+        }
+        if let Some(ref filter) = self.episode_filter
+            && !filter.matches_title(&item.title)
+        {
+            return false;
+        }
+        true
+    }
 }
 
 impl RssAutoDownloader {
@@ -460,6 +525,7 @@ impl RssAutoDownloader {
             seen_order: VecDeque::new(),
             seen_set: BTreeSet::new(),
             failed_guid_counts: BTreeMap::new(),
+            failed_guid_order: VecDeque::new(),
             compartment_epoch_rx: parking_lot::Mutex::new(compartment_epoch_rx),
         }
     }
@@ -550,6 +616,34 @@ impl RssAutoDownloader {
         self.seen_order.push_back(guid);
     }
 
+    /// Records one failed attempt for `guid` within the bounded failure map (`max_seen_guids`),
+    /// evicting oldest entries FIFO if saturated, and returns the updated failure count.
+    pub fn record_failed_guid(&mut self, guid: String) -> u32 {
+        let cap = self.config.max_seen_guids.max(1);
+        if !self.failed_guid_counts.contains_key(&guid) {
+            while self.failed_guid_counts.len() >= cap {
+                let Some(oldest) = self.failed_guid_order.pop_front() else {
+                    break;
+                };
+                self.failed_guid_counts.remove(&oldest);
+            }
+            self.failed_guid_order.push_back(guid.clone());
+            if self.failed_guid_order.len() > cap.saturating_mul(2) {
+                let counts = &self.failed_guid_counts;
+                self.failed_guid_order.retain(|k| counts.contains_key(k));
+            }
+        }
+        let count = self.failed_guid_counts.entry(guid).or_insert(0);
+        *count = count.saturating_add(1);
+        *count
+    }
+
+    /// Returns the number of distinct GUIDs currently tracked in `failed_guid_counts`.
+    #[must_use]
+    pub fn failed_guid_len(&self) -> usize {
+        self.failed_guid_counts.len()
+    }
+
     fn sync_compartment_epoch(&self) {
         let mut guard = self.compartment_epoch_rx.lock();
         if let Some(ref mut rx) = *guard
@@ -603,6 +697,21 @@ impl RssAutoDownloader {
         let max_retries = self.config.max_item_retries.max(1);
         let mut fetches_this_poll = 0_usize;
 
+        // Precompile every enabled rule once per poll instead of O(items * rules) compilations (`M27`).
+        let mut compiled_rules: Vec<CompiledRssRule<'_>> = Vec::with_capacity(rules.len());
+        for rule in &rules {
+            if !rule.enabled {
+                continue;
+            }
+            if let Ok(compiled) = CompiledRssRule::compile(
+                rule,
+                self.config.regex_size_limit,
+                self.config.regex_dfa_size_limit,
+            ) {
+                compiled_rules.push(compiled);
+            }
+        }
+
         for feed in feeds {
             if !feed.enabled {
                 continue;
@@ -634,16 +743,10 @@ impl RssAutoDownloader {
                     continue;
                 }
 
-                let matched_rule = rules.iter().find(|rule| {
-                    if !rule.enabled {
-                        return false;
-                    }
-                    if !rule.feed_urls.is_empty() && !rule.feed_urls.iter().any(|u| u == &feed.url)
-                    {
-                        return false;
-                    }
-                    matches!(self.item_matches_rule(&item, rule), Ok(true))
-                });
+                let matched_rule = compiled_rules
+                    .iter()
+                    .find(|compiled| compiled.matches(&feed.url, &item))
+                    .map(|compiled| compiled.rule);
 
                 let Some(rule) = matched_rule else {
                     continue;
@@ -691,12 +794,8 @@ impl RssAutoDownloader {
                         report.skipped_duplicates = report.skipped_duplicates.saturating_add(1);
                     }
                     Err(err) => {
-                        let count = self
-                            .failed_guid_counts
-                            .entry(dedup_key.clone())
-                            .or_insert(0);
-                        *count = count.saturating_add(1);
-                        let reached_limit = *count >= max_retries;
+                        let count = self.record_failed_guid(dedup_key.clone());
+                        let reached_limit = count >= max_retries;
                         report
                             .errors
                             .push(format!("item '{}' add error: {err}", item.title));

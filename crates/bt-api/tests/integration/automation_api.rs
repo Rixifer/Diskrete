@@ -1209,6 +1209,139 @@ async fn torrent_files_safety_classification_and_diagnostics_redaction_hold() {
     assert_eq!(bundle.schema_version, 1);
     assert_eq!(bundle.stats.total_torrents, 1);
     assert_eq!(bundle.recent_log_lines.len(), 3);
+    assert!(!bundle.debug_mode_enabled);
+
+    // RBAC check for debug logs endpoints (ReadOnly/StandardRemote forbidden, DesktopUi/Admin allowed).
+    assert_eq!(
+        must(
+            std_client
+                .raw_request("GET", "/api/v1/diagnostics/logs?limit=10", &[], None)
+                .await,
+            "std logs",
+        )
+        .status,
+        403
+    );
+    assert_eq!(
+        must(
+            ro_client
+                .raw_request(
+                    "PUT",
+                    "/api/v1/diagnostics/debug-mode",
+                    &[],
+                    Some(br#"{"enabled":true}"#)
+                )
+                .await,
+            "ro debug toggle",
+        )
+        .status,
+        403
+    );
+    let logs_resp = must(
+        desktop_client
+            .raw_request("GET", "/api/v1/diagnostics/logs?limit=2", &[], None)
+            .await,
+        "desktop diagnostics logs",
+    );
+    assert_eq!(logs_resp.status, 200);
+    let logs_view: bt_api::DebugLogStatusView = must(logs_resp.json(), "decode DebugLogStatusView");
+    assert!(!logs_view.enabled);
+    assert_eq!(logs_view.lines.len(), 2);
+
+    // Register a mock DebugLogService and test PUT /api/v1/diagnostics/debug-mode + clear.
+    struct MockDebugService {
+        enabled: std::sync::atomic::AtomicBool,
+        lines: parking_lot::Mutex<Vec<String>>,
+    }
+    impl bt_api::DebugLogService for MockDebugService {
+        fn is_enabled(&self) -> bool {
+            self.enabled.load(std::sync::atomic::Ordering::Acquire)
+        }
+        fn status_and_tail(
+            &self,
+            max_lines: usize,
+        ) -> bt_sim::BoxFuture<'_, Result<bt_api::DebugLogStatusView, bt_api::ControlError>>
+        {
+            let enabled = self.is_enabled();
+            let lines: Vec<String> = self
+                .lines
+                .lock()
+                .iter()
+                .rev()
+                .take(max_lines)
+                .cloned()
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            Box::pin(async move {
+                Ok(bt_api::DebugLogStatusView {
+                    enabled,
+                    log_path: "/tmp/diskrete-debug.log".to_owned(),
+                    log_dir: "/tmp".to_owned(),
+                    file_size_bytes: 64,
+                    max_bytes: 1024,
+                    lines,
+                    redaction_notice: "redacted".to_owned(),
+                })
+            })
+        }
+        fn set_enabled(
+            &self,
+            enabled: bool,
+        ) -> bt_sim::BoxFuture<'_, Result<bt_api::DebugLogStatusView, bt_api::ControlError>>
+        {
+            self.enabled
+                .store(enabled, std::sync::atomic::Ordering::Release);
+            self.lines.lock().push(format!(
+                "debug mode {}",
+                if enabled { "enabled" } else { "disabled" }
+            ));
+            self.status_and_tail(200)
+        }
+        fn clear(
+            &self,
+        ) -> bt_sim::BoxFuture<'_, Result<bt_api::DebugLogStatusView, bt_api::ControlError>>
+        {
+            self.lines.lock().clear();
+            self.status_and_tail(200)
+        }
+    }
+    server.set_debug_log_service(Arc::new(MockDebugService {
+        enabled: std::sync::atomic::AtomicBool::new(false),
+        lines: parking_lot::Mutex::new(vec!["initial line".to_owned()]),
+    }));
+
+    let toggle_on = must(
+        desktop_client
+            .raw_request(
+                "PUT",
+                "/api/v1/diagnostics/debug-mode",
+                &[],
+                Some(br#"{"enabled":true}"#),
+            )
+            .await,
+        "desktop debug toggle on",
+    );
+    assert_eq!(toggle_on.status, 200);
+    let toggled_view: bt_api::DebugLogStatusView = must(toggle_on.json(), "decode toggled view");
+    assert!(toggled_view.enabled);
+    assert!(
+        toggled_view
+            .lines
+            .iter()
+            .any(|l| l.contains("debug mode enabled"))
+    );
+
+    let cleared_resp = must(
+        desktop_client
+            .raw_request("POST", "/api/v1/diagnostics/logs/clear", &[], None)
+            .await,
+        "desktop debug clear",
+    );
+    assert_eq!(cleared_resp.status, 200);
+    let cleared_view: bt_api::DebugLogStatusView = must(cleared_resp.json(), "decode cleared view");
+    assert!(cleared_view.lines.is_empty());
 
     server.shutdown().await;
     session.shutdown().await;
@@ -1435,6 +1568,777 @@ async fn import_endpoint_enforces_rbac_confinement_fastresume_remaps_and_idempot
     );
     assert!(dup.already_exists);
     assert_eq!(dup.id, first.id);
+
+    server.shutdown().await;
+    session.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+struct ToggleFailMetaStore {
+    inner: EphemeralStateStore,
+    fail_save_meta: std::sync::atomic::AtomicBool,
+}
+
+impl ToggleFailMetaStore {
+    fn new() -> Self {
+        Self {
+            inner: EphemeralStateStore::new_locked(),
+            fail_save_meta: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn set_fail(&self, fail: bool) {
+        self.fail_save_meta
+            .store(fail, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl bt_state::StateStore for ToggleFailMetaStore {
+    fn is_ephemeral(&self) -> bool {
+        self.inner.is_ephemeral()
+    }
+
+    fn save_torrent(
+        &self,
+        record: &bt_state::TorrentResumeRecord,
+    ) -> bt_sim::BoxFuture<'_, Result<(), bt_state::StateError>> {
+        self.inner.save_torrent(record)
+    }
+
+    fn save_torrents_batch(
+        &self,
+        records: &[bt_state::TorrentResumeRecord],
+    ) -> bt_sim::BoxFuture<'_, Result<(), bt_state::StateError>> {
+        self.inner.save_torrents_batch(records)
+    }
+
+    fn load_all_torrents(
+        &self,
+    ) -> bt_sim::BoxFuture<'_, Result<Vec<bt_state::TorrentResumeRecord>, bt_state::StateError>>
+    {
+        self.inner.load_all_torrents()
+    }
+
+    fn remove_torrent(
+        &self,
+        id: bt_metainfo::TorrentId,
+    ) -> bt_sim::BoxFuture<'_, Result<(), bt_state::StateError>> {
+        self.inner.remove_torrent(id)
+    }
+
+    fn checkpoint_flush(&self) -> bt_sim::BoxFuture<'_, Result<(), bt_state::StateError>> {
+        self.inner.checkpoint_flush()
+    }
+
+    fn store_secret<'a>(
+        &'a self,
+        key: &'a str,
+        secret: &'a [u8],
+    ) -> bt_sim::BoxFuture<'a, Result<(), bt_state::StateError>> {
+        self.inner.store_secret(key, secret)
+    }
+
+    fn load_secret<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> bt_sim::BoxFuture<'a, Result<Option<Vec<u8>>, bt_state::StateError>> {
+        self.inner.load_secret(key)
+    }
+
+    fn save_meta<'a>(
+        &'a self,
+        key: &'a str,
+        value: &'a [u8],
+    ) -> bt_sim::BoxFuture<'a, Result<(), bt_state::StateError>> {
+        if self
+            .fail_save_meta
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Box::pin(async {
+                Err(bt_state::StateError::DbError(
+                    "injected save_meta failure".to_owned(),
+                ))
+            });
+        }
+        self.inner.save_meta(key, value)
+    }
+
+    fn load_meta<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> bt_sim::BoxFuture<'a, Result<Option<Vec<u8>>, bt_state::StateError>> {
+        self.inner.load_meta(key)
+    }
+
+    fn delete_meta<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> bt_sim::BoxFuture<'a, Result<(), bt_state::StateError>> {
+        self.inner.delete_meta(key)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m5_m6_automation_persistence_and_save_meta_failure_rollback() {
+    use bt_state::StateStore as _;
+
+    let clock = Arc::new(SimClock::new());
+    let harness = SimNetHarness::new(0x0506_0001);
+    harness.add_interface("lan0", vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 71))]);
+    let transport = Arc::new(harness.transport(
+        CompartmentPolicy::Clearnet {
+            dns_policy: DnsPolicy::InterfaceDnsOnly,
+        },
+        "lan0",
+        empty_tls(),
+    ));
+    let mut sim_disk = SimDisk::new(SimDiskConfig::default(), 0x0506_0002);
+    sim_disk.set_mounted("/approved", true);
+    let disk = Arc::new(BtDiskEngine::with_backend(
+        DiskConfig {
+            probe_io_uring: false,
+            io_threads: 1,
+            hash_threads: 1,
+            ..DiskConfig::default()
+        },
+        Arc::new(SimStorageBackend::new(sim_disk)),
+        Arc::clone(&clock) as Arc<dyn Clock>,
+    ));
+    let state = Arc::new(ToggleFailMetaStore::new());
+    let mut opts = SessionOptions::new(SessionConfig::default(), empty_tls());
+    opts.enable_tcp_listener = false;
+    opts.enable_utp = false;
+    opts.enable_dht = false;
+    let session = must(
+        SessionSupervisor::start(
+            opts,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            transport,
+            disk,
+            Arc::clone(&state) as Arc<dyn bt_core::StateStore>,
+        )
+        .await,
+        "session start",
+    );
+
+    let (tmp_dir, ipc) = make_temp_ipc("m5_m6");
+    let approved_root = tmp_dir.join("approved");
+    let watch_dir = approved_root.join("watch");
+    let cat_dir = approved_root.join("movies");
+    must(std::fs::create_dir_all(&watch_dir), "mkdir watch");
+    must(std::fs::create_dir_all(&cat_dir), "mkdir cat");
+
+    let auth = Arc::new(AuthStore::new(
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        RateLimitConfig::default(),
+    ));
+    let server = must(
+        ControlPlaneServer::start(
+            session.clone(),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            auth,
+            ControlServerConfig {
+                local_ipc: ipc.clone(),
+                security: SecurityConfig {
+                    approved_save_roots: vec![approved_root.clone()],
+                    ..SecurityConfig::default()
+                },
+                lan_https: None,
+                lan_listener_override: None,
+                snapshot_tick_ms: 50,
+            },
+        )
+        .await,
+        "server start",
+    );
+    let client = ControlClient::for_local_ipc(ipc);
+
+    // 1. M5: Persist all 5 automation domains under pinned keys & schemas.
+    let cat_body = serde_json::json!([{
+        "name": "movies",
+        "save_path": cat_dir.to_string_lossy(),
+    }]);
+    assert_eq!(
+        must(
+            client
+                .raw_request(
+                    "PUT",
+                    "/api/v1/automation/categories",
+                    &[],
+                    Some(cat_body.to_string().as_bytes())
+                )
+                .await,
+            "put categories"
+        )
+        .status,
+        200
+    );
+    let watch_body = serde_json::json!([{
+        "dir": watch_dir.to_string_lossy(),
+        "default_save_path": approved_root.to_string_lossy(),
+        "paused": true
+    }]);
+    assert_eq!(
+        must(
+            client
+                .raw_request(
+                    "PUT",
+                    "/api/v1/automation/watch-folders",
+                    &[],
+                    Some(watch_body.to_string().as_bytes())
+                )
+                .await,
+            "put watch-folders"
+        )
+        .status,
+        200
+    );
+    let rss_body = serde_json::json!({
+        "feeds": [{
+            "name": "linux-feed",
+            "url": "https://feeds.example/rss.xml",
+            "enabled": true
+        }],
+        "rules": [{
+            "id": "ubuntu-1",
+            "name": "ubuntu-rule",
+            "must_contain": "Ubuntu",
+            "save_path": approved_root.to_string_lossy()
+        }]
+    });
+    assert_eq!(
+        must(
+            client
+                .raw_request(
+                    "PUT",
+                    "/api/v1/automation/rss",
+                    &[],
+                    Some(rss_body.to_string().as_bytes())
+                )
+                .await,
+            "put rss"
+        )
+        .status,
+        200
+    );
+    let hooks_body = serde_json::json!([{
+        "event": "torrent_completed",
+        "program": "/usr/bin/notify-send",
+        "args": ["--title", "%N"],
+        "allow_script_wrappers": false,
+        "timeout_ms": 5000
+    }]);
+    assert_eq!(
+        must(
+            client
+                .raw_request(
+                    "PUT",
+                    "/api/v1/automation/hooks",
+                    &[],
+                    Some(hooks_body.to_string().as_bytes())
+                )
+                .await,
+            "put hooks"
+        )
+        .status,
+        200
+    );
+    let webhooks_body = serde_json::json!([{
+        "name": "notify",
+        "template": "jellyfin",
+        "url": "https://hooks.example/event",
+        "route": "lan_direct",
+        "events": ["torrent_completed"],
+        "enabled": true
+    }]);
+    assert_eq!(
+        must(
+            client
+                .raw_request(
+                    "PUT",
+                    "/api/v1/automation/webhooks",
+                    &[],
+                    Some(webhooks_body.to_string().as_bytes())
+                )
+                .await,
+            "put webhooks"
+        )
+        .status,
+        200
+    );
+
+    let persisted_cats: Vec<CategoryConfig> = must(
+        serde_json::from_slice(&must(
+            must(state.load_meta("automation_categories").await, "load cats").ok_or("missing cats"),
+            "cats present",
+        )),
+        "parse cats",
+    );
+    assert_eq!(persisted_cats.len(), 1);
+    assert_eq!(
+        persisted_cats.first().map(|c| c.name.as_str()),
+        Some("movies")
+    );
+
+    let persisted_watches: Vec<bt_core::WatchFolderRule> = must(
+        serde_json::from_slice(&must(
+            must(
+                state.load_meta("automation_watch_folders").await,
+                "load watches",
+            )
+            .ok_or("missing watches"),
+            "watches present",
+        )),
+        "parse watches",
+    );
+    assert_eq!(persisted_watches.len(), 1);
+
+    let persisted_rss: serde_json::Value = must(
+        serde_json::from_slice(&must(
+            must(state.load_meta("automation_rss").await, "load rss").ok_or("missing rss"),
+            "rss present",
+        )),
+        "parse rss",
+    );
+    assert_eq!(
+        persisted_rss
+            .get("feeds")
+            .and_then(serde_json::Value::as_array)
+            .map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(
+        persisted_rss
+            .get("rules")
+            .and_then(serde_json::Value::as_array)
+            .map(Vec::len),
+        Some(1)
+    );
+
+    let persisted_hooks: Vec<bt_core::ExternalHookConfig> = must(
+        serde_json::from_slice(&must(
+            must(state.load_meta("automation_hooks").await, "load hooks").ok_or("missing hooks"),
+            "hooks present",
+        )),
+        "parse hooks",
+    );
+    assert_eq!(persisted_hooks.len(), 1);
+
+    let persisted_webhooks: Vec<bt_core::WebhookConfig> = must(
+        serde_json::from_slice(&must(
+            must(
+                state.load_meta("automation_webhooks").await,
+                "load webhooks",
+            )
+            .ok_or("missing webhooks"),
+            "webhooks present",
+        )),
+        "parse webhooks",
+    );
+    assert_eq!(persisted_webhooks.len(), 1);
+
+    // 2. M6: Failing StateStore::save_meta returns HTTP 500 AND rolls back in-memory mutations!
+    state.set_fail(true);
+    assert_eq!(
+        must(
+            client
+                .raw_request("PUT", "/api/v1/automation/categories", &[], Some(b"[]"))
+                .await,
+            "fail cats"
+        )
+        .status,
+        500
+    );
+    assert_eq!(server.runtime().automation().list_categories().len(), 1);
+
+    assert_eq!(
+        must(
+            client
+                .raw_request("PUT", "/api/v1/automation/watch-folders", &[], Some(b"[]"))
+                .await,
+            "fail watches"
+        )
+        .status,
+        500
+    );
+    assert_eq!(server.runtime().automation().list_watch_rules().len(), 1);
+
+    assert_eq!(
+        must(
+            client
+                .raw_request(
+                    "PUT",
+                    "/api/v1/automation/rss",
+                    &[],
+                    Some(br#"{"feeds":[],"rules":[]}"#)
+                )
+                .await,
+            "fail rss"
+        )
+        .status,
+        500
+    );
+    assert_eq!(server.runtime().automation().list_rss_feeds().len(), 1);
+    assert_eq!(server.runtime().automation().list_rss_rules().len(), 1);
+
+    assert_eq!(
+        must(
+            client
+                .raw_request("PUT", "/api/v1/automation/hooks", &[], Some(b"[]"))
+                .await,
+            "fail hooks"
+        )
+        .status,
+        500
+    );
+    assert_eq!(server.runtime().automation().list_hooks().len(), 1);
+
+    assert_eq!(
+        must(
+            client
+                .raw_request("PUT", "/api/v1/automation/webhooks", &[], Some(b"[]"))
+                .await,
+            "fail webhooks"
+        )
+        .status,
+        500
+    );
+    assert_eq!(server.runtime().automation().list_webhooks().len(), 1);
+
+    assert_eq!(
+        must(
+            client
+                .raw_request(
+                    "PUT",
+                    "/api/v1/automation/schedule",
+                    &[],
+                    Some(br#"{"enabled":true}"#)
+                )
+                .await,
+            "fail schedule"
+        )
+        .status,
+        500
+    );
+    assert!(!server.runtime().automation().scheduler().enabled);
+
+    assert_eq!(
+        must(
+            client
+                .raw_request(
+                    "PUT",
+                    "/api/v1/admin/hooks",
+                    &[],
+                    Some(br#"{"external_hook_program":"","alt_speed_schedule_enabled":true}"#)
+                )
+                .await,
+            "fail admin hooks"
+        )
+        .status,
+        500
+    );
+    assert_eq!(server.runtime().automation().list_hooks().len(), 1);
+    assert!(!server.runtime().automation().scheduler().enabled);
+
+    assert_eq!(
+        must(
+            client
+                .raw_request(
+                    "PUT",
+                    "/api/v1/admin/network",
+                    &[],
+                    Some(br#"{"stealth_mode":true,"max_upload_kib_s":512}"#)
+                )
+                .await,
+            "fail admin network"
+        )
+        .status,
+        500
+    );
+    assert_ne!(
+        server
+            .runtime()
+            .automation()
+            .network_settings()
+            .stealth_mode,
+        Some(true)
+    );
+    assert!(
+        !server
+            .runtime()
+            .respawn_required
+            .load(std::sync::atomic::Ordering::Acquire)
+    );
+
+    state.set_fail(false);
+    server.shutdown().await;
+    session.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m18_add_and_import_strict_validation_and_rollback() {
+    let clock = Arc::new(SimClock::new());
+    let harness = SimNetHarness::new(0x0018_0001);
+    harness.add_interface("lan0", vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 72))]);
+    let transport = Arc::new(harness.transport(
+        CompartmentPolicy::Clearnet {
+            dns_policy: DnsPolicy::InterfaceDnsOnly,
+        },
+        "lan0",
+        empty_tls(),
+    ));
+    let mut sim_disk = SimDisk::new(SimDiskConfig::default(), 0x0018_0002);
+    sim_disk.set_mounted("/approved", true);
+    let disk = Arc::new(BtDiskEngine::with_backend(
+        DiskConfig {
+            probe_io_uring: false,
+            io_threads: 1,
+            hash_threads: 1,
+            ..DiskConfig::default()
+        },
+        Arc::new(SimStorageBackend::new(sim_disk)),
+        Arc::clone(&clock) as Arc<dyn Clock>,
+    ));
+    let state = Arc::new(EphemeralStateStore::new_locked());
+    let mut opts = SessionOptions::new(SessionConfig::default(), empty_tls());
+    opts.enable_tcp_listener = false;
+    opts.enable_utp = false;
+    opts.enable_dht = false;
+    let session = must(
+        SessionSupervisor::start(
+            opts,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            transport,
+            disk,
+            state,
+        )
+        .await,
+        "session start",
+    );
+
+    let (tmp_dir, ipc) = make_temp_ipc("m18");
+    let approved_root = tmp_dir.join("approved");
+    must(std::fs::create_dir_all(&approved_root), "mkdir approved");
+
+    let auth = Arc::new(AuthStore::new(
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        RateLimitConfig::default(),
+    ));
+    let server = must(
+        ControlPlaneServer::start(
+            session.clone(),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            auth,
+            ControlServerConfig {
+                local_ipc: ipc.clone(),
+                security: SecurityConfig {
+                    approved_save_roots: vec![approved_root.clone()],
+                    ..SecurityConfig::default()
+                },
+                lan_https: None,
+                lan_listener_override: None,
+                snapshot_tick_ms: 50,
+            },
+        )
+        .await,
+        "server start",
+    );
+    let client = ControlClient::for_local_ipc(ipc);
+    let torrent_b64 = build_v1_torrent_base64("m18.bin", 0x33, 16_384);
+    let save_str = approved_root.to_string_lossy().into_owned();
+
+    // Malformed OptionalAddAutomation types MUST return 400 (never silently dropped).
+    for bad_body in [
+        serde_json::json!({ "torrent_base64": torrent_b64, "save_path": save_str, "tags": "not-an-array" }),
+        serde_json::json!({ "torrent_base64": torrent_b64, "save_path": save_str, "auto_tmm": "yes" }),
+        serde_json::json!({ "torrent_base64": torrent_b64, "save_path": save_str, "category": 123 }),
+        serde_json::json!({ "torrent_base64": torrent_b64, "save_path": save_str, "tags": ["bad\ntag"] }),
+        serde_json::json!({ "torrent_base64": torrent_b64, "save_path": save_str, "category": "../escape" }),
+    ] {
+        let resp = must(
+            client
+                .raw_request(
+                    "POST",
+                    "/api/v1/torrents",
+                    &[],
+                    Some(bad_body.to_string().as_bytes()),
+                )
+                .await,
+            "post bad add",
+        );
+        assert_eq!(resp.status, 400, "body: {bad_body}");
+    }
+    assert!(
+        session.list_torrents().await.is_empty(),
+        "rejected POST /api/v1/torrents requests must leave zero orphaned torrents"
+    );
+
+    // Control characters in tracker_tiers_override MUST return 400.
+    for bad_url in [
+        "https://tracker.example/announce\r\nX-Injected: 1",
+        "https://tracker.example/announce\0evil",
+        "https://tracker.example/announce with spaces",
+    ] {
+        let import_req = bt_api::ImportTorrentRequest {
+            torrent_base64: torrent_b64.clone(),
+            save_path: save_str.clone(),
+            tracker_tiers_override: Some(vec![vec![bad_url.to_owned()]]),
+            paused: true,
+            ..bt_api::ImportTorrentRequest::default()
+        };
+        let resp = must(
+            client
+                .raw_request(
+                    "POST",
+                    "/api/v1/torrents/import",
+                    &[],
+                    Some(&must(serde_json::to_vec(&import_req), "json")),
+                )
+                .await,
+            "post bad import",
+        );
+        assert_eq!(resp.status, 400, "bad tracker override '{bad_url}'");
+    }
+    assert!(session.list_torrents().await.is_empty());
+
+    server.shutdown().await;
+    session.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m6_put_categories_wrapped_upsert_error_rolls_back_replace_categories() {
+    let clock = Arc::new(SimClock::new());
+    let harness = SimNetHarness::new(0x0006_0001);
+    harness.add_interface("lan0", vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 73))]);
+    let transport = Arc::new(harness.transport(
+        CompartmentPolicy::Clearnet {
+            dns_policy: DnsPolicy::InterfaceDnsOnly,
+        },
+        "lan0",
+        empty_tls(),
+    ));
+    let mut sim_disk = SimDisk::new(SimDiskConfig::default(), 0x0006_0002);
+    sim_disk.set_mounted("/approved", true);
+    let disk = Arc::new(BtDiskEngine::with_backend(
+        DiskConfig {
+            probe_io_uring: false,
+            io_threads: 1,
+            hash_threads: 1,
+            ..DiskConfig::default()
+        },
+        Arc::new(SimStorageBackend::new(sim_disk)),
+        Arc::clone(&clock) as Arc<dyn Clock>,
+    ));
+    let state = Arc::new(EphemeralStateStore::new_locked());
+    let mut opts = SessionOptions::new(SessionConfig::default(), empty_tls());
+    opts.enable_tcp_listener = false;
+    opts.enable_utp = false;
+    opts.enable_dht = false;
+    let session = must(
+        SessionSupervisor::start(
+            opts,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            transport,
+            disk,
+            state,
+        )
+        .await,
+        "session start",
+    );
+
+    let (tmp_dir, ipc) = make_temp_ipc("m6_cat_rollback");
+    let approved_root = tmp_dir.join("approved");
+    must(std::fs::create_dir_all(&approved_root), "mkdir approved");
+
+    let auth = Arc::new(AuthStore::new(
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        RateLimitConfig::default(),
+    ));
+    let server = must(
+        ControlPlaneServer::start(
+            session.clone(),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            auth,
+            ControlServerConfig {
+                local_ipc: ipc.clone(),
+                security: SecurityConfig {
+                    approved_save_roots: vec![approved_root.clone()],
+                    ..SecurityConfig::default()
+                },
+                lan_https: None,
+                lan_listener_override: None,
+                snapshot_tick_ms: 50,
+            },
+        )
+        .await,
+        "server start",
+    );
+    let client = ControlClient::for_local_ipc(ipc);
+    let save_str = approved_root.to_string_lossy().into_owned();
+
+    let seed_body = serde_json::json!([
+        { "name": "initial", "save_path": save_str }
+    ]);
+    let seed_resp = must(
+        client
+            .raw_request(
+                "PUT",
+                "/api/v1/automation/categories",
+                &[],
+                Some(seed_body.to_string().as_bytes()),
+            )
+            .await,
+        "seed categories",
+    );
+    assert_eq!(seed_resp.status, 200);
+
+    let bad_wrapped = serde_json::json!({
+        "categories": [
+            { "name": "wiped_replacement", "save_path": save_str }
+        ],
+        "upsert": { "name": "", "save_path": save_str }
+    });
+    let err_resp = must(
+        client
+            .raw_request(
+                "PUT",
+                "/api/v1/automation/categories",
+                &[],
+                Some(bad_wrapped.to_string().as_bytes()),
+            )
+            .await,
+        "put invalid wrapped upsert",
+    );
+    assert!(
+        err_resp.status >= 400,
+        "invalid wrapped upsert must fail, got {}",
+        err_resp.status
+    );
+
+    let get_resp = must(
+        client
+            .raw_request("GET", "/api/v1/automation/categories", &[], None)
+            .await,
+        "get categories after error",
+    );
+    assert_eq!(get_resp.status, 200);
+    let got: serde_json::Value = must(serde_json::from_slice(&get_resp.body), "decode cats");
+    let names: Vec<&str> = got
+        .get("categories")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|c| c.get("name").and_then(serde_json::Value::as_str))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert_eq!(
+        names,
+        vec!["initial"],
+        "failed wrapped PUT /api/v1/automation/categories must roll back prior replace_categories mutation"
+    );
 
     server.shutdown().await;
     session.shutdown().await;

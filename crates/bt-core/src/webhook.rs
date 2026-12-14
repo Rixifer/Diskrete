@@ -42,17 +42,37 @@ const fn default_webhook_timeout_ms() -> u64 {
     DEFAULT_WEBHOOK_TIMEOUT_MS
 }
 
-struct EphemeralSecret(String);
+struct EphemeralSecret(
+    Vec<u8>,
+    #[cfg(test)] Option<std::sync::Arc<parking_lot::Mutex<Vec<u8>>>>,
+);
 
 impl EphemeralSecret {
+    fn from_utf8_bytes(mut bytes: Vec<u8>) -> Result<Self, core::str::Utf8Error> {
+        let _ = core::str::from_utf8(&bytes)?;
+        while bytes.last().is_some_and(|&b| b == b'\r' || b == b'\n') {
+            bytes.pop();
+        }
+        Ok(Self(
+            bytes,
+            #[cfg(test)]
+            None,
+        ))
+    }
+
     fn as_str(&self) -> &str {
-        &self.0
+        core::str::from_utf8(&self.0).unwrap_or("")
     }
 }
 
 impl Drop for EphemeralSecret {
     fn drop(&mut self) {
-        self.0.clear();
+        self.0.fill(0);
+        std::hint::black_box(&self.0);
+        #[cfg(test)]
+        if let Some(ref spy) = self.1 {
+            *spy.lock() = self.0.clone();
+        }
     }
 }
 
@@ -438,14 +458,12 @@ impl WebhookDispatcher {
                             cfg.name
                         ))
                     })?;
-                let txt = String::from_utf8(bytes).map_err(|_| {
+                let secret = EphemeralSecret::from_utf8_bytes(bytes).map_err(|_| {
                     AutomationError::WebhookFailed(format!(
                         "vault secret '{key}' is not valid UTF-8"
                     ))
                 })?;
-                Some(EphemeralSecret(
-                    txt.trim_end_matches(['\r', '\n']).to_owned(),
-                ))
+                Some(secret)
             }
             _ => None,
         };
@@ -505,5 +523,34 @@ impl WebhookDispatcher {
                 cfg.name
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use parking_lot::Mutex;
+
+    use super::EphemeralSecret;
+
+    #[test]
+    fn ephemeral_secret_trims_validates_and_zeroes_bytes_on_drop() {
+        assert!(EphemeralSecret::from_utf8_bytes(vec![0xFF, 0xFE]).is_err());
+
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        {
+            let mut secret = EphemeralSecret::from_utf8_bytes(b"super-secret-token\r\n".to_vec())
+                .unwrap_or_else(|e| panic!("utf8: {e}"));
+            assert_eq!(secret.as_str(), "super-secret-token");
+            secret.1 = Some(Arc::clone(&observed));
+        }
+
+        let wiped = observed.lock();
+        assert_eq!(wiped.len(), b"super-secret-token".len());
+        assert!(
+            wiped.iter().all(|&b| b == 0),
+            "EphemeralSecret::drop must overwrite every byte with zero"
+        );
     }
 }

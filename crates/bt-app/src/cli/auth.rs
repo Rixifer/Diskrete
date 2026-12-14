@@ -99,30 +99,40 @@ pub fn build_client(opts: &CliTargetOpts) -> Result<ControlClient, AppError> {
         crate::supervisor::read_desktop_ui_token(&token_dir)
             .ok()
             .flatten()
+            .map(zeroize::Zeroizing::new)
     } else {
         None
     };
 
     Ok(
-        match opts.bearer_token.as_deref().or(auto_token.as_deref()) {
+        match opts
+            .bearer_token
+            .as_deref()
+            .or(auto_token.as_deref().map(String::as_str))
+        {
             Some(tok) => client.with_bearer_token(tok),
             None => client,
         },
     )
 }
 
-pub(super) fn read_secret_file(path: &std::path::Path, flag: &str) -> Result<String, AppError> {
-    let raw = std::fs::read_to_string(path).map_err(|e| {
+pub(super) fn read_secret_file(
+    path: &std::path::Path,
+    flag: &str,
+) -> Result<zeroize::Zeroizing<String>, AppError> {
+    let mut raw = zeroize::Zeroizing::new(std::fs::read_to_string(path).map_err(|e| {
         AppError::InvalidArgs(format!("failed reading {flag} '{}': {e}", path.display()))
-    })?;
-    let trimmed = raw.trim_end_matches(['\r', '\n']).to_owned();
-    if trimmed.is_empty() {
+    })?);
+    while raw.ends_with(['\r', '\n']) {
+        raw.pop();
+    }
+    if raw.is_empty() {
         return Err(AppError::InvalidArgs(format!(
             "secret file for {flag} '{}' was empty",
             path.display()
         )));
     }
-    Ok(trimmed)
+    Ok(raw)
 }
 
 pub(super) async fn execute_pair_qr(
@@ -139,4 +149,31 @@ pub(super) async fn execute_pair_qr(
         json: serde_json::to_value(ticket).unwrap_or(serde_json::Value::Null),
         human_text: lines.join("\n"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_secret_file;
+
+    #[test]
+    fn read_secret_file_returns_zeroizing_trimmed_value_and_rejects_empty() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0_u128, |d| d.as_nanos());
+        let dir =
+            std::env::temp_dir().join(format!("diskrete-auth-l27-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("mkdir: {e}"));
+
+        let p = dir.join("tok.txt");
+        std::fs::write(&p, b"secret-token-value\r\n").unwrap_or_else(|e| panic!("write: {e}"));
+        let z = read_secret_file(&p, "--token-file")
+            .unwrap_or_else(|e| panic!("read_secret_file: {e}"));
+        assert_eq!(z.as_str(), "secret-token-value");
+
+        let empty = dir.join("empty.txt");
+        std::fs::write(&empty, b"\r\n").unwrap_or_else(|e| panic!("write empty: {e}"));
+        assert!(read_secret_file(&empty, "--token-file").is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

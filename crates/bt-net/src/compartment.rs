@@ -15,10 +15,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Notify, watch};
 
 use crate::dns::{
-    DnsPoolKey, PersistentDnsPool, decode_dns_response_for_query, encode_dns_query,
-    exchange_doh_query_on_stream, exchange_dot_query_on_stream, map_net_to_dns_err,
-    parse_doh_endpoint, parse_dot_endpoint, qtypes_for_family, random_dns_tx_id,
-    target_as_literal_socket_addr, try_resolve_ip_literal,
+    DecodedDnsResponse, DnsPoolKey, DohEndpoint, DotEndpoint, PersistentDnsPool,
+    decode_dns_response_for_query_with_ttl, encode_dns_query,
+    exchange_doh_query_on_stream_with_ttl, exchange_dot_query_on_stream_with_ttl,
+    map_net_to_dns_err, parse_doh_endpoint, parse_dot_endpoint, qtypes_for_family,
+    random_dns_tx_id, target_as_literal_socket_addr, try_resolve_ip_literal,
 };
 use crate::privacy::compartment_identity_tag;
 use crate::socks5::{
@@ -29,13 +30,19 @@ use crate::tls::{RustlsTransportStream, StrictTlsConfig};
 use crate::{
     AddressFamilyPolicy, CompartmentPolicy, DnsError, DnsPolicy, DnsResolver, NetError,
     NetTransport, ProxyKind, ProxyUdpMode, TargetEndpoint, TransportDatagram, TransportListener,
-    TransportStream,
+    TransportReadHalf, TransportStream, TransportWriteHalf,
 };
 
 /// Default connect timeout per dial attempt (`10 s`).
 pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 10_000;
 /// Default DNS query timeout (`5 s`).
 pub const DEFAULT_DNS_TIMEOUT_MS: u64 = 5_000;
+/// Maximum entries retained in the per-compartment DNS TTL cache.
+const MAX_DNS_CACHE_ENTRIES: usize = 256;
+/// Maximum TTL (in ms) for cached DNS answers (`5 min`).
+const MAX_DNS_CACHE_TTL_MS: u64 = 300_000;
+/// Maximum per-target connect sub-timeout when dialing multiple resolved addresses (`5 s`).
+const DEFAULT_PER_TARGET_CONNECT_SUBTIMEOUT_MS: u64 = 5_000;
 
 /// Source of OS interface state snapshots and live change events.
 pub trait InterfaceProvider: Send + Sync {
@@ -60,6 +67,25 @@ pub trait InterfaceProvider: Send + Sync {
             return Err(interface_state_unknown());
         }
         Ok(self.snapshot())
+    }
+    /// Async version of [`InterfaceProvider::snapshot`] that offloads blocking OS enumeration
+    /// off Tokio async worker threads when overridden.
+    fn snapshot_async(&self) -> BoxFuture<'_, Vec<OsInterfaceInfo>> {
+        Box::pin(async move { self.snapshot() })
+    }
+    /// Async version of [`InterfaceProvider::try_snapshot`] that offloads blocking OS enumeration
+    /// off Tokio async worker threads when overridden.
+    fn try_snapshot_async(&self) -> BoxFuture<'_, Result<Vec<OsInterfaceInfo>, NetError>> {
+        Box::pin(async move { self.try_snapshot() })
+    }
+    /// Async version of [`InterfaceProvider::is_healthy`] that offloads blocking recovery probes
+    /// off Tokio async worker threads when overridden.
+    fn is_healthy_async(&self) -> BoxFuture<'_, bool> {
+        Box::pin(async move { self.is_healthy() })
+    }
+    /// Non-blocking health check returning `None` when an OS probe is needed.
+    fn is_healthy_fast(&self) -> Option<bool> {
+        Some(self.is_healthy())
     }
 }
 
@@ -118,46 +144,16 @@ fn interface_state_unknown() -> NetError {
 /// Enumerates the OS interface list (`bt_sys::list_network_interfaces` in production).
 type InterfaceEnumerator = dyn Fn() -> std::io::Result<Vec<OsInterfaceInfo>> + Send + Sync;
 
-/// Live OS interface provider backed by `bt_sys::list_network_interfaces` and
-/// `bt_sys::InterfaceWatcher`.
-pub struct OsInterfaceProvider {
+#[derive(Clone)]
+struct OsEnumerationState {
     tx: Arc<watch::Sender<Vec<OsInterfaceInfo>>>,
-    // Keep at least one receiver alive so `send_replace` retains updates even with 0 active sockets.
-    _keepalive_rx: watch::Receiver<Vec<OsInterfaceInfo>>,
     watcher_failed: Arc<AtomicBool>,
-    /// Latched while the most recent OS enumeration failed; cleared by the next success.
-    enum_failed: AtomicBool,
+    enum_failed: Arc<AtomicBool>,
     enumerate: Arc<InterfaceEnumerator>,
     route_tracker: Arc<RouteChangeTracker>,
-    _stop: Arc<AtomicBool>,
 }
 
-impl OsInterfaceProvider {
-    /// Initializes an OS interface provider backed by synchronous OS queries.
-    pub fn new() -> Result<Self, NetError> {
-        Self::with_enumerator(Arc::new(bt_sys::list_network_interfaces))
-    }
-
-    /// Initializes a provider over an explicit enumeration source (the seam used to exercise
-    /// enumeration failures deterministically).
-    pub(crate) fn with_enumerator(enumerate: Arc<InterfaceEnumerator>) -> Result<Self, NetError> {
-        let initial = enumerate().map_err(map_io_err)?;
-        let (tx, keepalive_rx) = watch::channel(initial);
-        Ok(Self {
-            tx: Arc::new(tx),
-            _keepalive_rx: keepalive_rx,
-            watcher_failed: Arc::new(AtomicBool::new(false)),
-            enum_failed: AtomicBool::new(false),
-            enumerate,
-            route_tracker: Arc::new(RouteChangeTracker::default()),
-            _stop: Arc::new(AtomicBool::new(false)),
-        })
-    }
-
-    /// Runs one OS enumeration, keeping the fail-closed latch in sync with its outcome.
-    ///
-    /// A failure is never papered over with the last known list: a cached snapshot could still
-    /// name a VPN interface that has since gone away, which would keep the kill switch open.
+impl OsEnumerationState {
     fn enumerate_fail_closed(&self) -> Result<Vec<OsInterfaceInfo>, NetError> {
         match (self.enumerate)() {
             Ok(fresh) => {
@@ -176,6 +172,77 @@ impl OsInterfaceProvider {
         }
     }
 
+    fn try_snapshot_sync(&self) -> Result<Vec<OsInterfaceInfo>, NetError> {
+        if self.watcher_failed.load(Ordering::Acquire) {
+            return Err(interface_state_unknown());
+        }
+        self.enumerate_fail_closed().map_err(|err| {
+            NetError::PolicyRejected(format!(
+                "OS interface enumeration failed ({err}); failing closed"
+            ))
+        })
+    }
+
+    fn is_healthy_sync(&self) -> bool {
+        if self.watcher_failed.load(Ordering::Acquire) {
+            return false;
+        }
+        if !self.enum_failed.load(Ordering::Acquire) {
+            return true;
+        }
+        // Latched by a failed enumeration: callers gate on `is_healthy()` before they ask for a
+        // snapshot, so re-probe here or the provider could never recover.
+        self.enumerate_fail_closed().is_ok()
+    }
+}
+
+/// Live OS interface provider backed by `bt_sys::list_network_interfaces` and
+/// `bt_sys::InterfaceWatcher`.
+pub struct OsInterfaceProvider {
+    tx: Arc<watch::Sender<Vec<OsInterfaceInfo>>>,
+    // Keep at least one receiver alive so `send_replace` retains updates even with 0 active sockets.
+    _keepalive_rx: watch::Receiver<Vec<OsInterfaceInfo>>,
+    enum_state: OsEnumerationState,
+    _stop: Arc<AtomicBool>,
+}
+
+impl OsInterfaceProvider {
+    /// Initializes an OS interface provider backed by synchronous OS queries.
+    pub fn new() -> Result<Self, NetError> {
+        Self::with_enumerator(Arc::new(bt_sys::list_network_interfaces))
+    }
+
+    /// Initializes a provider over an explicit enumeration source (the seam used to exercise
+    /// enumeration failures deterministically).
+    pub(crate) fn with_enumerator(enumerate: Arc<InterfaceEnumerator>) -> Result<Self, NetError> {
+        let initial = enumerate().map_err(map_io_err)?;
+        let (tx, keepalive_rx) = watch::channel(initial);
+        let tx = Arc::new(tx);
+        let watcher_failed = Arc::new(AtomicBool::new(false));
+        let enum_failed = Arc::new(AtomicBool::new(false));
+        let route_tracker = Arc::new(RouteChangeTracker::default());
+        Ok(Self {
+            tx: Arc::clone(&tx),
+            _keepalive_rx: keepalive_rx,
+            enum_state: OsEnumerationState {
+                tx,
+                watcher_failed,
+                enum_failed,
+                enumerate,
+                route_tracker,
+            },
+            _stop: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    /// Runs one OS enumeration, keeping the fail-closed latch in sync with its outcome.
+    ///
+    /// A failure is never papered over with the last known list: a cached snapshot could still
+    /// name a VPN interface that has since gone away, which would keep the kill switch open.
+    fn enumerate_fail_closed(&self) -> Result<Vec<OsInterfaceInfo>, NetError> {
+        self.enum_state.enumerate_fail_closed()
+    }
+
     /// Spawns a blocking bridge forwarding OS watcher events into the `watch` channel.
     pub fn spawn_live() -> Result<Self, NetError> {
         let enumerate: Arc<InterfaceEnumerator> = Arc::new(bt_sys::list_network_interfaces);
@@ -184,6 +251,7 @@ impl OsInterfaceProvider {
         let tx = Arc::new(tx);
         let stop = Arc::new(AtomicBool::new(false));
         let watcher_failed = Arc::new(AtomicBool::new(false));
+        let enum_failed = Arc::new(AtomicBool::new(false));
         let route_tracker = Arc::new(RouteChangeTracker::default());
         let watcher = InterfaceWatcher::spawn().map_err(map_io_err)?;
         let tx_clone = Arc::clone(&tx);
@@ -236,12 +304,15 @@ impl OsInterfaceProvider {
             .map_err(map_io_err)?;
 
         Ok(Self {
-            tx,
+            tx: Arc::clone(&tx),
             _keepalive_rx: keepalive_rx,
-            watcher_failed,
-            enum_failed: AtomicBool::new(false),
-            enumerate,
-            route_tracker,
+            enum_state: OsEnumerationState {
+                tx,
+                watcher_failed,
+                enum_failed,
+                enumerate,
+                route_tracker,
+            },
             _stop: stop,
         })
     }
@@ -272,34 +343,64 @@ impl InterfaceProvider for OsInterfaceProvider {
     }
 
     fn is_healthy(&self) -> bool {
-        if self.watcher_failed.load(Ordering::Acquire) {
-            return false;
-        }
-        if !self.enum_failed.load(Ordering::Acquire) {
-            return true;
-        }
-        // Latched by a failed enumeration: callers gate on `is_healthy()` before they ask for a
-        // snapshot, so re-probe here or the provider could never recover.
-        self.enumerate_fail_closed().is_ok()
+        self.enum_state.is_healthy_sync()
     }
 
     fn route_epoch(&self) -> u64 {
-        self.route_tracker.global_epoch()
+        self.enum_state.route_tracker.global_epoch()
     }
 
     fn route_epoch_for(&self, bound_index: Option<InterfaceIndex>) -> u64 {
-        self.route_tracker.epoch_for(bound_index)
+        self.enum_state.route_tracker.epoch_for(bound_index)
     }
 
     fn try_snapshot(&self) -> Result<Vec<OsInterfaceInfo>, NetError> {
-        if self.watcher_failed.load(Ordering::Acquire) {
-            return Err(interface_state_unknown());
-        }
-        self.enumerate_fail_closed().map_err(|err| {
-            NetError::PolicyRejected(format!(
-                "OS interface enumeration failed ({err}); failing closed"
-            ))
+        self.enum_state.try_snapshot_sync()
+    }
+
+    fn snapshot_async(&self) -> BoxFuture<'_, Vec<OsInterfaceInfo>> {
+        Box::pin(async move { self.try_snapshot_async().await.unwrap_or_default() })
+    }
+
+    fn try_snapshot_async(&self) -> BoxFuture<'_, Result<Vec<OsInterfaceInfo>, NetError>> {
+        let state = self.enum_state.clone();
+        Box::pin(async move {
+            if state.watcher_failed.load(Ordering::Acquire) {
+                return Err(interface_state_unknown());
+            }
+            tokio::task::spawn_blocking(move || state.try_snapshot_sync())
+                .await
+                .map_err(|err| {
+                    NetError::PolicyRejected(format!(
+                        "OS interface enumeration task failed ({err}); failing closed"
+                    ))
+                })?
         })
+    }
+
+    fn is_healthy_async(&self) -> BoxFuture<'_, bool> {
+        let state = self.enum_state.clone();
+        Box::pin(async move {
+            if state.watcher_failed.load(Ordering::Acquire) {
+                return false;
+            }
+            if !state.enum_failed.load(Ordering::Acquire) {
+                return true;
+            }
+            tokio::task::spawn_blocking(move || state.is_healthy_sync())
+                .await
+                .unwrap_or(false)
+        })
+    }
+
+    fn is_healthy_fast(&self) -> Option<bool> {
+        if self.enum_state.watcher_failed.load(Ordering::Acquire) {
+            return Some(false);
+        }
+        if !self.enum_state.enum_failed.load(Ordering::Acquire) {
+            return Some(true);
+        }
+        None
     }
 }
 
@@ -450,6 +551,9 @@ struct KillSwitchRegistry {
     watcher_started: AtomicBool,
     degraded_teardown_sent: AtomicBool,
     closed_teardown_sent: AtomicBool,
+    /// Raised while a reconcile has consumed a pending interface change but has not yet
+    /// published its epoch decision. See [`Self::consume_watch_change`].
+    change_in_flight: AtomicBool,
     dns_pool: Arc<PersistentDnsPool>,
     compartment_epoch_tx: Arc<watch::Sender<u64>>,
 }
@@ -464,6 +568,26 @@ impl KillSwitchRegistry {
         compartment_epoch_tx: Arc<watch::Sender<u64>>,
     ) -> Arc<Self> {
         let initial_idx = find_iface_in_slice(&interfaces.snapshot(), if_name).map(|i| i.index);
+        Self::new_with_index(
+            if_name,
+            interfaces,
+            closed,
+            close_notify,
+            dns_pool,
+            compartment_epoch_tx,
+            initial_idx,
+        )
+    }
+
+    fn new_with_index(
+        if_name: &str,
+        interfaces: Arc<dyn InterfaceProvider>,
+        closed: Arc<AtomicBool>,
+        close_notify: Arc<Notify>,
+        dns_pool: Arc<PersistentDnsPool>,
+        compartment_epoch_tx: Arc<watch::Sender<u64>>,
+        initial_idx: Option<InterfaceIndex>,
+    ) -> Arc<Self> {
         let initial_re = interfaces.route_epoch_for(initial_idx);
         let watch_rx = interfaces.subscribe();
         Arc::new(Self {
@@ -482,6 +606,7 @@ impl KillSwitchRegistry {
             watcher_started: AtomicBool::new(false),
             degraded_teardown_sent: AtomicBool::new(false),
             closed_teardown_sent: AtomicBool::new(false),
+            change_in_flight: AtomicBool::new(false),
             dns_pool,
             compartment_epoch_tx,
         })
@@ -501,17 +626,17 @@ impl KillSwitchRegistry {
                     loop {
                         tokio::select! {
                             () = reg.close_notify.notified() => {
-                                reg.reconcile_and_teardown();
+                                reg.reconcile_and_teardown_async(false).await;
                                 break;
                             }
                             res = rx.changed() => {
-                                reg.reconcile_and_teardown();
+                                reg.reconcile_and_teardown_async(false).await;
                                 if res.is_err() {
                                     break;
                                 }
                             }
                             _ = verify_interval.tick() => {
-                                reg.reconcile_and_teardown_with_refresh(true);
+                                reg.reconcile_and_teardown_async(true).await;
                             }
                         }
                     }
@@ -522,13 +647,40 @@ impl KillSwitchRegistry {
         }
     }
 
-    fn latest_snapshot(&self) -> Vec<OsInterfaceInfo> {
+    async fn reconcile_and_teardown_async(self: &Arc<Self>, force_snapshot: bool) {
+        let reg = Arc::clone(self);
+        let _ = tokio::task::spawn_blocking(move || {
+            reg.reconcile_and_teardown_with_refresh(force_snapshot);
+        })
+        .await;
+    }
+
+    /// Marks the interface watch as seen and reports whether that consumed a pending change.
+    ///
+    /// Reconciles may run on a blocking thread, in parallel with `check_alive*` callers that do
+    /// not take `reconcile_lock`. `change_in_flight` is raised before the change is consumed
+    /// and, when one was consumed, stays raised until the caller has published its epoch
+    /// decision. `check_alive*` treats a raised flag as "changed" and re-reads the epoch after
+    /// seeing it clear, so it can never pair "no pending change" with the pre-teardown epoch.
+    ///
+    /// Must only be called with `reconcile_lock` held.
+    fn consume_watch_change(&self, rx: &mut watch::Receiver<Vec<OsInterfaceInfo>>) -> bool {
+        self.change_in_flight.store(true, Ordering::Release);
+        let consumed = rx.borrow_and_update().has_changed();
+        if !consumed {
+            self.change_in_flight.store(false, Ordering::Release);
+        }
+        consumed
+    }
+
+    /// Returns the latest watched snapshot and whether a pending change was consumed.
+    fn latest_snapshot(&self) -> (Vec<OsInterfaceInfo>, bool) {
         let mut rx = self
             .watch_rx
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _ = rx.borrow_and_update();
-        rx.borrow().clone()
+        let consumed = self.consume_watch_change(&mut rx);
+        (rx.borrow().clone(), consumed)
     }
 
     fn reconcile_and_teardown(&self) {
@@ -537,7 +689,7 @@ impl KillSwitchRegistry {
 
     fn reconcile_and_teardown_with_refresh(&self, force_snapshot: bool) {
         let mut shutdown_handles: Vec<std::net::TcpStream> = Vec::new();
-        let (closed, should_teardown) = {
+        let (closed, should_teardown, drained_dns) = {
             // Serialize snapshot/route consumption with epoch bump and socket invalidation so
             // concurrent `check_alive` and `register_socket_with_probe` calls can never observe
             // cleared dirty state before `self.epoch` advances.
@@ -547,13 +699,13 @@ impl KillSwitchRegistry {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let closed = self.closed.load(Ordering::Acquire);
             let healthy = self.interfaces.is_healthy();
-            let snap = if force_snapshot {
+            let (snap, consumed_change) = if force_snapshot {
                 let mut rx = self
                     .watch_rx
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let _ = rx.borrow_and_update();
-                self.interfaces.snapshot()
+                let consumed = self.consume_watch_change(&mut rx);
+                (self.interfaces.snapshot(), consumed)
             } else {
                 self.latest_snapshot()
             };
@@ -618,24 +770,35 @@ impl KillSwitchRegistry {
                 };
                 let newly_closed =
                     closed && !self.closed_teardown_sent.swap(true, Ordering::AcqRel);
-                let should_teardown =
-                    newly_closed || newly_degraded || route_changed || invalidated_any;
-                if should_teardown {
-                    self.epoch.fetch_add(1, Ordering::AcqRel);
-                }
-                if route_changed {
-                    self.last_route_epoch.store(cur_re, Ordering::Release);
-                }
-                should_teardown
+                newly_closed || newly_degraded || route_changed || invalidated_any
             };
-            (closed, teardown)
+            // Empty the DNS session pool before the epoch advances. This reconcile may run on a
+            // blocking thread, so a caller that sees `KillSwitchEngaged` (epoch mismatch or a
+            // shut-down socket) must never find idle DoT/DoH sessions still pooled. The pool is
+            // only emptied here, outside the `sockets` lock; the streams are dropped after
+            // `reconcile_lock` is released because their drop takes the `sockets` lock.
+            let drained_dns = if teardown {
+                let drained = self.dns_pool.take_idle_for_teardown();
+                self.epoch.fetch_add(1, Ordering::AcqRel);
+                Some(drained)
+            } else {
+                None
+            };
+            if route_changed {
+                self.last_route_epoch.store(cur_re, Ordering::Release);
+            }
+            if consumed_change {
+                // The epoch decision for the consumed change is now visible.
+                self.change_in_flight.store(false, Ordering::Release);
+            }
+            (closed, teardown, drained_dns)
         };
 
         for s in shutdown_handles {
             let _ = s.shutdown(Shutdown::Both);
         }
+        drop(drained_dns);
         if should_teardown {
-            self.dns_pool.clear();
             if !closed {
                 bump_compartment_epoch_sender(&self.compartment_epoch_tx);
             }
@@ -752,6 +915,37 @@ impl KillSwitchRegistry {
         })
     }
 
+    async fn register_socket_async(
+        self: &Arc<Self>,
+        iface: OsInterfaceInfo,
+        bound_ip: IpAddr,
+        tcp_shutdown: Option<std::net::TcpStream>,
+    ) -> Result<SocketEpochGuard, NetError> {
+        let reg = Arc::clone(self);
+        tokio::task::spawn_blocking(move || reg.register_socket(&iface, bound_ip, tcp_shutdown))
+            .await
+            .map_err(|err| {
+                NetError::PolicyRejected(format!("socket registration task failed: {err}"))
+            })?
+    }
+
+    async fn register_socket_with_probe_async(
+        self: &Arc<Self>,
+        iface: OsInterfaceInfo,
+        bound_ip: IpAddr,
+        tcp_shutdown: Option<std::net::TcpStream>,
+        binding_probe: Option<SocketBindingProbe>,
+    ) -> Result<SocketEpochGuard, NetError> {
+        let reg = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            reg.register_socket_with_probe(&iface, bound_ip, tcp_shutdown, binding_probe)
+        })
+        .await
+        .map_err(|err| {
+            NetError::PolicyRejected(format!("socket registration task failed: {err}"))
+        })?
+    }
+
     fn fresh_iface(&self) -> Result<OsInterfaceInfo, NetError> {
         if self.closed.load(Ordering::Acquire) {
             return Err(NetError::CompartmentClosed {
@@ -764,6 +958,30 @@ impl KillSwitchRegistry {
             });
         }
         let snap = self.interfaces.snapshot();
+        let Some(iface) = find_iface_in_slice(&snap, &self.if_name).cloned() else {
+            return Err(NetError::KillSwitchEngaged {
+                interface: self.if_name.to_string(),
+            });
+        };
+        if !iface.is_up {
+            return Err(NetError::KillSwitchEngaged {
+                interface: self.if_name.to_string(),
+            });
+        }
+        Ok(iface)
+    }
+
+    async fn fresh_iface_async(&self) -> Result<OsInterfaceInfo, NetError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(NetError::CompartmentClosed {
+                reason: "compartment shut down".to_owned(),
+            });
+        }
+        let Ok(snap) = self.interfaces.try_snapshot_async().await else {
+            return Err(NetError::KillSwitchEngaged {
+                interface: self.if_name.to_string(),
+            });
+        };
         let Some(iface) = find_iface_in_slice(&snap, &self.if_name).cloned() else {
             return Err(NetError::KillSwitchEngaged {
                 interface: self.if_name.to_string(),
@@ -820,19 +1038,68 @@ impl SocketEpochGuard {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .has_changed()
-                .unwrap_or(true);
+                .unwrap_or(true)
+            // Read last, after the watch state: see `KillSwitchRegistry::consume_watch_change`.
+            || self.registry.change_in_flight.load(Ordering::Acquire);
         if changed {
             self.registry.reconcile_and_teardown();
-            if self.registry.closed.load(Ordering::Acquire) {
-                return Err(NetError::CompartmentClosed {
-                    reason: "compartment shut down".to_owned(),
-                });
-            }
-            if self.registry.epoch.load(Ordering::Acquire) != self.bound_epoch {
-                return Err(NetError::KillSwitchEngaged {
-                    interface: self.registry.if_name.to_string(),
-                });
-            }
+        }
+        // Re-read unconditionally: a reconcile on another thread may have consumed the pending
+        // change and advanced the epoch between the first epoch read and the checks above.
+        if self.registry.closed.load(Ordering::Acquire) {
+            return Err(NetError::CompartmentClosed {
+                reason: "compartment shut down".to_owned(),
+            });
+        }
+        if self.registry.epoch.load(Ordering::Acquire) != self.bound_epoch {
+            return Err(NetError::KillSwitchEngaged {
+                interface: self.registry.if_name.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    async fn check_alive_async(&self) -> Result<(), NetError> {
+        if self.registry.closed.load(Ordering::Acquire) {
+            return Err(NetError::CompartmentClosed {
+                reason: "compartment shut down".to_owned(),
+            });
+        }
+        if self.registry.epoch.load(Ordering::Acquire) != self.bound_epoch {
+            return Err(NetError::KillSwitchEngaged {
+                interface: self.registry.if_name.to_string(),
+            });
+        }
+        let fast_healthy = self.registry.interfaces.is_healthy_fast();
+        let changed = self
+            .registry
+            .interfaces
+            .route_epoch_for(Some(self.bound_index))
+            != self.registry.last_route_epoch.load(Ordering::Acquire)
+            || !fast_healthy.unwrap_or(false)
+            || self
+                .registry
+                .watch_rx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .has_changed()
+                .unwrap_or(true)
+            // Read last, after the watch state: see `KillSwitchRegistry::consume_watch_change`.
+            || self.registry.change_in_flight.load(Ordering::Acquire);
+        if changed {
+            self.registry.reconcile_and_teardown_async(false).await;
+        }
+        // Re-read unconditionally: a reconcile on another thread may have consumed the pending
+        // change and advanced the epoch between the first epoch read and the checks above.
+        if self.registry.closed.load(Ordering::Acquire) {
+            return Err(NetError::CompartmentClosed {
+                reason: "compartment shut down".to_owned(),
+            });
+        }
+        if self.registry.epoch.load(Ordering::Acquire) != self.bound_epoch {
+            return Err(NetError::KillSwitchEngaged {
+                interface: self.registry.if_name.to_string(),
+            });
         }
         Ok(())
     }
@@ -842,11 +1109,101 @@ impl SocketEpochGuard {
             let notified = self.registry.teardown_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if let Err(err) = self.check_alive() {
+            if let Err(err) = self.check_alive_async().await {
                 return err;
             }
             notified.await;
         }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct DnsCacheKey {
+    policy_tag: String,
+    iface_name: Option<String>,
+    host: String,
+    family_code: u8,
+}
+
+struct DnsCacheEntry {
+    ips: Vec<IpAddr>,
+    expires_at_ms: u64,
+    seq: u64,
+}
+
+#[derive(Default)]
+struct DnsRecordCache {
+    entries: BTreeMap<DnsCacheKey, DnsCacheEntry>,
+    next_seq: u64,
+    last_epoch: u64,
+    last_pool_gen: u64,
+}
+
+impl DnsRecordCache {
+    fn sync_generation(&mut self, cur_epoch: u64, cur_pool_gen: u64) {
+        if cur_epoch != self.last_epoch || cur_pool_gen != self.last_pool_gen {
+            self.entries.clear();
+            self.last_epoch = cur_epoch;
+            self.last_pool_gen = cur_pool_gen;
+        }
+    }
+
+    fn lookup(
+        &mut self,
+        key: &DnsCacheKey,
+        now_ms: u64,
+        cur_epoch: u64,
+        cur_pool_gen: u64,
+    ) -> Option<Vec<IpAddr>> {
+        self.sync_generation(cur_epoch, cur_pool_gen);
+        self.entries.retain(|_, entry| now_ms < entry.expires_at_ms);
+        self.entries.get(key).map(|entry| entry.ips.clone())
+    }
+
+    fn insert(
+        &mut self,
+        key: DnsCacheKey,
+        ips: Vec<IpAddr>,
+        ttl_secs: u32,
+        now_ms: u64,
+        cur_epoch: u64,
+        cur_pool_gen: u64,
+    ) {
+        if ips.is_empty() || ttl_secs == 0 {
+            return;
+        }
+        self.sync_generation(cur_epoch, cur_pool_gen);
+        self.entries.retain(|_, entry| now_ms < entry.expires_at_ms);
+        if !self.entries.contains_key(&key) {
+            while self.entries.len() >= MAX_DNS_CACHE_ENTRIES {
+                let oldest_key = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.seq)
+                    .map(|(k, _)| k.clone());
+                let Some(evict_k) = oldest_key else {
+                    break;
+                };
+                self.entries.remove(&evict_k);
+            }
+        }
+        let ttl_ms = u64::from(ttl_secs)
+            .saturating_mul(1_000)
+            .clamp(1_000, MAX_DNS_CACHE_TTL_MS);
+        self.next_seq = self.next_seq.saturating_add(1);
+        let seq = self.next_seq;
+        self.entries.insert(
+            key,
+            DnsCacheEntry {
+                ips,
+                expires_at_ms: now_ms.saturating_add(ttl_ms),
+                seq,
+            },
+        );
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
     }
 }
 
@@ -863,6 +1220,7 @@ struct CompartmentSocketCore {
     registries: Mutex<BTreeMap<String, Arc<KillSwitchRegistry>>>,
     allow_cross_host_udp_relay: AtomicBool,
     dns_pool: Arc<PersistentDnsPool>,
+    dns_cache: Mutex<DnsRecordCache>,
     compartment_epoch_tx: Arc<watch::Sender<u64>>,
     _compartment_epoch_rx: watch::Receiver<u64>,
     global_watcher_started: AtomicBool,
@@ -894,7 +1252,64 @@ fn filter_bootstrap_ips_for_family(
 }
 
 impl CompartmentSocketCore {
+    fn dns_cache_key(
+        &self,
+        policy_kind: &str,
+        iface_ctx: Option<(&OsInterfaceInfo, bool, bool)>,
+        host: &str,
+        requested_family: AddressFamilyPolicy,
+        allow_v4: bool,
+        allow_v6: bool,
+    ) -> DnsCacheKey {
+        let req_code = match requested_family {
+            AddressFamilyPolicy::AutoFromInterface => 0_u8,
+            AddressFamilyPolicy::Ipv4Only => 1_u8,
+            AddressFamilyPolicy::Ipv6Only => 2_u8,
+        };
+        let family_code = (req_code << 2) | (u8::from(allow_v4) << 1) | u8::from(allow_v6);
+        DnsCacheKey {
+            policy_tag: format!("{policy_kind}:{}", compartment_identity_tag(&self.policy)),
+            iface_name: iface_ctx.map(|(i, _, _)| i.name.clone()),
+            host: host.trim().trim_end_matches('.').to_ascii_lowercase(),
+            family_code,
+        }
+    }
+
+    fn lookup_dns_cache(&self, key: &DnsCacheKey) -> Option<Vec<IpAddr>> {
+        let now_ms = self.clock.now_ms();
+        let cur_epoch = *self.compartment_epoch_tx.borrow();
+        let cur_pool_gen = self.dns_pool.generation();
+        self.dns_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lookup(key, now_ms, cur_epoch, cur_pool_gen)
+    }
+
+    fn store_dns_cache(&self, key: DnsCacheKey, ips: Vec<IpAddr>, min_ttl_secs: Option<u32>) {
+        let Some(ttl_secs) = min_ttl_secs else {
+            return;
+        };
+        if ttl_secs == 0 || ips.is_empty() {
+            return;
+        }
+        let now_ms = self.clock.now_ms();
+        let cur_epoch = *self.compartment_epoch_tx.borrow();
+        let cur_pool_gen = self.dns_pool.generation();
+        self.dns_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key, ips, ttl_secs, now_ms, cur_epoch, cur_pool_gen);
+    }
+
     fn registry_for(&self, if_name: &str) -> Arc<KillSwitchRegistry> {
+        self.registry_for_with_index(if_name, None)
+    }
+
+    fn registry_for_with_index(
+        &self,
+        if_name: &str,
+        known_index: Option<InterfaceIndex>,
+    ) -> Arc<KillSwitchRegistry> {
         let mut guard = self
             .registries
             .lock()
@@ -902,13 +1317,64 @@ impl CompartmentSocketCore {
         if let Some(existing) = guard.get(if_name) {
             return Arc::clone(existing);
         }
-        let reg = KillSwitchRegistry::new(
+        let reg = if known_index.is_some() {
+            KillSwitchRegistry::new_with_index(
+                if_name,
+                Arc::clone(&self.interfaces),
+                Arc::clone(&self.closed),
+                Arc::clone(&self.close_notify),
+                Arc::clone(&self.dns_pool),
+                Arc::clone(&self.compartment_epoch_tx),
+                known_index,
+            )
+        } else {
+            KillSwitchRegistry::new(
+                if_name,
+                Arc::clone(&self.interfaces),
+                Arc::clone(&self.closed),
+                Arc::clone(&self.close_notify),
+                Arc::clone(&self.dns_pool),
+                Arc::clone(&self.compartment_epoch_tx),
+            )
+        };
+        guard.insert(if_name.to_owned(), Arc::clone(&reg));
+        reg
+    }
+
+    async fn registry_for_async(
+        &self,
+        if_name: &str,
+        known_index: Option<InterfaceIndex>,
+    ) -> Arc<KillSwitchRegistry> {
+        {
+            let guard = self
+                .registries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = guard.get(if_name) {
+                return Arc::clone(existing);
+            }
+        }
+        let resolved_idx = match known_index {
+            Some(idx) => Some(idx),
+            None => find_iface_in_slice(&self.interfaces.snapshot_async().await, if_name)
+                .map(|i| i.index),
+        };
+        let mut guard = self
+            .registries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = guard.get(if_name) {
+            return Arc::clone(existing);
+        }
+        let reg = KillSwitchRegistry::new_with_index(
             if_name,
             Arc::clone(&self.interfaces),
             Arc::clone(&self.closed),
             Arc::clone(&self.close_notify),
             Arc::clone(&self.dns_pool),
             Arc::clone(&self.compartment_epoch_tx),
+            resolved_idx,
         );
         guard.insert(if_name.to_owned(), Arc::clone(&reg));
         reg
@@ -920,7 +1386,7 @@ impl CompartmentSocketCore {
                 let core = Arc::clone(self);
                 let mut rx = self.interfaces.subscribe();
                 let mut last_re = self.interfaces.route_epoch_for(None);
-                let mut was_healthy = self.interfaces.is_healthy();
+                let mut was_healthy = self.interfaces.is_healthy_fast().unwrap_or(false);
                 handle.spawn(async move {
                     loop {
                         tokio::select! {
@@ -931,12 +1397,16 @@ impl CompartmentSocketCore {
                                 if core.closed.load(Ordering::Acquire) {
                                     break;
                                 }
-                                let healthy = core.interfaces.is_healthy();
+                                let healthy = core.interfaces.is_healthy_async().await;
                                 let cur_re = core.interfaces.route_epoch_for(None);
                                 let route_changed = cur_re != last_re;
                                 last_re = cur_re;
                                 if route_changed || (was_healthy && !healthy) {
                                     core.dns_pool.clear();
+                                    core.dns_cache
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .clear();
                                     bump_compartment_epoch_sender(&core.compartment_epoch_tx);
                                 }
                                 was_healthy = healthy;
@@ -951,6 +1421,30 @@ impl CompartmentSocketCore {
                 self.global_watcher_started.store(false, Ordering::Release);
             }
         }
+    }
+
+    async fn fresh_iface_by_name_async(&self, if_name: &str) -> Result<OsInterfaceInfo, NetError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(NetError::CompartmentClosed {
+                reason: "compartment closed".to_owned(),
+            });
+        }
+        let Ok(snap) = self.interfaces.try_snapshot_async().await else {
+            return Err(NetError::KillSwitchEngaged {
+                interface: if_name.to_owned(),
+            });
+        };
+        let Some(iface) = find_iface_in_slice(&snap, if_name).cloned() else {
+            return Err(NetError::KillSwitchEngaged {
+                interface: if_name.to_owned(),
+            });
+        };
+        if !iface.is_up {
+            return Err(NetError::KillSwitchEngaged {
+                interface: if_name.to_owned(),
+            });
+        }
+        Ok(iface)
     }
 
     fn fresh_iface_by_name(&self, if_name: &str) -> Result<OsInterfaceInfo, NetError> {
@@ -978,6 +1472,22 @@ impl CompartmentSocketCore {
         Ok(iface)
     }
 
+    async fn resolve_bound_interface_async(
+        &self,
+        if_name: &str,
+        family: AddressFamilyPolicy,
+        suppress_v6_if_v4_only: bool,
+    ) -> Result<(OsInterfaceInfo, bool, bool), NetError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(NetError::CompartmentClosed {
+                reason: "compartment closed".to_owned(),
+            });
+        }
+        reject_disabled_kill_switch(&self.policy)?;
+        let iface = self.fresh_iface_by_name_async(if_name).await?;
+        evaluate_bound_interface_families(if_name, iface, family, suppress_v6_if_v4_only)
+    }
+
     fn resolve_bound_interface(
         &self,
         if_name: &str,
@@ -991,43 +1501,7 @@ impl CompartmentSocketCore {
         }
         reject_disabled_kill_switch(&self.policy)?;
         let iface = self.fresh_iface_by_name(if_name)?;
-
-        let has_v4 = !iface.ipv4_addrs.is_empty();
-        // SECURITY: Link-local `fe80::/10` is OS-assigned on IPv4-only interfaces and must not count as routable IPv6.
-        let has_v6 = iface.ipv6_addrs.iter().copied().any(is_routable_v6);
-        let allow_v4 = match family {
-            AddressFamilyPolicy::Ipv4Only | AddressFamilyPolicy::AutoFromInterface => has_v4,
-            AddressFamilyPolicy::Ipv6Only => false,
-        };
-        let allow_v6 = match family {
-            AddressFamilyPolicy::Ipv6Only => has_v6,
-            AddressFamilyPolicy::Ipv4Only => false,
-            AddressFamilyPolicy::AutoFromInterface => {
-                if suppress_v6_if_v4_only && !has_v6 {
-                    false
-                } else {
-                    has_v6
-                }
-            }
-        };
-
-        if !allow_v4 && !allow_v6 {
-            if family == AddressFamilyPolicy::Ipv6Only
-                && suppress_v6_if_v4_only
-                && has_v4
-                && !has_v6
-            {
-                return Err(NetError::AddressFamilySuppressed { family: "ipv6" });
-            }
-            if family == AddressFamilyPolicy::Ipv4Only && !has_v4 && has_v6 {
-                return Err(NetError::AddressFamilySuppressed { family: "ipv4" });
-            }
-            return Err(NetError::KillSwitchEngaged {
-                interface: if_name.to_owned(),
-            });
-        }
-
-        Ok((iface, allow_v4, allow_v6))
+        evaluate_bound_interface_families(if_name, iface, family, suppress_v6_if_v4_only)
     }
 
     async fn resolve_clearnet_interface_dns(
@@ -1047,7 +1521,7 @@ impl CompartmentSocketCore {
             return filter_bootstrap_ips_for_family(ips, allow_v4, allow_v6);
         }
 
-        let snap = self.interfaces.snapshot();
+        let snap = self.interfaces.snapshot_async().await;
         let candidates = select_clearnet_dns_interfaces(&snap, family);
         if candidates.is_empty() {
             return Err(DnsError::LeakBlockedByPolicy(
@@ -1081,6 +1555,16 @@ impl CompartmentSocketCore {
         addr: SocketAddr,
         bound_if_name: Option<&str>,
     ) -> Result<Box<dyn TransportStream>, NetError> {
+        self.connect_raw_bound_with_timeout(addr, bound_if_name, self.connect_timeout_ms)
+            .await
+    }
+
+    async fn connect_raw_bound_with_timeout(
+        &self,
+        addr: SocketAddr,
+        bound_if_name: Option<&str>,
+        timeout_ms: u64,
+    ) -> Result<Box<dyn TransportStream>, NetError> {
         let domain = match addr {
             SocketAddr::V4(_) => Domain::IPV4,
             SocketAddr::V6(_) => Domain::IPV6,
@@ -1099,7 +1583,7 @@ impl CompartmentSocketCore {
         let refreshed_if = if let Some(if_name) = bound_if_name {
             // SECURITY: Always refresh the interface snapshot immediately before bind so stale
             // pre-DNS snapshots cannot bind to a downed or re-indexed adapter.
-            let bound_if = self.fresh_iface_by_name(if_name)?;
+            let bound_if = self.fresh_iface_by_name_async(if_name).await?;
             #[cfg(windows)]
             {
                 let _ = bt_sys::bind_socket_to_interface_source(&sock, &bound_if, family, 0)
@@ -1138,14 +1622,19 @@ impl CompartmentSocketCore {
 
         let guard = if let Some(ref bound_if) = refreshed_if {
             let local_ip = tokio_stream.local_addr().map_err(map_io_err)?.ip();
-            let reg = self.registry_for(&bound_if.name);
-            Some(reg.register_socket(bound_if, local_ip, tcp_shutdown)?)
+            let reg = self
+                .registry_for_async(&bound_if.name, Some(bound_if.index))
+                .await;
+            Some(
+                reg.register_socket_async(bound_if.clone(), local_ip, tcp_shutdown)
+                    .await?,
+            )
         } else {
             None
         };
 
         let write_ready = tokio_stream.writable();
-        let timeout = self.clock.sleep_ms(self.connect_timeout_ms);
+        let timeout = self.clock.sleep_ms(timeout_ms);
         if let Some(ref g) = guard {
             tokio::select! {
                 biased;
@@ -1153,7 +1642,7 @@ impl CompartmentSocketCore {
                 _ = timeout => return Err(NetError::TimedOut),
                 res = write_ready => res.map_err(map_io_err)?,
             }
-            g.check_alive()?;
+            g.check_alive_async().await?;
         } else {
             tokio::select! {
                 _ = timeout => return Err(NetError::TimedOut),
@@ -1166,7 +1655,7 @@ impl CompartmentSocketCore {
         }
 
         if let Some(ref bound_if) = refreshed_if {
-            let fresh_verify = self.fresh_iface_by_name(&bound_if.name)?;
+            let fresh_verify = self.fresh_iface_by_name_async(&bound_if.name).await?;
             if !fresh_verify.is_up || fresh_verify.index != bound_if.index {
                 return Err(NetError::KillSwitchEngaged {
                     interface: bound_if.name.clone(),
@@ -1177,12 +1666,12 @@ impl CompartmentSocketCore {
         }
 
         if let Some(ref g) = guard {
-            g.check_alive()?;
+            g.check_alive_async().await?;
         }
 
         Ok(Box::new(OsTransportStream {
             inner: tokio_stream,
-            guard,
+            guard: guard.map(Arc::new),
         }))
     }
 
@@ -1203,7 +1692,7 @@ impl CompartmentSocketCore {
         }
 
         let refreshed_if = if let Some(if_name) = bound_if_name {
-            let bound_if = self.fresh_iface_by_name(if_name)?;
+            let bound_if = self.fresh_iface_by_name_async(if_name).await?;
             let _ = bt_sys::bind_socket_to_interface_source(&sock, &bound_if, family, bind_port)
                 .map_err(map_io_err)?;
             Some(bound_if)
@@ -1220,7 +1709,7 @@ impl CompartmentSocketCore {
         let probe_udp = std_udp.try_clone().ok();
         let tokio_udp = tokio::net::UdpSocket::from_std(std_udp).map_err(map_io_err)?;
         let guard = if let Some(ref bound_if) = refreshed_if {
-            let fresh_verify = self.fresh_iface_by_name(&bound_if.name)?;
+            let fresh_verify = self.fresh_iface_by_name_async(&bound_if.name).await?;
             if !fresh_verify.is_up || fresh_verify.index != bound_if.index {
                 return Err(NetError::KillSwitchEngaged {
                     interface: bound_if.name.clone(),
@@ -1228,13 +1717,18 @@ impl CompartmentSocketCore {
             }
             let verified = bt_sys::verify_socket_bound_to_interface(&tokio_udp, &fresh_verify)
                 .map_err(map_io_err)?;
-            let reg = self.registry_for(&bound_if.name);
+            let reg = self
+                .registry_for_async(&bound_if.name, Some(bound_if.index))
+                .await;
             let probe: Option<SocketBindingProbe> = probe_udp.map(|sock_handle| {
                 Box::new(move |iface: &OsInterfaceInfo| {
                     bt_sys::verify_socket_bound_to_interface(&sock_handle, iface).is_ok()
                 }) as SocketBindingProbe
             });
-            Some(reg.register_socket_with_probe(&fresh_verify, verified.ip(), None, probe)?)
+            Some(
+                reg.register_socket_with_probe_async(fresh_verify, verified.ip(), None, probe)
+                    .await?,
+            )
         } else {
             None
         };
@@ -1246,6 +1740,140 @@ impl CompartmentSocketCore {
             clock: Arc::clone(&self.clock),
             last_verified_ms: AtomicU64::new(self.clock.now_ms()),
         }))
+    }
+
+    async fn query_dot_qtype(
+        &self,
+        pool_key: &DnsPoolKey,
+        ep: &DotEndpoint,
+        dot_tls: &StrictTlsConfig,
+        iface_name: Option<&str>,
+        host: &str,
+        qtype: u16,
+    ) -> Result<DecodedDnsResponse, DnsError> {
+        let tx_id = random_dns_tx_id()?;
+        let pool_gen = self.dns_pool.generation();
+        let fut = async {
+            let mut pooled = self.dns_pool.checkout(pool_key);
+            let attempts = if pooled.is_some() { 2_u8 } else { 1_u8 };
+            let mut err_out = None;
+            for attempt in 0..attempts {
+                let from_pool = pooled.is_some();
+                let mut tls_stream = if let Some(existing) = pooled.take() {
+                    existing
+                } else {
+                    let stream = self
+                        .connect_raw_bound(ep.connect_addr, iface_name)
+                        .await
+                        .map_err(map_net_to_dns_err)?;
+                    RustlsTransportStream::connect(stream, dot_tls, &ep.tls_server_name)
+                        .await
+                        .map_err(map_net_to_dns_err)?
+                };
+                match exchange_dot_query_on_stream_with_ttl(&mut tls_stream, tx_id, host, qtype)
+                    .await
+                {
+                    Ok(decoded) => {
+                        if self.dns_pool.generation() == pool_gen {
+                            self.dns_pool.checkin_for_generation(
+                                pool_key.clone(),
+                                tls_stream,
+                                pool_gen,
+                            );
+                        } else {
+                            let _ = tls_stream.shutdown().await;
+                        }
+                        return Ok(decoded);
+                    }
+                    Err(err) => {
+                        let _ = tls_stream.shutdown().await;
+                        if from_pool
+                            && attempt.saturating_add(1) < attempts
+                            && is_retryable_pooled_dns_err(&err)
+                        {
+                            continue;
+                        }
+                        err_out = Some(err);
+                        break;
+                    }
+                }
+            }
+            Err(err_out.unwrap_or(DnsError::NoRecords))
+        };
+        tokio::select! {
+            _ = self.clock.sleep_ms(self.dns_timeout_ms) => Err(DnsError::Timeout),
+            r = fut => r,
+        }
+    }
+
+    async fn query_doh_qtype(
+        &self,
+        pool_key: &DnsPoolKey,
+        ep: &DohEndpoint,
+        iface_name: Option<&str>,
+        host: &str,
+        qtype: u16,
+    ) -> Result<DecodedDnsResponse, DnsError> {
+        let tx_id = random_dns_tx_id()?;
+        let pool_gen = self.dns_pool.generation();
+        let fut = async {
+            let mut pooled = self.dns_pool.checkout(pool_key);
+            let attempts = if pooled.is_some() { 2_u8 } else { 1_u8 };
+            let mut err_out = None;
+            for attempt in 0..attempts {
+                let from_pool = pooled.is_some();
+                let mut tls_stream = if let Some(existing) = pooled.take() {
+                    existing
+                } else {
+                    let stream = self
+                        .connect_raw_bound(ep.connect_addr, iface_name)
+                        .await
+                        .map_err(map_net_to_dns_err)?;
+                    RustlsTransportStream::connect(stream, &self.tls, &ep.tls_server_name)
+                        .await
+                        .map_err(map_net_to_dns_err)?
+                };
+                match exchange_doh_query_on_stream_with_ttl(
+                    &mut tls_stream,
+                    ep,
+                    tx_id,
+                    host,
+                    qtype,
+                    true,
+                )
+                .await
+                {
+                    Ok((decoded, keep_alive)) => {
+                        if keep_alive && self.dns_pool.generation() == pool_gen {
+                            self.dns_pool.checkin_for_generation(
+                                pool_key.clone(),
+                                tls_stream,
+                                pool_gen,
+                            );
+                        } else {
+                            let _ = tls_stream.shutdown().await;
+                        }
+                        return Ok(decoded);
+                    }
+                    Err(err) => {
+                        let _ = tls_stream.shutdown().await;
+                        if from_pool
+                            && attempt.saturating_add(1) < attempts
+                            && is_retryable_pooled_dns_err(&err)
+                        {
+                            continue;
+                        }
+                        err_out = Some(err);
+                        break;
+                    }
+                }
+            }
+            Err(err_out.unwrap_or(DnsError::NoRecords))
+        };
+        tokio::select! {
+            _ = self.clock.sleep_ms(self.dns_timeout_ms) => Err(DnsError::Timeout),
+            r = fut => r,
+        }
     }
 
     async fn resolve_with_dns_policy(
@@ -1309,9 +1937,22 @@ impl CompartmentSocketCore {
                         "requested address family suppressed by compartment".to_owned(),
                     ));
                 }
+                let cache_key = self.dns_cache_key(
+                    "dot",
+                    iface_ctx,
+                    host,
+                    requested_family,
+                    allow_v4,
+                    allow_v6,
+                );
+                if let Some(cached) = self.lookup_dns_cache(&cache_key) {
+                    return Ok(cached);
+                }
                 let iface_name = iface_ctx.map(|(i, _, _)| i.name.as_str());
                 let compartment_tag = compartment_identity_tag(&self.policy);
+                let dot_tls = self.tls.for_dot();
                 let mut results = Vec::new();
+                let mut min_ttl_secs: Option<u32> = None;
                 let mut last_err: Option<DnsError> = None;
 
                 for raw_ep in endpoints {
@@ -1328,72 +1969,37 @@ impl CompartmentSocketCore {
                         connect_addr: ep.connect_addr,
                         tls_server_name: ep.tls_server_name.clone(),
                     };
-                    for &qtype in &qtypes {
-                        let tx_id = random_dns_tx_id()?;
-                        let pool_gen = self.dns_pool.generation();
-                        let fut = async {
-                            let mut pooled = self.dns_pool.checkout(&pool_key);
-                            let attempts = if pooled.is_some() { 2_u8 } else { 1_u8 };
-                            let mut err_out = None;
-                            for attempt in 0..attempts {
-                                let from_pool = pooled.is_some();
-                                let mut tls_stream = if let Some(existing) = pooled.take() {
-                                    existing
-                                } else {
-                                    let stream = self
-                                        .connect_raw_bound(ep.connect_addr, iface_name)
-                                        .await
-                                        .map_err(map_net_to_dns_err)?;
-                                    RustlsTransportStream::connect(
-                                        stream,
-                                        &self.tls,
-                                        &ep.tls_server_name,
-                                    )
-                                    .await
-                                    .map_err(map_net_to_dns_err)?
-                                };
-                                match exchange_dot_query_on_stream(
-                                    &mut tls_stream,
-                                    tx_id,
-                                    host,
-                                    qtype,
-                                )
-                                .await
-                                {
-                                    Ok(ips) => {
-                                        if self.dns_pool.generation() == pool_gen {
-                                            self.dns_pool.checkin_for_generation(
-                                                pool_key.clone(),
-                                                tls_stream,
-                                                pool_gen,
-                                            );
-                                        } else {
-                                            let _ = tls_stream.shutdown().await;
-                                        }
-                                        return Ok(ips);
-                                    }
-                                    Err(err) => {
-                                        let _ = tls_stream.shutdown().await;
-                                        if from_pool
-                                            && attempt.saturating_add(1) < attempts
-                                            && is_retryable_pooled_dns_err(&err)
-                                        {
-                                            continue;
-                                        }
-                                        err_out = Some(err);
-                                        break;
-                                    }
-                                }
+                    let outcomes: [Option<Result<DecodedDnsResponse, DnsError>>; 2] =
+                        match qtypes.as_slice() {
+                            [q0, q1] => {
+                                let (r0, r1) = tokio::join!(
+                                    self.query_dot_qtype(
+                                        &pool_key, &ep, &dot_tls, iface_name, host, *q0
+                                    ),
+                                    self.query_dot_qtype(
+                                        &pool_key, &ep, &dot_tls, iface_name, host, *q1
+                                    ),
+                                );
+                                [Some(r0), Some(r1)]
                             }
-                            Err(err_out.unwrap_or(DnsError::NoRecords))
+                            [q0] => [
+                                Some(
+                                    self.query_dot_qtype(
+                                        &pool_key, &ep, &dot_tls, iface_name, host, *q0,
+                                    )
+                                    .await,
+                                ),
+                                None,
+                            ],
+                            _ => [None, None],
                         };
-                        let res = tokio::select! {
-                            _ = self.clock.sleep_ms(self.dns_timeout_ms) => Err(DnsError::Timeout),
-                            r = fut => r,
-                        };
+                    for res in outcomes.into_iter().flatten() {
                         match res {
-                            Ok(ips) => {
-                                for ip in ips {
+                            Ok(decoded) => {
+                                if let Some(ttl) = decoded.min_ttl_secs {
+                                    min_ttl_secs = Some(min_ttl_secs.map_or(ttl, |c| c.min(ttl)));
+                                }
+                                for ip in decoded.addrs {
                                     if !results.contains(&ip) {
                                         results.push(ip);
                                     }
@@ -1403,6 +2009,7 @@ impl CompartmentSocketCore {
                         }
                     }
                     if !results.is_empty() {
+                        self.store_dns_cache(cache_key, results.clone(), min_ttl_secs);
                         return Ok(results);
                     }
                 }
@@ -1419,9 +2026,21 @@ impl CompartmentSocketCore {
                         "requested address family suppressed by compartment".to_owned(),
                     ));
                 }
+                let cache_key = self.dns_cache_key(
+                    "doh",
+                    iface_ctx,
+                    host,
+                    requested_family,
+                    allow_v4,
+                    allow_v6,
+                );
+                if let Some(cached) = self.lookup_dns_cache(&cache_key) {
+                    return Ok(cached);
+                }
                 let iface_name = iface_ctx.map(|(i, _, _)| i.name.as_str());
                 let compartment_tag = compartment_identity_tag(&self.policy);
                 let mut results = Vec::new();
+                let mut min_ttl_secs: Option<u32> = None;
                 let mut last_err: Option<DnsError> = None;
 
                 for raw_ep in endpoints {
@@ -1438,74 +2057,31 @@ impl CompartmentSocketCore {
                         connect_addr: ep.connect_addr,
                         tls_server_name: ep.tls_server_name.clone(),
                     };
-                    for &qtype in &qtypes {
-                        let tx_id = random_dns_tx_id()?;
-                        let pool_gen = self.dns_pool.generation();
-                        let fut = async {
-                            let mut pooled = self.dns_pool.checkout(&pool_key);
-                            let attempts = if pooled.is_some() { 2_u8 } else { 1_u8 };
-                            let mut err_out = None;
-                            for attempt in 0..attempts {
-                                let from_pool = pooled.is_some();
-                                let mut tls_stream = if let Some(existing) = pooled.take() {
-                                    existing
-                                } else {
-                                    let stream = self
-                                        .connect_raw_bound(ep.connect_addr, iface_name)
-                                        .await
-                                        .map_err(map_net_to_dns_err)?;
-                                    RustlsTransportStream::connect(
-                                        stream,
-                                        &self.tls,
-                                        &ep.tls_server_name,
-                                    )
-                                    .await
-                                    .map_err(map_net_to_dns_err)?
-                                };
-                                match exchange_doh_query_on_stream(
-                                    &mut tls_stream,
-                                    &ep,
-                                    tx_id,
-                                    host,
-                                    qtype,
-                                    true,
-                                )
-                                .await
-                                {
-                                    Ok((ips, keep_alive)) => {
-                                        if keep_alive && self.dns_pool.generation() == pool_gen {
-                                            self.dns_pool.checkin_for_generation(
-                                                pool_key.clone(),
-                                                tls_stream,
-                                                pool_gen,
-                                            );
-                                        } else {
-                                            let _ = tls_stream.shutdown().await;
-                                        }
-                                        return Ok(ips);
-                                    }
-                                    Err(err) => {
-                                        let _ = tls_stream.shutdown().await;
-                                        if from_pool
-                                            && attempt.saturating_add(1) < attempts
-                                            && is_retryable_pooled_dns_err(&err)
-                                        {
-                                            continue;
-                                        }
-                                        err_out = Some(err);
-                                        break;
-                                    }
-                                }
+                    let outcomes: [Option<Result<DecodedDnsResponse, DnsError>>; 2] =
+                        match qtypes.as_slice() {
+                            [q0, q1] => {
+                                let (r0, r1) = tokio::join!(
+                                    self.query_doh_qtype(&pool_key, &ep, iface_name, host, *q0),
+                                    self.query_doh_qtype(&pool_key, &ep, iface_name, host, *q1),
+                                );
+                                [Some(r0), Some(r1)]
                             }
-                            Err(err_out.unwrap_or(DnsError::NoRecords))
+                            [q0] => [
+                                Some(
+                                    self.query_doh_qtype(&pool_key, &ep, iface_name, host, *q0)
+                                        .await,
+                                ),
+                                None,
+                            ],
+                            _ => [None, None],
                         };
-                        let res = tokio::select! {
-                            _ = self.clock.sleep_ms(self.dns_timeout_ms) => Err(DnsError::Timeout),
-                            r = fut => r,
-                        };
+                    for res in outcomes.into_iter().flatten() {
                         match res {
-                            Ok(ips) => {
-                                for ip in ips {
+                            Ok(decoded) => {
+                                if let Some(ttl) = decoded.min_ttl_secs {
+                                    min_ttl_secs = Some(min_ttl_secs.map_or(ttl, |c| c.min(ttl)));
+                                }
+                                for ip in decoded.addrs {
                                     if !results.contains(&ip) {
                                         results.push(ip);
                                     }
@@ -1515,6 +2091,7 @@ impl CompartmentSocketCore {
                         }
                     }
                     if !results.is_empty() {
+                        self.store_dns_cache(cache_key, results.clone(), min_ttl_secs);
                         return Ok(results);
                     }
                 }
@@ -1543,8 +2120,14 @@ impl CompartmentSocketCore {
                         iface.name
                     )));
                 }
+                let cache_key =
+                    self.dns_cache_key("if", iface_ctx, host, requested_family, allow_v4, allow_v6);
+                if let Some(cached) = self.lookup_dns_cache(&cache_key) {
+                    return Ok(cached);
+                }
                 let qtypes = qtypes_for_family(requested_family, allow_v4, allow_v6);
                 let mut results = Vec::new();
+                let mut min_ttl_secs: Option<u32> = None;
                 let mut last_err: Option<DnsError> = None;
                 for &server_ip in &iface.dns_servers {
                     let family = match server_ip {
@@ -1588,9 +2171,13 @@ impl CompartmentSocketCore {
                             let Some(pkt) = buf.get(..n) else {
                                 continue;
                             };
-                            match decode_dns_response_for_query(tx_id, host, qtype, pkt) {
-                                Ok(ips) => {
-                                    for ip in ips {
+                            match decode_dns_response_for_query_with_ttl(tx_id, host, qtype, pkt) {
+                                Ok(decoded) => {
+                                    if let Some(ttl) = decoded.min_ttl_secs {
+                                        min_ttl_secs =
+                                            Some(min_ttl_secs.map_or(ttl, |c| c.min(ttl)));
+                                    }
+                                    for ip in decoded.addrs {
                                         if !results.contains(&ip) {
                                             results.push(ip);
                                         }
@@ -1611,6 +2198,7 @@ impl CompartmentSocketCore {
                         }
                     }
                     if !results.is_empty() {
+                        self.store_dns_cache(cache_key, results.clone(), min_ttl_secs);
                         return Ok(results);
                     }
                 }
@@ -1622,6 +2210,46 @@ impl CompartmentSocketCore {
             }
         }
     }
+}
+
+fn evaluate_bound_interface_families(
+    if_name: &str,
+    iface: OsInterfaceInfo,
+    family: AddressFamilyPolicy,
+    suppress_v6_if_v4_only: bool,
+) -> Result<(OsInterfaceInfo, bool, bool), NetError> {
+    let has_v4 = !iface.ipv4_addrs.is_empty();
+    // SECURITY: Link-local `fe80::/10` is OS-assigned on IPv4-only interfaces and must not count as routable IPv6.
+    let has_v6 = iface.ipv6_addrs.iter().copied().any(is_routable_v6);
+    let allow_v4 = match family {
+        AddressFamilyPolicy::Ipv4Only | AddressFamilyPolicy::AutoFromInterface => has_v4,
+        AddressFamilyPolicy::Ipv6Only => false,
+    };
+    let allow_v6 = match family {
+        AddressFamilyPolicy::Ipv6Only => has_v6,
+        AddressFamilyPolicy::Ipv4Only => false,
+        AddressFamilyPolicy::AutoFromInterface => {
+            if suppress_v6_if_v4_only && !has_v6 {
+                false
+            } else {
+                has_v6
+            }
+        }
+    };
+
+    if !allow_v4 && !allow_v6 {
+        if family == AddressFamilyPolicy::Ipv6Only && suppress_v6_if_v4_only && has_v4 && !has_v6 {
+            return Err(NetError::AddressFamilySuppressed { family: "ipv6" });
+        }
+        if family == AddressFamilyPolicy::Ipv4Only && !has_v4 && has_v6 {
+            return Err(NetError::AddressFamilySuppressed { family: "ipv4" });
+        }
+        return Err(NetError::KillSwitchEngaged {
+            interface: if_name.to_owned(),
+        });
+    }
+
+    Ok((iface, allow_v4, allow_v6))
 }
 
 /// Bound DNS resolver attached to a [`NetworkCompartment`].
@@ -1660,7 +2288,8 @@ impl DnsResolver for CompartmentDnsResolver {
                     if let Some(if_name) = bind_interface {
                         let (iface, v4, v6) = self
                             .core
-                            .resolve_bound_interface(if_name, family, true)
+                            .resolve_bound_interface_async(if_name, family, true)
+                            .await
                             .map_err(map_net_to_dns_err)?;
                         self.core
                             .resolve_with_dns_policy(
@@ -1699,7 +2328,12 @@ impl DnsResolver for CompartmentDnsResolver {
                         })?;
                     let (iface, v4, v6) = self
                         .core
-                        .resolve_bound_interface(if_name, effective_family, *suppress_v6_if_v4_only)
+                        .resolve_bound_interface_async(
+                            if_name,
+                            effective_family,
+                            *suppress_v6_if_v4_only,
+                        )
+                        .await
                         .map_err(map_net_to_dns_err)?;
                     if effective_family == AddressFamilyPolicy::Ipv6Only && !v6 {
                         return Err(DnsError::LeakBlockedByPolicy(
@@ -1753,6 +2387,7 @@ impl NetworkCompartment {
             registries: Mutex::new(BTreeMap::new()),
             allow_cross_host_udp_relay: AtomicBool::new(false),
             dns_pool: Arc::new(PersistentDnsPool::default()),
+            dns_cache: Mutex::new(DnsRecordCache::default()),
             compartment_epoch_tx: Arc::new(compartment_epoch_tx),
             _compartment_epoch_rx: compartment_epoch_rx,
             global_watcher_started: AtomicBool::new(false),
@@ -1817,6 +2452,11 @@ impl NetworkCompartment {
     /// Drops any pooled persistent DoH/DoT TLS streams held by this compartment.
     pub fn clear_dns_pool(&self) {
         self.core.dns_pool.clear();
+        self.core
+            .dns_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 
     /// Returns the number of idle persistent DoH/DoT TLS streams currently pooled.
@@ -1860,6 +2500,11 @@ impl NetworkCompartment {
     pub fn close(&self) {
         let was_closed = self.core.closed.swap(true, Ordering::AcqRel);
         self.core.dns_pool.clear();
+        self.core
+            .dns_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         self.core.close_notify.notify_waiters();
         if !was_closed {
             bump_compartment_epoch_sender(&self.core.compartment_epoch_tx);
@@ -2080,11 +2725,14 @@ impl NetTransport for NetworkCompartment {
                     suppress_v6_if_v4_only,
                     ..
                 } => {
-                    let (_iface, allow_v4, allow_v6) = self.core.resolve_bound_interface(
-                        if_name,
-                        *address_family,
-                        *suppress_v6_if_v4_only,
-                    )?;
+                    let (_iface, allow_v4, allow_v6) = self
+                        .core
+                        .resolve_bound_interface_async(
+                            if_name,
+                            *address_family,
+                            *suppress_v6_if_v4_only,
+                        )
+                        .await?;
                     let addrs = resolve_target_for_compartment(
                         &target,
                         &self.dns,
@@ -2094,13 +2742,18 @@ impl NetTransport for NetworkCompartment {
                         *suppress_v6_if_v4_only,
                     )
                     .await?;
+                    let sub_timeout_ms =
+                        per_target_connect_timeout_ms(self.core.connect_timeout_ms, addrs.len());
                     let mut last_err = None;
                     for addr in addrs {
-                        let (_, cur_v4, cur_v6) = self.core.resolve_bound_interface(
-                            if_name,
-                            *address_family,
-                            *suppress_v6_if_v4_only,
-                        )?;
+                        let (_, cur_v4, cur_v6) = self
+                            .core
+                            .resolve_bound_interface_async(
+                                if_name,
+                                *address_family,
+                                *suppress_v6_if_v4_only,
+                            )
+                            .await?;
                         if addr.is_ipv6() && !cur_v6 {
                             last_err = Some(NetError::AddressFamilySuppressed { family: "ipv6" });
                             continue;
@@ -2111,7 +2764,11 @@ impl NetTransport for NetworkCompartment {
                         }
                         match self
                             .core
-                            .connect_raw_bound(addr, Some(if_name.as_str()))
+                            .connect_raw_bound_with_timeout(
+                                addr,
+                                Some(if_name.as_str()),
+                                sub_timeout_ms,
+                            )
                             .await
                         {
                             Ok(s) => return Ok(s),
@@ -2132,9 +2789,15 @@ impl NetTransport for NetworkCompartment {
                         false,
                     )
                     .await?;
+                    let sub_timeout_ms =
+                        per_target_connect_timeout_ms(self.core.connect_timeout_ms, addrs.len());
                     let mut last_err = None;
                     for addr in addrs {
-                        match self.core.connect_raw_bound(addr, None).await {
+                        match self
+                            .core
+                            .connect_raw_bound_with_timeout(addr, None, sub_timeout_ms)
+                            .await
+                        {
                             Ok(s) => return Ok(s),
                             Err(e) => last_err = Some(e),
                         }
@@ -2153,11 +2816,14 @@ impl NetTransport for NetworkCompartment {
                     ..
                 } => {
                     let bound_if = if let Some(if_name) = bind_interface {
-                        let (iface, _, _) = self.core.resolve_bound_interface(
-                            if_name,
-                            AddressFamilyPolicy::AutoFromInterface,
-                            true,
-                        )?;
+                        let (iface, _, _) = self
+                            .core
+                            .resolve_bound_interface_async(
+                                if_name,
+                                AddressFamilyPolicy::AutoFromInterface,
+                                true,
+                            )
+                            .await?;
                         Some(iface)
                     } else {
                         None
@@ -2172,18 +2838,29 @@ impl NetTransport for NetworkCompartment {
                     let proxy_addrs = self
                         .resolve_proxy_addr(host, *port, bound_if.as_ref())
                         .await?;
+                    let sub_timeout_ms = per_target_connect_timeout_ms(
+                        self.core.connect_timeout_ms,
+                        proxy_addrs.len(),
+                    );
                     let mut last_err = None;
                     for proxy_addr in proxy_addrs {
                         if let Some(if_name) = bind_interface {
-                            let _ = self.core.resolve_bound_interface(
-                                if_name,
-                                AddressFamilyPolicy::AutoFromInterface,
-                                true,
-                            )?;
+                            let _ = self
+                                .core
+                                .resolve_bound_interface_async(
+                                    if_name,
+                                    AddressFamilyPolicy::AutoFromInterface,
+                                    true,
+                                )
+                                .await?;
                         }
                         let mut stream = match self
                             .core
-                            .connect_raw_bound(proxy_addr, bind_interface.as_deref())
+                            .connect_raw_bound_with_timeout(
+                                proxy_addr,
+                                bind_interface.as_deref(),
+                                sub_timeout_ms,
+                            )
                             .await
                         {
                             Ok(s) => s,
@@ -2255,16 +2932,20 @@ impl NetTransport for NetworkCompartment {
                     suppress_v6_if_v4_only,
                     ..
                 } => {
-                    let (iface, allow_v4, allow_v6) = self.core.resolve_bound_interface(
-                        if_name,
-                        *address_family,
-                        *suppress_v6_if_v4_only,
-                    )?;
+                    let (iface, allow_v4, allow_v6) = self
+                        .core
+                        .resolve_bound_interface_async(
+                            if_name,
+                            *address_family,
+                            *suppress_v6_if_v4_only,
+                        )
+                        .await?;
                     let family = select_bind_family(*address_family, allow_v4, allow_v6)?;
-                    bind_os_tcp_listener(bind_port, Some(&iface), family, &self.core)
+                    bind_os_tcp_listener_async(bind_port, Some(iface), family, &self.core).await
                 }
                 CompartmentPolicy::Clearnet { .. } => {
-                    bind_os_tcp_listener(bind_port, None, SocketFamily::Ipv4, &self.core)
+                    bind_os_tcp_listener_async(bind_port, None, SocketFamily::Ipv4, &self.core)
+                        .await
                 }
             }
         })
@@ -2307,11 +2988,14 @@ impl NetTransport for NetworkCompartment {
                     bind_interface,
                 } => {
                     let bound_if = if let Some(if_name) = bind_interface {
-                        let (iface, _, _) = self.core.resolve_bound_interface(
-                            if_name,
-                            AddressFamilyPolicy::AutoFromInterface,
-                            true,
-                        )?;
+                        let (iface, _, _) = self
+                            .core
+                            .resolve_bound_interface_async(
+                                if_name,
+                                AddressFamilyPolicy::AutoFromInterface,
+                                true,
+                            )
+                            .await?;
                         Some(iface)
                     } else {
                         None
@@ -2319,11 +3003,19 @@ impl NetTransport for NetworkCompartment {
                     let proxy_addrs = self
                         .resolve_proxy_addr(host, *port, bound_if.as_ref())
                         .await?;
+                    let sub_timeout_ms = per_target_connect_timeout_ms(
+                        self.core.connect_timeout_ms,
+                        proxy_addrs.len(),
+                    );
                     let mut last_err = None;
                     for proxy_addr in proxy_addrs {
                         let mut ctrl = match self
                             .core
-                            .connect_raw_bound(proxy_addr, bind_interface.as_deref())
+                            .connect_raw_bound_with_timeout(
+                                proxy_addr,
+                                bind_interface.as_deref(),
+                                sub_timeout_ms,
+                            )
                             .await
                         {
                             Ok(s) => s,
@@ -2372,11 +3064,14 @@ impl NetTransport for NetworkCompartment {
                     suppress_v6_if_v4_only,
                     ..
                 } => {
-                    let (_iface, allow_v4, allow_v6) = self.core.resolve_bound_interface(
-                        if_name,
-                        *address_family,
-                        *suppress_v6_if_v4_only,
-                    )?;
+                    let (_iface, allow_v4, allow_v6) = self
+                        .core
+                        .resolve_bound_interface_async(
+                            if_name,
+                            *address_family,
+                            *suppress_v6_if_v4_only,
+                        )
+                        .await?;
                     let family = select_bind_family(*address_family, allow_v4, allow_v6)?;
                     self.core
                         .bind_raw_udp(bind_port, Some(if_name.as_str()), family)
@@ -2397,6 +3092,11 @@ impl NetTransport for NetworkCompartment {
 
     fn clear_dns_pool(&self) {
         self.core.dns_pool.clear();
+        self.core
+            .dns_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 
     fn subscribe_compartment_epoch(&self) -> Option<watch::Receiver<u64>> {
@@ -2404,9 +3104,22 @@ impl NetTransport for NetworkCompartment {
     }
 }
 
-fn bind_os_tcp_listener(
+fn per_target_connect_timeout_ms(total_ms: u64, count: usize) -> u64 {
+    if count <= 1 {
+        return total_ms;
+    }
+    let n = u64::try_from(count).unwrap_or(u64::MAX).max(1);
+    total_ms
+        .checked_div(n)
+        .unwrap_or(total_ms)
+        .max(50)
+        .min(total_ms)
+        .min(DEFAULT_PER_TARGET_CONNECT_SUBTIMEOUT_MS)
+}
+
+async fn bind_os_tcp_listener_async(
     bind_port: u16,
-    iface: Option<&OsInterfaceInfo>,
+    iface: Option<OsInterfaceInfo>,
     family: SocketFamily,
     core: &Arc<CompartmentSocketCore>,
 ) -> Result<Box<dyn TransportListener>, NetError> {
@@ -2423,7 +3136,7 @@ fn bind_os_tcp_listener(
     }
 
     let refreshed_if = if let Some(hint_if) = iface {
-        let bound_if = core.fresh_iface_by_name(&hint_if.name)?;
+        let bound_if = core.fresh_iface_by_name_async(&hint_if.name).await?;
         let _ = bt_sys::bind_socket_to_interface_source(&sock, &bound_if, family, bind_port)
             .map_err(map_io_err)?;
         Some(bound_if)
@@ -2441,7 +3154,7 @@ fn bind_os_tcp_listener(
     let probe_listener = std_listener.try_clone().ok();
     let tokio_listener = tokio::net::TcpListener::from_std(std_listener).map_err(map_io_err)?;
     let guard = if let Some(ref bound_if) = refreshed_if {
-        let fresh_verify = core.fresh_iface_by_name(&bound_if.name)?;
+        let fresh_verify = core.fresh_iface_by_name_async(&bound_if.name).await?;
         if !fresh_verify.is_up || fresh_verify.index != bound_if.index {
             return Err(NetError::KillSwitchEngaged {
                 interface: bound_if.name.clone(),
@@ -2449,13 +3162,18 @@ fn bind_os_tcp_listener(
         }
         let verified = bt_sys::verify_socket_bound_to_interface(&tokio_listener, &fresh_verify)
             .map_err(map_io_err)?;
-        let reg = core.registry_for(&bound_if.name);
+        let reg = core
+            .registry_for_async(&bound_if.name, Some(bound_if.index))
+            .await;
         let probe: Option<SocketBindingProbe> = probe_listener.map(|sock_handle| {
             Box::new(move |iface: &OsInterfaceInfo| {
                 bt_sys::verify_socket_bound_to_interface(&sock_handle, iface).is_ok()
             }) as SocketBindingProbe
         });
-        Some(reg.register_socket_with_probe(&fresh_verify, verified.ip(), None, probe)?)
+        Some(
+            reg.register_socket_with_probe_async(fresh_verify, verified.ip(), None, probe)
+                .await?,
+        )
     } else {
         None
     };
@@ -2706,13 +3424,30 @@ fn combine_family_policy(
     }
 }
 
+fn iface_name_matches(iface_name: &str, query: &str) -> bool {
+    #[cfg(windows)]
+    {
+        iface_name.eq_ignore_ascii_case(query)
+    }
+    #[cfg(not(windows))]
+    {
+        iface_name == query
+    }
+}
+
+fn iface_matches_query(iface: &OsInterfaceInfo, query: &str) -> bool {
+    iface_name_matches(&iface.name, query)
+        || iface
+            .os_guid
+            .as_deref()
+            .is_some_and(|guid| guid.eq_ignore_ascii_case(query))
+}
+
 fn find_iface_in_slice<'a>(
     slice: &'a [OsInterfaceInfo],
     query: &str,
 ) -> Option<&'a OsInterfaceInfo> {
-    slice
-        .iter()
-        .find(|i| i.name == query || i.os_guid.as_deref() == Some(query))
+    slice.iter().find(|i| iface_matches_query(i, query))
 }
 
 const fn is_global_v6(ip: Ipv6Addr) -> bool {
@@ -3057,7 +3792,7 @@ fn collect_forbidden_local_ips(
     }
     let mut forbidden_local_ips: Vec<IpAddr> = Vec::new();
     for iface in local_snapshot {
-        if allowed_iface_name.is_some_and(|name| iface.name == name) {
+        if allowed_iface_name.is_some_and(|name| iface_matches_query(iface, name)) {
             continue;
         }
         for &v4 in &iface.ipv4_addrs {
@@ -3292,37 +4027,49 @@ pub fn verify_external_ip_consistency(
 
 struct OsTransportStream {
     inner: tokio::net::TcpStream,
-    guard: Option<SocketEpochGuard>,
+    guard: Option<Arc<SocketEpochGuard>>,
 }
 
-impl TransportStream for OsTransportStream {
+struct OsTransportReadHalf {
+    inner: tokio::net::tcp::OwnedReadHalf,
+    guard: Option<Arc<SocketEpochGuard>>,
+}
+
+struct OsTransportWriteHalf {
+    inner: tokio::net::tcp::OwnedWriteHalf,
+    guard: Option<Arc<SocketEpochGuard>>,
+}
+
+impl TransportReadHalf for OsTransportReadHalf {
     fn read<'a>(&'a mut self, buf: &'a mut [u8]) -> BoxFuture<'a, Result<usize, NetError>> {
         Box::pin(async move {
             if let Some(ref guard) = self.guard {
-                guard.check_alive()?;
+                guard.check_alive_async().await?;
                 let n = tokio::select! {
                     biased;
                     err = guard.wait_until_down() => return Err(err),
                     res = self.inner.read(buf) => res.map_err(map_io_err)?,
                 };
-                guard.check_alive()?;
+                guard.check_alive_async().await?;
                 Ok(n)
             } else {
                 self.inner.read(buf).await.map_err(map_io_err)
             }
         })
     }
+}
 
+impl TransportWriteHalf for OsTransportWriteHalf {
     fn write<'a>(&'a mut self, buf: &'a [u8]) -> BoxFuture<'a, Result<usize, NetError>> {
         Box::pin(async move {
             if let Some(ref guard) = self.guard {
-                guard.check_alive()?;
+                guard.check_alive_async().await?;
                 let n = tokio::select! {
                     biased;
                     err = guard.wait_until_down() => return Err(err),
                     res = self.inner.write(buf) => res.map_err(map_io_err)?,
                 };
-                guard.check_alive()?;
+                guard.check_alive_async().await?;
                 Ok(n)
             } else {
                 self.inner.write(buf).await.map_err(map_io_err)
@@ -3333,13 +4080,13 @@ impl TransportStream for OsTransportStream {
     fn flush(&mut self) -> BoxFuture<'_, Result<(), NetError>> {
         Box::pin(async move {
             if let Some(ref guard) = self.guard {
-                guard.check_alive()?;
+                guard.check_alive_async().await?;
                 tokio::select! {
                     biased;
                     err = guard.wait_until_down() => return Err(err),
                     res = self.inner.flush() => res.map_err(map_io_err)?,
                 }
-                guard.check_alive()?;
+                guard.check_alive_async().await?;
                 Ok(())
             } else {
                 self.inner.flush().await.map_err(map_io_err)
@@ -3350,13 +4097,83 @@ impl TransportStream for OsTransportStream {
     fn shutdown(&mut self) -> BoxFuture<'_, Result<(), NetError>> {
         Box::pin(async move {
             if let Some(ref guard) = self.guard {
-                guard.check_alive()?;
+                guard.check_alive_async().await?;
                 tokio::select! {
                     biased;
                     err = guard.wait_until_down() => return Err(err),
                     res = self.inner.shutdown() => res.map_err(map_io_err)?,
                 }
-                guard.check_alive()?;
+                guard.check_alive_async().await?;
+                Ok(())
+            } else {
+                self.inner.shutdown().await.map_err(map_io_err)
+            }
+        })
+    }
+}
+
+impl TransportStream for OsTransportStream {
+    fn read<'a>(&'a mut self, buf: &'a mut [u8]) -> BoxFuture<'a, Result<usize, NetError>> {
+        Box::pin(async move {
+            if let Some(ref guard) = self.guard {
+                guard.check_alive_async().await?;
+                let n = tokio::select! {
+                    biased;
+                    err = guard.wait_until_down() => return Err(err),
+                    res = self.inner.read(buf) => res.map_err(map_io_err)?,
+                };
+                guard.check_alive_async().await?;
+                Ok(n)
+            } else {
+                self.inner.read(buf).await.map_err(map_io_err)
+            }
+        })
+    }
+
+    fn write<'a>(&'a mut self, buf: &'a [u8]) -> BoxFuture<'a, Result<usize, NetError>> {
+        Box::pin(async move {
+            if let Some(ref guard) = self.guard {
+                guard.check_alive_async().await?;
+                let n = tokio::select! {
+                    biased;
+                    err = guard.wait_until_down() => return Err(err),
+                    res = self.inner.write(buf) => res.map_err(map_io_err)?,
+                };
+                guard.check_alive_async().await?;
+                Ok(n)
+            } else {
+                self.inner.write(buf).await.map_err(map_io_err)
+            }
+        })
+    }
+
+    fn flush(&mut self) -> BoxFuture<'_, Result<(), NetError>> {
+        Box::pin(async move {
+            if let Some(ref guard) = self.guard {
+                guard.check_alive_async().await?;
+                tokio::select! {
+                    biased;
+                    err = guard.wait_until_down() => return Err(err),
+                    res = self.inner.flush() => res.map_err(map_io_err)?,
+                }
+                guard.check_alive_async().await?;
+                Ok(())
+            } else {
+                self.inner.flush().await.map_err(map_io_err)
+            }
+        })
+    }
+
+    fn shutdown(&mut self) -> BoxFuture<'_, Result<(), NetError>> {
+        Box::pin(async move {
+            if let Some(ref guard) = self.guard {
+                guard.check_alive_async().await?;
+                tokio::select! {
+                    biased;
+                    err = guard.wait_until_down() => return Err(err),
+                    res = self.inner.shutdown() => res.map_err(map_io_err)?,
+                }
+                guard.check_alive_async().await?;
                 Ok(())
             } else {
                 self.inner.shutdown().await.map_err(map_io_err)
@@ -3387,6 +4204,24 @@ impl TransportStream for OsTransportStream {
             bt_sys::verify_socket_bound_to_interface(&self.inner, &fresh_if).map_err(map_io_err)?;
         Ok(())
     }
+
+    fn into_split(
+        self: Box<Self>,
+    ) -> Result<(Box<dyn TransportReadHalf>, Box<dyn TransportWriteHalf>), Box<dyn TransportStream>>
+    {
+        let OsTransportStream { inner, guard } = *self;
+        let (read_half, write_half) = inner.into_split();
+        Ok((
+            Box::new(OsTransportReadHalf {
+                inner: read_half,
+                guard: guard.clone(),
+            }),
+            Box::new(OsTransportWriteHalf {
+                inner: write_half,
+                guard,
+            }),
+        ))
+    }
 }
 
 struct OsTransportListener {
@@ -3400,15 +4235,15 @@ impl TransportListener for OsTransportListener {
     ) -> BoxFuture<'_, Result<(Box<dyn TransportStream>, SocketAddr), NetError>> {
         Box::pin(async move {
             if let Some(ref listener_guard) = self.guard {
-                listener_guard.check_alive()?;
+                listener_guard.check_alive_async().await?;
                 let (stream, peer) = tokio::select! {
                     biased;
                     err = listener_guard.wait_until_down() => return Err(err),
                     res = self.inner.accept() => res.map_err(map_io_err)?,
                 };
-                listener_guard.check_alive()?;
+                listener_guard.check_alive_async().await?;
                 // Read back and verify local socket binding on accept before exposing the stream.
-                let fresh_if = listener_guard.registry.fresh_iface()?;
+                let fresh_if = listener_guard.registry.fresh_iface_async().await?;
                 if fresh_if.index != listener_guard.bound_index {
                     return Err(NetError::KillSwitchEngaged {
                         interface: listener_guard.registry.if_name.to_string(),
@@ -3421,15 +4256,14 @@ impl TransportListener for OsTransportListener {
                 let tokio_stream =
                     tokio::net::TcpStream::from_std(std_stream).map_err(map_io_err)?;
                 let _ = tokio_stream.set_nodelay(true);
-                let stream_guard = listener_guard.registry.register_socket(
-                    &fresh_if,
-                    accepted_local.ip(),
-                    tcp_shutdown,
-                )?;
+                let stream_guard = listener_guard
+                    .registry
+                    .register_socket_async(fresh_if, accepted_local.ip(), tcp_shutdown)
+                    .await?;
                 Ok((
                     Box::new(OsTransportStream {
                         inner: tokio_stream,
-                        guard: Some(stream_guard),
+                        guard: Some(Arc::new(stream_guard)),
                     }) as Box<dyn TransportStream>,
                     peer,
                 ))
@@ -3473,13 +4307,13 @@ impl TransportDatagram for OsTransportDatagram {
                 )
             })?;
             if let Some(ref guard) = self.guard {
-                guard.check_alive()?;
+                guard.check_alive_async().await?;
                 let now_ms = self.clock.now_ms();
                 let last_ms = self.last_verified_ms.load(Ordering::Acquire);
                 if !self.first_send_verified.load(Ordering::Acquire)
                     || now_ms.saturating_sub(last_ms) >= 10_000
                 {
-                    let fresh_if = guard.registry.fresh_iface()?;
+                    let fresh_if = guard.registry.fresh_iface_async().await?;
                     if !fresh_if.is_up || fresh_if.index != guard.bound_index {
                         return Err(NetError::KillSwitchEngaged {
                             interface: guard.registry.if_name.to_string(),
@@ -3496,7 +4330,7 @@ impl TransportDatagram for OsTransportDatagram {
                     err = guard.wait_until_down() => return Err(err),
                     res = self.inner.send_to(buf, addr) => res.map_err(map_io_err)?,
                 };
-                guard.check_alive()?;
+                guard.check_alive_async().await?;
                 Ok(n)
             } else {
                 self.inner.send_to(buf, addr).await.map_err(map_io_err)
@@ -3510,13 +4344,13 @@ impl TransportDatagram for OsTransportDatagram {
     ) -> BoxFuture<'a, Result<(usize, SocketAddr), NetError>> {
         Box::pin(async move {
             if let Some(ref guard) = self.guard {
-                guard.check_alive()?;
+                guard.check_alive_async().await?;
                 let res = tokio::select! {
                     biased;
                     err = guard.wait_until_down() => return Err(err),
                     res = self.inner.recv_from(buf) => res.map_err(map_io_err)?,
                 };
-                guard.check_alive()?;
+                guard.check_alive_async().await?;
                 Ok(res)
             } else {
                 self.inner.recv_from(buf).await.map_err(map_io_err)
@@ -3526,5 +4360,454 @@ impl TransportDatagram for OsTransportDatagram {
 
     fn local_addr(&self) -> Result<SocketAddr, NetError> {
         self.inner.local_addr().map_err(map_io_err)
+    }
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::*;
+
+    fn active_loopback_iface() -> OsInterfaceInfo {
+        let Ok(ifaces) = bt_sys::list_network_interfaces() else {
+            panic!("OS interface enumeration must succeed");
+        };
+        ifaces
+            .into_iter()
+            .find(|i| i.is_up && i.ipv4_addrs.contains(&Ipv4Addr::LOCALHOST))
+            .unwrap_or_else(|| panic!("host must have an active IPv4 loopback interface"))
+    }
+
+    fn empty_tls() -> StrictTlsConfig {
+        StrictTlsConfig::with_custom_roots(std::iter::empty())
+            .unwrap_or_else(|e| panic!("tls init must succeed: {e}"))
+    }
+
+    async fn read_exact_half(
+        rd: &mut dyn TransportReadHalf,
+        len: usize,
+    ) -> Result<Vec<u8>, NetError> {
+        let mut out = vec![0_u8; len];
+        let mut off = 0_usize;
+        while off < len {
+            let Some(dst) = out.get_mut(off..) else {
+                break;
+            };
+            let n = rd.read(dst).await?;
+            if n == 0 {
+                return Err(NetError::Io {
+                    kind: ErrorKind::UnexpectedEof,
+                    message: "unexpected EOF on split read half".to_owned(),
+                });
+            }
+            off = off.saturating_add(n);
+        }
+        Ok(out)
+    }
+
+    async fn write_all_half(wr: &mut dyn TransportWriteHalf, buf: &[u8]) -> Result<(), NetError> {
+        let mut off = 0_usize;
+        while off < buf.len() {
+            let Some(src) = buf.get(off..) else {
+                break;
+            };
+            let n = wr.write(src).await?;
+            if n == 0 {
+                return Err(NetError::BrokenPipe);
+            }
+            off = off.saturating_add(n);
+        }
+        wr.flush().await
+    }
+
+    #[tokio::test]
+    async fn os_transport_stream_into_split_concurrent_rw_and_shared_guard_drop() {
+        let loopback = active_loopback_iface();
+        let provider = Arc::new(MockInterfaceProvider::new(vec![loopback.clone()]));
+        let compartment = NetworkCompartment::new(NetworkCompartmentConfig {
+            policy: CompartmentPolicy::VpnInterface {
+                if_name: loopback.name.clone(),
+                address_family: AddressFamilyPolicy::Ipv4Only,
+                strict_kill_switch: true,
+                suppress_v6_if_v4_only: true,
+                dns_policy: DnsPolicy::InterfaceDnsOnly,
+            },
+            tls: empty_tls(),
+            interface_provider: Arc::clone(&provider) as Arc<dyn InterfaceProvider>,
+            bootstrap_hosts: BTreeMap::new(),
+            clock: Arc::new(SystemClock::new()),
+            connect_timeout_ms: 5_000,
+            dns_timeout_ms: 5_000,
+        });
+
+        let Ok(mut listener) = compartment.listen_tcp(0).await else {
+            panic!("listen_tcp must succeed");
+        };
+        let Ok(listen_addr) = listener.local_addr() else {
+            panic!("listener local_addr must succeed");
+        };
+
+        let accept_fut = listener.accept();
+        let connect_fut = compartment.connect_tcp(TargetEndpoint::SocketAddr(listen_addr));
+        let (acc_res, cli_res) = tokio::join!(accept_fut, connect_fut);
+        let Ok((srv_stream, _)) = acc_res else {
+            panic!("accept must succeed");
+        };
+        let Ok(cli_stream) = cli_res else {
+            panic!("connect_tcp must succeed");
+        };
+
+        // Listener (1) + accepted stream (1) + client stream (1) = 3 registered sockets.
+        let reg = compartment.core.registry_for(&loopback.name);
+        assert_eq!(
+            reg.sockets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            3
+        );
+        drop(listener);
+        assert_eq!(
+            reg.sockets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            2
+        );
+
+        let Ok((mut cli_rd, mut cli_wr)) = cli_stream.into_split() else {
+            panic!("OsTransportStream::into_split must succeed");
+        };
+        let Ok((mut srv_rd, mut srv_wr)) = srv_stream.into_split() else {
+            panic!("accepted OsTransportStream::into_split must succeed");
+        };
+
+        let payload_c2s: Vec<u8> = (0..128_000_usize)
+            .map(|i| u8::try_from(i % 251).unwrap_or(0))
+            .collect();
+        let payload_s2c: Vec<u8> = (0..128_000_usize)
+            .map(|i| u8::try_from((i.saturating_mul(7)) % 251).unwrap_or(0))
+            .collect();
+
+        let (c_wr_res, c_rd_res, s_wr_res, s_rd_res) = tokio::join!(
+            write_all_half(cli_wr.as_mut(), &payload_c2s),
+            read_exact_half(cli_rd.as_mut(), payload_s2c.len()),
+            write_all_half(srv_wr.as_mut(), &payload_s2c),
+            read_exact_half(srv_rd.as_mut(), payload_c2s.len()),
+        );
+        assert!(c_wr_res.is_ok());
+        assert!(s_wr_res.is_ok());
+        assert_eq!(c_rd_res, Ok(payload_s2c));
+        assert_eq!(s_rd_res, Ok(payload_c2s));
+
+        // Dropping only one half of each stream must keep both guards registered.
+        assert!(cli_wr.shutdown().await.is_ok());
+        drop(cli_wr);
+        assert_eq!(
+            reg.sockets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            2
+        );
+        let mut eof_buf = [0_u8; 8];
+        assert_eq!(srv_rd.read(&mut eof_buf).await, Ok(0));
+
+        // Dropping the remaining half unregisters the client SocketEpochGuard.
+        drop(cli_rd);
+        assert_eq!(
+            reg.sockets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            1
+        );
+
+        drop(srv_wr);
+        assert_eq!(
+            reg.sockets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            1
+        );
+        drop(srv_rd);
+        assert_eq!(
+            reg.sockets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn os_transport_split_halves_enforce_kill_switch_on_both_halves() {
+        let loopback = active_loopback_iface();
+        let provider = Arc::new(MockInterfaceProvider::new(vec![loopback.clone()]));
+        let compartment = NetworkCompartment::new(NetworkCompartmentConfig {
+            policy: CompartmentPolicy::VpnInterface {
+                if_name: loopback.name.clone(),
+                address_family: AddressFamilyPolicy::Ipv4Only,
+                strict_kill_switch: true,
+                suppress_v6_if_v4_only: true,
+                dns_policy: DnsPolicy::InterfaceDnsOnly,
+            },
+            tls: empty_tls(),
+            interface_provider: Arc::clone(&provider) as Arc<dyn InterfaceProvider>,
+            bootstrap_hosts: BTreeMap::new(),
+            clock: Arc::new(SystemClock::new()),
+            connect_timeout_ms: 5_000,
+            dns_timeout_ms: 5_000,
+        });
+
+        let Ok(mut listener) = compartment.listen_tcp(0).await else {
+            panic!("listen_tcp must succeed");
+        };
+        let Ok(listen_addr) = listener.local_addr() else {
+            panic!("listener local_addr must succeed");
+        };
+        let (acc_res, cli_res) = tokio::join!(
+            listener.accept(),
+            compartment.connect_tcp(TargetEndpoint::SocketAddr(listen_addr)),
+        );
+        let Ok((_srv_stream, _)) = acc_res else {
+            panic!("accept must succeed");
+        };
+        let Ok(cli_stream) = cli_res else {
+            panic!("connect_tcp must succeed");
+        };
+        let Ok((mut rd, mut wr)) = cli_stream.into_split() else {
+            panic!("into_split must succeed");
+        };
+
+        let mut buf = [0_u8; 16];
+        let read_fut = rd.read(&mut buf);
+        let trigger_fut = async {
+            tokio::task::yield_now().await;
+            provider.set_interface_up(&loopback.name, false);
+        };
+        let (rd_res, ()) = tokio::join!(read_fut, trigger_fut);
+        assert!(matches!(
+            rd_res,
+            Err(NetError::KillSwitchEngaged { ref interface }) if interface == &loopback.name
+        ));
+        assert!(matches!(
+            wr.write(b"leak-attempt").await,
+            Err(NetError::KillSwitchEngaged { ref interface }) if interface == &loopback.name
+        ));
+    }
+
+    #[test]
+    fn find_iface_in_slice_matches_guid_case_insensitively_and_windows_names() {
+        let ifaces = vec![OsInterfaceInfo {
+            index: InterfaceIndex(7),
+            name: "WireGuard-Tunnel".to_owned(),
+            is_up: true,
+            ipv4_addrs: vec![Ipv4Addr::new(10, 66, 0, 2)],
+            ipv6_addrs: Vec::new(),
+            dns_servers: Vec::new(),
+            os_luid: None,
+            os_guid: Some("{A1B2C3D4-0001-0002-0003-010203040506}".to_owned()),
+        }];
+
+        // GUID matching is case-insensitive on all platforms.
+        let by_lower_guid = find_iface_in_slice(&ifaces, "{a1b2c3d4-0001-0002-0003-010203040506}");
+        assert_eq!(by_lower_guid.map(|i| i.index), Some(InterfaceIndex(7)));
+
+        // Windows interface names are matched case-insensitively; POSIX names stay exact.
+        let by_lower_name = find_iface_in_slice(&ifaces, "wireguard-tunnel");
+        #[cfg(windows)]
+        assert_eq!(by_lower_name.map(|i| i.index), Some(InterfaceIndex(7)));
+        #[cfg(not(windows))]
+        assert!(by_lower_name.is_none());
+
+        // `collect_forbidden_local_ips` skips the bound interface via GUID regardless of casing.
+        let policy = CompartmentPolicy::VpnInterface {
+            if_name: "{a1b2c3d4-0001-0002-0003-010203040506}".to_owned(),
+            address_family: AddressFamilyPolicy::Ipv4Only,
+            strict_kill_switch: true,
+            suppress_v6_if_v4_only: true,
+            dns_policy: DnsPolicy::InterfaceDnsOnly,
+        };
+        assert!(collect_forbidden_local_ips(&policy, &ifaces).is_empty());
+    }
+
+    #[tokio::test]
+    async fn os_interface_provider_async_paths_offload_blocking_enum_off_tokio_worker() {
+        let loopback = active_loopback_iface();
+        let worker_tid = std::thread::current().id();
+        let enum_threads: Arc<Mutex<Vec<std::thread::ThreadId>>> = Arc::new(Mutex::new(Vec::new()));
+        let enum_threads_c = Arc::clone(&enum_threads);
+        let init_done = Arc::new(AtomicBool::new(false));
+        let init_done_c = Arc::clone(&init_done);
+        let loop_clone = loopback.clone();
+
+        let provider = Arc::new(
+            OsInterfaceProvider::with_enumerator(Arc::new(move || {
+                if init_done_c.load(Ordering::Acquire) {
+                    enum_threads_c
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(std::thread::current().id());
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Ok(vec![loop_clone.clone()])
+            }))
+            .unwrap_or_else(|e| panic!("provider init: {e}")),
+        );
+        init_done.store(true, Ordering::Release);
+
+        // Concurrent Tokio task must continue making progress on a current-thread runtime
+        // while `try_snapshot_async()` and `connect_tcp()` run blocking OS enumeration.
+        let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ticks_c = Arc::clone(&ticks);
+        let ticker = tokio::spawn(async move {
+            for _ in 0..20_u8 {
+                ticks_c.fetch_add(1, Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        });
+
+        let snap_res = provider.try_snapshot_async().await;
+        assert!(snap_res.is_ok());
+
+        let compartment = NetworkCompartment::new(NetworkCompartmentConfig {
+            policy: CompartmentPolicy::VpnInterface {
+                if_name: loopback.name.clone(),
+                address_family: AddressFamilyPolicy::Ipv4Only,
+                strict_kill_switch: true,
+                suppress_v6_if_v4_only: true,
+                dns_policy: DnsPolicy::InterfaceDnsOnly,
+            },
+            tls: empty_tls(),
+            interface_provider: Arc::clone(&provider) as Arc<dyn InterfaceProvider>,
+            bootstrap_hosts: BTreeMap::new(),
+            clock: Arc::new(SystemClock::new()),
+            connect_timeout_ms: 5_000,
+            dns_timeout_ms: 5_000,
+        });
+
+        let Ok(mut listener) = compartment.listen_tcp(0).await else {
+            panic!("listen_tcp must succeed");
+        };
+        let Ok(addr) = listener.local_addr() else {
+            panic!("local_addr");
+        };
+        let (acc_res, cli_res) = tokio::join!(
+            listener.accept(),
+            compartment.connect_tcp(TargetEndpoint::SocketAddr(addr)),
+        );
+        assert!(acc_res.is_ok());
+        assert!(cli_res.is_ok());
+        let _ = ticker.await;
+        assert!(ticks.load(Ordering::Relaxed) >= 5);
+
+        let recorded = enum_threads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert!(!recorded.is_empty());
+        for tid in recorded {
+            assert_ne!(
+                tid, worker_tid,
+                "blocking OS interface enumeration must not execute on Tokio async worker thread"
+            );
+        }
+    }
+
+    #[test]
+    fn dns_record_cache_respects_ttl_bounds_and_invalidates_on_epoch_and_pool_gen() {
+        let mut cache = DnsRecordCache::default();
+        let key = DnsCacheKey {
+            policy_tag: "dot:vpn".to_owned(),
+            iface_name: Some("tun0".to_owned()),
+            host: "tracker.example".to_owned(),
+            family_code: 2,
+        };
+        let ips = vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10))];
+
+        // TTL == 0 must not be cached.
+        cache.insert(key.clone(), ips.clone(), 0, 1_000, 1, 1);
+        assert!(cache.lookup(&key, 1_000, 1, 1).is_none());
+
+        // TTL == 5s is cached until 6_000 ms.
+        cache.insert(key.clone(), ips.clone(), 5, 1_000, 1, 1);
+        assert_eq!(cache.lookup(&key, 5_999, 1, 1), Some(ips.clone()));
+        assert!(cache.lookup(&key, 6_000, 1, 1).is_none());
+
+        // Epoch bump or pool generation bump invalidates cached entries immediately.
+        cache.insert(key.clone(), ips.clone(), 30, 10_000, 1, 1);
+        assert!(cache.lookup(&key, 10_100, 2, 1).is_none());
+        cache.insert(key.clone(), ips.clone(), 30, 10_000, 2, 1);
+        assert!(cache.lookup(&key, 10_100, 2, 2).is_none());
+
+        // Capacity stays bounded at MAX_DNS_CACHE_ENTRIES.
+        for idx in 0..MAX_DNS_CACHE_ENTRIES.saturating_add(32) {
+            let k = DnsCacheKey {
+                host: format!("h{idx}.example"),
+                ..key.clone()
+            };
+            cache.insert(k, ips.clone(), 60, 20_000, 2, 2);
+        }
+        assert_eq!(cache.entries.len(), MAX_DNS_CACHE_ENTRIES);
+    }
+
+    #[tokio::test]
+    async fn dot_and_doh_resolve_a_and_aaaa_concurrently_for_dual_stack() {
+        for is_doh in [false, true] {
+            let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+                .await
+                .unwrap_or_else(|e| panic!("bind: {e}"));
+            let listen_addr = listener
+                .local_addr()
+                .unwrap_or_else(|e| panic!("local_addr: {e}"));
+
+            let (tx_both, rx_both) = tokio::sync::oneshot::channel::<bool>();
+            let accept_task = tokio::spawn(async move {
+                let Ok((_s1, _)) = listener.accept().await else {
+                    let _ = tx_both.send(false);
+                    return;
+                };
+                // If A and AAAA are resolved concurrently, the second connection arrives
+                // immediately while the first connection is still open (long before the 300ms DNS timeout).
+                let second =
+                    tokio::time::timeout(Duration::from_millis(120), listener.accept()).await;
+                let ok = second.is_ok();
+                let _ = tx_both.send(ok);
+            });
+
+            let dns_policy = if is_doh {
+                DnsPolicy::BoundDoH {
+                    endpoints: vec![format!("https://{listen_addr}/dns-query")],
+                }
+            } else {
+                DnsPolicy::BoundDoT {
+                    endpoints: vec![format!("{listen_addr}#dns.example")],
+                }
+            };
+            let compartment = NetworkCompartment::new(NetworkCompartmentConfig {
+                policy: CompartmentPolicy::Clearnet { dns_policy },
+                tls: empty_tls(),
+                interface_provider: Arc::new(MockInterfaceProvider::new(vec![
+                    active_loopback_iface(),
+                ])),
+                bootstrap_hosts: BTreeMap::new(),
+                clock: Arc::new(SystemClock::new()),
+                connect_timeout_ms: 5_000,
+                dns_timeout_ms: 300,
+            });
+
+            let res = compartment
+                .dns
+                .resolve("dualstack.example", AddressFamilyPolicy::AutoFromInterface)
+                .await;
+            assert!(res.is_err());
+            let _ = accept_task.await;
+            let both_arrived_concurrently = rx_both.await.unwrap_or(false);
+            assert!(
+                both_arrived_concurrently,
+                "is_doh={is_doh}: expected A and AAAA queries to dial concurrently"
+            );
+        }
     }
 }

@@ -11,9 +11,9 @@ use std::ffi::OsStr;
 use std::io::{self, Write as _};
 use std::path::PathBuf;
 #[cfg(not(windows))]
-use std::process::{ChildStdin, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bt_bencode::BencodeError;
 use bt_metainfo::{
@@ -229,25 +229,54 @@ impl ParserBackend for InProcessParser {
 
 type WorkerReply = io::Result<Option<(WireResponseHeader, Vec<u8>)>>;
 
+struct ParserWriteJob {
+    header: WireRequestHeader,
+    blob: Vec<u8>,
+}
+
 struct PersistentParserChild {
     #[cfg(windows)]
     confined: WindowsRestrictedChild,
     #[cfg(not(windows))]
     confined: ConfinedChild,
-    #[cfg(windows)]
-    stdin: Option<std::fs::File>,
-    #[cfg(not(windows))]
-    stdin: Option<ChildStdin>,
+    write_tx: Option<mpsc::SyncSender<ParserWriteJob>>,
+    write_done_rx: mpsc::Receiver<io::Result<()>>,
+    writer_join: Option<std::thread::JoinHandle<()>>,
     rx: mpsc::Receiver<WorkerReply>,
     reader_join: Option<std::thread::JoinHandle<()>>,
     report: SandboxReport,
+    force_kill: bool,
 }
 
 impl Drop for PersistentParserChild {
     fn drop(&mut self) {
-        // Closing stdin lets the parser worker exit cleanly on EOF without waiting for timeout.
-        drop(self.stdin.take());
-        let started = std::time::Instant::now();
+        // Dropping `write_tx` signals the writer thread to exit and close `stdin`.
+        drop(self.write_tx.take());
+        if self.force_kill {
+            let _ = self.confined.terminate(1);
+            let _ = self.confined.wait();
+            let writer = self.writer_join.take();
+            let reader = self.reader_join.take();
+            if (writer.is_some() || reader.is_some())
+                && let Err(err) = std::thread::Builder::new()
+                    .name("diskrete-parser-reap".to_owned())
+                    .spawn(move || {
+                        if let Some(join) = writer {
+                            let _ = join.join();
+                        }
+                        if let Some(join) = reader {
+                            let _ = join.join();
+                        }
+                    })
+            {
+                let _ = err;
+            }
+            return;
+        }
+        if let Some(join) = self.writer_join.take() {
+            let _ = join.join();
+        }
+        let started = Instant::now();
         let wait_limit = Duration::from_millis(150);
         loop {
             match self.confined.try_wait() {
@@ -453,12 +482,39 @@ impl OutOfProcessParserWorker {
             merged.detail.push_str(&confined.report.detail);
         }
 
+        let mut stdin = stdin;
+        let (write_tx, write_rx) = mpsc::sync_channel::<ParserWriteJob>(1);
+        let (write_done_tx, write_done_rx) = mpsc::sync_channel::<io::Result<()>>(1);
+        let writer_join = match std::thread::Builder::new()
+            .name("diskrete-parser-tx".to_owned())
+            .spawn(move || {
+                while let Ok(job) = write_rx.recv() {
+                    let res = write_envelope(&mut stdin, &job.header, &job.blob);
+                    let failed = res.is_err();
+                    if write_done_tx.send(res).is_err() || failed {
+                        break;
+                    }
+                }
+                drop(stdin);
+            }) {
+            Ok(join) => join,
+            Err(e) => {
+                let _ = confined.terminate(1);
+                let _ = confined.wait();
+                let _ = reader_join.join();
+                return Err(format!("failed starting parser worker writer thread: {e}"));
+            }
+        };
+
         Ok(PersistentParserChild {
             confined,
-            stdin: Some(stdin),
+            write_tx: Some(write_tx),
+            write_done_rx,
+            writer_join: Some(writer_join),
             rx: resp_rx,
             reader_join: Some(reader_join),
             report: merged,
+            force_kill: false,
         })
     }
 
@@ -503,27 +559,81 @@ impl OutOfProcessParserWorker {
                 return Err("parser worker session unavailable".to_owned());
             };
 
-            let write_res = match worker.stdin.as_mut() {
-                Some(stdin) => write_envelope(stdin, header, blob),
-                None => Err(io::Error::new(io::ErrorKind::BrokenPipe, "stdin closed")),
+            let deadline = Instant::now().checked_add(self.request_timeout);
+            let remaining = |dl: Option<Instant>, fallback: Duration| -> Duration {
+                dl.map_or(fallback, |end| {
+                    end.saturating_duration_since(Instant::now())
+                })
             };
-            if let Err(err) = write_res {
+
+            let sent = match worker.write_tx.as_ref() {
+                Some(tx) => tx.send(ParserWriteJob {
+                    header: header.clone(),
+                    blob: blob.to_vec(),
+                }),
+                None => {
+                    let dead = guard.take();
+                    drop(guard);
+                    drop(dead);
+                    if attempt == 0 {
+                        guard = self.session.lock();
+                        continue;
+                    }
+                    let msg = "failed writing request to parser worker: stdin closed".to_owned();
+                    self.mark_worker_degraded(&msg);
+                    return Err(msg);
+                }
+            };
+            if sent.is_err() {
                 let dead = guard.take();
+                drop(guard);
                 drop(dead);
                 if attempt == 0 {
+                    guard = self.session.lock();
                     continue;
                 }
-                let msg = format!("failed writing request to parser worker: {err}");
+                let msg =
+                    "failed writing request to parser worker: writer thread exited".to_owned();
                 self.mark_worker_degraded(&msg);
                 return Err(msg);
             }
 
-            match worker.rx.recv_timeout(self.request_timeout) {
+            let write_wait = remaining(deadline, self.request_timeout);
+            match worker.write_done_rx.recv_timeout(write_wait) {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    let dead = guard.take();
+                    drop(guard);
+                    drop(dead);
+                    if attempt == 0 {
+                        guard = self.session.lock();
+                        continue;
+                    }
+                    let msg = format!("failed writing request to parser worker: {err}");
+                    self.mark_worker_degraded(&msg);
+                    return Err(msg);
+                }
+                Err(_) => {
+                    worker.force_kill = true;
+                    let _ = worker.confined.terminate(1);
+                    let dead = guard.take();
+                    drop(guard);
+                    drop(dead);
+                    let msg = "parser worker timed out writing request".to_owned();
+                    self.mark_worker_degraded(&msg);
+                    return Err(msg);
+                }
+            }
+
+            let read_wait = remaining(deadline, self.request_timeout);
+            match worker.rx.recv_timeout(read_wait) {
                 Ok(Ok(Some(pair))) => return Ok(pair),
                 Ok(Ok(None)) => {
                     let dead = guard.take();
+                    drop(guard);
                     drop(dead);
                     if attempt == 0 {
+                        guard = self.session.lock();
                         continue;
                     }
                     let msg = "parser worker closed stdout unexpectedly".to_owned();
@@ -532,14 +642,17 @@ impl OutOfProcessParserWorker {
                 }
                 Ok(Err(err)) => {
                     let dead = guard.take();
+                    drop(guard);
                     drop(dead);
                     let msg = format!("malformed response frame from parser worker: {err}");
                     self.mark_worker_degraded(&msg);
                     return Err(msg);
                 }
                 Err(_) => {
+                    worker.force_kill = true;
                     let _ = worker.confined.terminate(1);
                     let dead = guard.take();
+                    drop(guard);
                     drop(dead);
                     let msg = "parser worker timed out".to_owned();
                     self.mark_worker_degraded(&msg);
@@ -1132,5 +1245,153 @@ fn decode_automation_error(
         },
         "unsafe_xml" => AutomationError::UnsafeXmlRejected(message.to_owned()),
         _ => AutomationError::InvalidFeedXml(message.to_owned()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const H6_MARKER_PREFIX: &str = "diskrete-h6-stalled-parser-";
+
+    #[test]
+    #[ignore]
+    fn h6_stalled_parser_child_helper() {
+        let should_stall = std::env::current_dir()
+            .ok()
+            .and_then(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|s| s.starts_with(H6_MARKER_PREFIX))
+            })
+            .unwrap_or(false);
+        if !should_stall {
+            return;
+        }
+        std::thread::sleep(Duration::from_secs(15));
+    }
+
+    #[test]
+    fn h6_stalled_child_write_envelope_times_out_within_request_timeout() {
+        let exe = std::env::current_exe().unwrap_or_else(|e| panic!("current_exe failed: {e}"));
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let marker_dir =
+            std::env::temp_dir().join(format!("{H6_MARKER_PREFIX}{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&marker_dir)
+            .unwrap_or_else(|e| panic!("create_dir_all failed: {e}"));
+
+        let policy = SandboxPolicy::for_parser_worker(false);
+        #[cfg(windows)]
+        let (confined, mut stdin, mut stdout) = {
+            let mut confined = spawn_windows_restricted_worker(
+                &exe,
+                &[
+                    OsStr::new("--ignored"),
+                    OsStr::new("--exact"),
+                    OsStr::new("parser_worker::tests::h6_stalled_parser_child_helper"),
+                ],
+                Some(&marker_dir),
+                &policy,
+            )
+            .unwrap_or_else(|e| panic!("spawn_windows_restricted_worker failed: {e}"));
+            let stdin = confined
+                .stdin
+                .take()
+                .unwrap_or_else(|| panic!("missing stdin"));
+            let stdout = confined
+                .stdout
+                .take()
+                .unwrap_or_else(|| panic!("missing stdout"));
+            (confined, stdin, stdout)
+        };
+        #[cfg(not(windows))]
+        let (confined, mut stdin, mut stdout) = {
+            let mut cmd = Command::new(&exe);
+            cmd.args([
+                "--ignored",
+                "--exact",
+                "parser_worker::tests::h6_stalled_parser_child_helper",
+            ])
+            .current_dir(&marker_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+            let mut confined = spawn_confined_child(&mut cmd, &policy)
+                .unwrap_or_else(|e| panic!("spawn_confined_child failed: {e}"));
+            let stdin = confined
+                .child
+                .stdin
+                .take()
+                .unwrap_or_else(|| panic!("missing stdin"));
+            let stdout = confined
+                .child
+                .stdout
+                .take()
+                .unwrap_or_else(|| panic!("missing stdout"));
+            (confined, stdin, stdout)
+        };
+
+        let (resp_tx, resp_rx) = mpsc::sync_channel(1);
+        let reader_join = std::thread::Builder::new()
+            .name("test-h6-parser-rx".to_owned())
+            .spawn(move || {
+                let res = read_envelope::<_, WireResponseHeader>(&mut stdout);
+                let _ = resp_tx.send(res);
+            })
+            .unwrap_or_else(|e| panic!("spawn reader failed: {e}"));
+
+        let (write_tx, write_rx) = mpsc::sync_channel::<ParserWriteJob>(1);
+        let (write_done_tx, write_done_rx) = mpsc::sync_channel::<io::Result<()>>(1);
+        let writer_join = std::thread::Builder::new()
+            .name("test-h6-parser-tx".to_owned())
+            .spawn(move || {
+                while let Ok(job) = write_rx.recv() {
+                    let res = write_envelope(&mut stdin, &job.header, &job.blob);
+                    let failed = res.is_err();
+                    if write_done_tx.send(res).is_err() || failed {
+                        break;
+                    }
+                }
+                drop(stdin);
+            })
+            .unwrap_or_else(|e| panic!("spawn writer failed: {e}"));
+
+        let report = confined.report.clone();
+        let child = PersistentParserChild {
+            confined,
+            write_tx: Some(write_tx),
+            write_done_rx,
+            writer_join: Some(writer_join),
+            rx: resp_rx,
+            reader_join: Some(reader_join),
+            report,
+            force_kill: false,
+        };
+
+        let worker = OutOfProcessParserWorker::new(exe).with_timeout(Duration::from_millis(150));
+        *worker.session.lock() = Some(child);
+
+        // Exceed OS pipe buffer (4 KiB Windows / 64 KiB Unix) so `write_envelope` blocks.
+        let large_blob = vec![0x41_u8; 512 * 1024];
+        let started = Instant::now();
+        let res = worker.exchange(&WireRequestHeader::ParseTorrent, &large_blob);
+        let elapsed = started.elapsed();
+
+        let _ = std::fs::remove_dir_all(&marker_dir);
+        assert!(
+            res.is_err(),
+            "stalled child must fail with timeout, got {res:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "stalled write_envelope must time out promptly near 150ms, took {elapsed:?}"
+        );
+        assert!(worker.session.lock().is_none());
+        assert_eq!(
+            worker.last_sandbox_report().map(|r| r.tier),
+            Some(SandboxTier::Degraded)
+        );
     }
 }

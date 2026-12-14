@@ -8,6 +8,7 @@ use bt_core::{
 use bt_metainfo::{TorrentId, redact_tracker_url_passkey};
 
 use super::ApiRuntime;
+use super::routes_automation::persist_meta_json;
 use super::types::{
     ConnectionAction, ParsedHttpRequest, TorrentTrackersResponse, TrackerDomainSummaryEntry,
     TrackerEntryView, TrackerPoliciesPutRequest, TrackerPoliciesResponse, TrackerSummaryResponse,
@@ -45,9 +46,9 @@ pub(super) async fn dispatch_tracker_route<S: StreamIo>(
             }
             let mut by_domain: BTreeMap<String, Accum> = BTreeMap::new();
             if views.len() <= 2_000 {
+                let mut all_trackers = runtime.session.list_all_torrent_trackers().await;
                 for v in &views {
-                    let Some(snaps) = runtime.session.torrent_trackers(TorrentId(v.id)).await
-                    else {
+                    let Some(snaps) = all_trackers.remove(&TorrentId(v.id)) else {
                         continue;
                     };
                     let mut dom_working: BTreeSet<String> = BTreeSet::new();
@@ -138,6 +139,12 @@ pub(super) async fn dispatch_tracker_route<S: StreamIo>(
             let views = runtime.snapshots.all_views();
             let view_by_id: HashMap<u64, &TorrentView> = views.iter().map(|v| (v.id, v)).collect();
 
+            let all_trackers = if domain_filter_norm.is_some() {
+                Some(runtime.session.list_all_torrent_trackers().await)
+            } else {
+                None
+            };
+
             let mut target_ids: Vec<u64> = Vec::new();
             let mut seen_ids: BTreeSet<u64> = BTreeSet::new();
             if !batch_req.torrent_ids.is_empty() {
@@ -150,7 +157,7 @@ pub(super) async fn dispatch_tracker_route<S: StreamIo>(
                             continue;
                         }
                         if let Some(ref dom) = domain_filter_norm
-                            && !torrent_matches_domain(runtime, v, dom).await
+                            && !torrent_matches_domain(v, dom, all_trackers.as_ref())
                         {
                             continue;
                         }
@@ -163,7 +170,7 @@ pub(super) async fn dispatch_tracker_route<S: StreamIo>(
                         continue;
                     }
                     if let Some(ref dom) = domain_filter_norm
-                        && !torrent_matches_domain(runtime, v, dom).await
+                        && !torrent_matches_domain(v, dom, all_trackers.as_ref())
                     {
                         continue;
                     }
@@ -233,16 +240,41 @@ pub(super) async fn dispatch_tracker_route<S: StreamIo>(
         ("PUT", "/api/v1/trackers/policies") => {
             check_rbac_scope(auth.scope, ApiAction::ManageTrackers, del_files_allowed)?;
             let put_req: TrackerPoliciesPutRequest = parse_json_body(&req.body)?;
+            let prev_policies = runtime.automation.list_tracker_domain_policies();
             let policies = runtime
                 .automation
                 .set_tracker_domain_policies(put_req.policies)?;
-            persist_tracker_policies(runtime).await;
+            if let Err(err) = persist_tracker_policies(runtime).await {
+                let _ = runtime
+                    .automation
+                    .set_tracker_domain_policies(prev_policies);
+                return Err(err);
+            }
             let mut applied_torrents = 0_usize;
             if put_req.apply_existing {
+                let all_trackers = runtime.session.list_all_torrent_trackers().await;
                 let snaps = runtime.session.list_torrents().await;
                 for snap in snaps {
+                    let mut candidate_domains: Vec<&str> = Vec::new();
                     if let Some(ref dom) = snap.primary_tracker_domain
-                        && let Some(policy) = runtime.automation.matching_tracker_domain_policy(dom)
+                        && !dom.is_empty()
+                    {
+                        candidate_domains.push(dom.as_str());
+                    }
+                    if let Some(trk_snaps) = all_trackers.get(&snap.id) {
+                        for ts in trk_snaps {
+                            if !ts.is_session_public_tracker
+                                && !ts.domain.is_empty()
+                                && !candidate_domains.contains(&ts.domain.as_str())
+                            {
+                                candidate_domains.push(ts.domain.as_str());
+                            }
+                        }
+                    }
+                    let matched_policy = candidate_domains
+                        .into_iter()
+                        .find_map(|dom| runtime.automation.matching_tracker_domain_policy(dom));
+                    if let Some(policy) = matched_policy
                         && runtime
                             .session
                             .apply_tracker_domain_policy(snap.id, &policy)
@@ -309,33 +341,46 @@ pub(super) async fn handle_get_torrent_trackers<S: StreamIo>(
     Ok(ConnectionAction::KeepAlive)
 }
 
-async fn persist_tracker_policies(runtime: &ApiRuntime) {
-    if let Ok(bytes) = serde_json::to_vec(&runtime.automation.list_tracker_domain_policies()) {
-        let _ = runtime
-            .session
-            .state()
-            .save_meta("automation_tracker_policies", &bytes)
-            .await;
-    }
+async fn persist_tracker_policies(runtime: &ApiRuntime) -> Result<(), ControlError> {
+    let policies = runtime.automation.list_tracker_domain_policies();
+    persist_meta_json(runtime, "automation_tracker_policies", &policies).await
 }
 
 pub(crate) async fn apply_matching_tracker_policy(runtime: &ApiRuntime, tid: TorrentId) {
-    let domain = match runtime.session.torrent_status(tid).await {
-        Some(snap) => snap.primary_tracker_domain,
-        None => return,
-    };
-    let Some(dom) = domain else {
-        return;
-    };
-    if let Some(policy) = runtime.automation.matching_tracker_domain_policy(&dom) {
+    if let Some(snap) = runtime.session.torrent_status(tid).await
+        && let Some(ref dom) = snap.primary_tracker_domain
+        && !dom.is_empty()
+        && let Some(policy) = runtime.automation.matching_tracker_domain_policy(dom)
+    {
         let _ = runtime
             .session
             .apply_tracker_domain_policy(tid, &policy)
             .await;
+        return;
+    }
+    if let Some(trk_snaps) = runtime.session.torrent_trackers(tid).await {
+        for ts in trk_snaps {
+            if !ts.is_session_public_tracker
+                && !ts.domain.is_empty()
+                && let Some(policy) = runtime
+                    .automation
+                    .matching_tracker_domain_policy(&ts.domain)
+            {
+                let _ = runtime
+                    .session
+                    .apply_tracker_domain_policy(tid, &policy)
+                    .await;
+                return;
+            }
+        }
     }
 }
 
-async fn torrent_matches_domain(runtime: &ApiRuntime, view: &TorrentView, filter: &str) -> bool {
+fn torrent_matches_domain(
+    view: &TorrentView,
+    filter: &str,
+    all_trackers: Option<&HashMap<TorrentId, Vec<bt_core::TrackerStatusSnapshot>>>,
+) -> bool {
     if view
         .primary_tracker_domain
         .as_deref()
@@ -343,11 +388,11 @@ async fn torrent_matches_domain(runtime: &ApiRuntime, view: &TorrentView, filter
     {
         return true;
     }
-    let Some(snaps) = runtime.session.torrent_trackers(TorrentId(view.id)).await else {
+    let Some(snaps) = all_trackers.and_then(|map| map.get(&TorrentId(view.id))) else {
         return false;
     };
     snaps
-        .into_iter()
+        .iter()
         .filter(|s| !s.is_session_public_tracker && !s.domain.is_empty())
         .any(|s| domain_matches(filter, &s.domain))
 }

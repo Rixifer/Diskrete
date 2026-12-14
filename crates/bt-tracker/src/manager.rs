@@ -208,6 +208,7 @@ pub struct TrackerStatusSnapshot {
 /// Snapshot state for one `(tracker, hash_slot, endpoint)` announce slot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrackerSlotState {
+    pub slot_gen: u64,
     pub updating: bool,
     pub started_succeeded: bool,
     pub completed_pending: bool,
@@ -224,8 +225,9 @@ pub struct TrackerSlotState {
 }
 
 impl TrackerSlotState {
-    fn new(now_ms: u64) -> Self {
+    fn new(now_ms: u64, slot_gen: u64) -> Self {
         Self {
+            slot_gen,
             updating: false,
             started_succeeded: false,
             completed_pending: false,
@@ -247,6 +249,7 @@ impl TrackerSlotState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScheduledAnnounceJob {
     pub key: TrackerSlotKey,
+    pub slot_gen: u64,
     pub url: String,
     pub is_session_public_tracker: bool,
     pub endpoint: ListenEndpoint,
@@ -279,6 +282,8 @@ pub struct TrackerSwarmState {
     tiers: Vec<Vec<TrackerEntry>>,
     listen_endpoints: Vec<ListenEndpoint>,
     slots: BTreeMap<TrackerSlotKey, TrackerSlotState>,
+    next_slot_gen: u64,
+    completed_trackers: HashSet<(String, HashSlot)>,
     session_uploaded_delta: u64,
     session_downloaded_delta: u64,
     left: u64,
@@ -419,6 +424,8 @@ impl TrackerSwarmState {
             tiers: Vec::new(),
             listen_endpoints: cfg.listen_endpoints,
             slots: BTreeMap::new(),
+            next_slot_gen: 1,
+            completed_trackers: HashSet::new(),
             session_uploaded_delta: 0,
             session_downloaded_delta: 0,
             left: cfg.left,
@@ -794,8 +801,22 @@ impl TrackerSwarmState {
                 tiers.push(entries);
             }
         }
+        let mut preserved: BTreeMap<(String, HashSlot, u64), (TrackerSlotKey, TrackerSlotState)> =
+            BTreeMap::new();
+        for (&old_key, old_slot) in &self.slots {
+            if let Some(entry) = self
+                .tiers
+                .get(old_key.tier_idx)
+                .and_then(|t| t.get(old_key.tracker_idx))
+            {
+                preserved.insert(
+                    (entry.url.clone(), old_key.hash_slot, old_key.endpoint_id),
+                    (old_key, old_slot.clone()),
+                );
+            }
+        }
         self.tiers = tiers;
-        self.rebuild_slots(now_ms);
+        self.rebuild_slots(now_ms, &mut preserved);
     }
 
     /// Replaces tracker tiers dynamically while preserving tier/entry order.
@@ -883,24 +904,45 @@ impl TrackerSwarmState {
         self.listen_endpoints = endpoints;
 
         let hash_slots = self.hash_slots();
-        for (tier_idx, tier) in self.tiers.iter().enumerate() {
-            for tracker_idx in 0..tier.len() {
+        let tiers_len = self.tiers.len();
+        for tier_idx in 0..tiers_len {
+            let entries_len = self.tiers.get(tier_idx).map_or(0, Vec::len);
+            for tracker_idx in 0..entries_len {
+                let Some(entry_url) = self
+                    .tiers
+                    .get(tier_idx)
+                    .and_then(|t| t.get(tracker_idx))
+                    .map(|e| e.url.clone())
+                else {
+                    continue;
+                };
                 for &hash_slot in &hash_slots {
-                    for ep in &self.listen_endpoints {
-                        if !existing_ids.contains(&ep.id) {
-                            let key = TrackerSlotKey {
-                                tier_idx,
-                                tracker_idx,
-                                hash_slot,
-                                endpoint_id: ep.id,
-                            };
-                            self.slots.entry(key).or_insert_with(|| {
-                                let mut s = TrackerSlotState::new(now_ms);
-                                if self.completion_recorded && !self.started_as_seed {
-                                    s.completed_pending = true;
-                                }
-                                s
-                            });
+                    let already_completed = self
+                        .completed_trackers
+                        .contains(&(entry_url.clone(), hash_slot));
+                    let ep_ids: Vec<u64> = self
+                        .listen_endpoints
+                        .iter()
+                        .filter(|ep| !existing_ids.contains(&ep.id))
+                        .map(|ep| ep.id)
+                        .collect();
+                    for ep_id in ep_ids {
+                        let key = TrackerSlotKey {
+                            tier_idx,
+                            tracker_idx,
+                            hash_slot,
+                            endpoint_id: ep_id,
+                        };
+                        if !self.slots.contains_key(&key) {
+                            let slot_gen = self.alloc_slot_gen();
+                            let mut s = TrackerSlotState::new(now_ms, slot_gen);
+                            if self.completion_recorded
+                                && !self.started_as_seed
+                                && !already_completed
+                            {
+                                s.completed_pending = true;
+                            }
+                            self.slots.insert(key, s);
                         }
                     }
                 }
@@ -938,6 +980,7 @@ impl TrackerSwarmState {
             {
                 stop_jobs.push(ScheduledAnnounceJob {
                     key,
+                    slot_gen: slot.slot_gen,
                     url: entry.url.clone(),
                     is_session_public_tracker: entry.is_session_public_tracker,
                     endpoint: *ep,
@@ -1067,6 +1110,7 @@ impl TrackerSwarmState {
             slot.updating = true;
             jobs.push(ScheduledAnnounceJob {
                 key,
+                slot_gen: slot.slot_gen,
                 url: entry.url.clone(),
                 is_session_public_tracker: entry.is_session_public_tracker,
                 endpoint: ep,
@@ -1136,7 +1180,19 @@ impl TrackerSwarmState {
         resp: &AnnounceResponse,
         now_ms: u64,
     ) {
+        let url_matches = self
+            .tiers
+            .get(job.key.tier_idx)
+            .and_then(|t| t.get(job.key.tracker_idx))
+            .is_some_and(|e| e.url == job.url);
+        if !url_matches {
+            return;
+        }
+        let mut completed_now = false;
         if let Some(slot) = self.slots.get_mut(&job.key) {
+            if slot.slot_gen != job.slot_gen {
+                return;
+            }
             slot.updating = false;
             slot.fails = 0;
             slot.last_error = None;
@@ -1144,18 +1200,27 @@ impl TrackerSwarmState {
             if let Some(ref tid) = resp.tracker_id {
                 slot.tracker_id = Some(tid.clone());
             }
-            if job.req.event == TrackerEvent::Started {
+            if !self.paused && job.req.event == TrackerEvent::Started {
                 slot.started_succeeded = true;
             }
             if job.req.event == TrackerEvent::Completed {
                 slot.completed_sent = true;
                 slot.completed_pending = false;
+                completed_now = true;
             }
             slot.interval_secs = resp.interval_secs.max(30);
             slot.min_interval_secs = resp.min_interval_secs;
             slot.last_success_ms = Some(now_ms);
-            slot.next_announce_ms =
-                now_ms.saturating_add(u64::from(slot.interval_secs).saturating_mul(1_000));
+            if !self.paused && slot.completed_pending && !slot.completed_sent {
+                slot.next_announce_ms = now_ms;
+            } else {
+                slot.next_announce_ms =
+                    now_ms.saturating_add(u64::from(slot.interval_secs).saturating_mul(1_000));
+            }
+        }
+        if completed_now {
+            self.completed_trackers
+                .insert((job.url.clone(), job.key.hash_slot));
         }
     }
 
@@ -1166,6 +1231,15 @@ impl TrackerSwarmState {
         err: TrackerError,
         now_ms: u64,
     ) {
+        let url_matches = self
+            .tiers
+            .get(job.key.tier_idx)
+            .and_then(|t| t.get(job.key.tracker_idx))
+            .is_some_and(|e| e.url == job.url);
+        if !url_matches {
+            return;
+        }
+
         let is_permanent_policy = matches!(
             err,
             TrackerError::UnsupportedScheme(_)
@@ -1179,6 +1253,9 @@ impl TrackerSwarmState {
 
         let mut wake_fallback = false;
         if let Some(slot) = self.slots.get_mut(&job.key) {
+            if slot.slot_gen != job.slot_gen {
+                return;
+            }
             slot.updating = false;
             slot.fails = slot.fails.saturating_add(1);
             slot.last_error = Some(err);
@@ -1216,6 +1293,12 @@ impl TrackerSwarmState {
         }
     }
 
+    fn alloc_slot_gen(&mut self) -> u64 {
+        let slot_gen = self.next_slot_gen;
+        self.next_slot_gen = self.next_slot_gen.saturating_add(1);
+        slot_gen
+    }
+
     fn hash_slots(&self) -> Vec<HashSlot> {
         match self.info_hashes {
             InfoHashSet::V1(_) => vec![HashSlot::V1],
@@ -1224,28 +1307,84 @@ impl TrackerSwarmState {
         }
     }
 
-    fn rebuild_slots(&mut self, now_ms: u64) {
+    fn rebuild_slots(
+        &mut self,
+        now_ms: u64,
+        preserved: &mut BTreeMap<(String, HashSlot, u64), (TrackerSlotKey, TrackerSlotState)>,
+    ) {
         self.slots.clear();
-        for tier_idx in 0..self.tiers.len() {
+        let hash_slots = self.hash_slots();
+        let ep_ids: Vec<u64> = self.listen_endpoints.iter().map(|ep| ep.id).collect();
+        let tiers_len = self.tiers.len();
+        for tier_idx in 0..tiers_len {
             let len = self.tiers.get(tier_idx).map_or(0, Vec::len);
             for tracker_idx in 0..len {
-                self.insert_slots_for_tracker(tier_idx, tracker_idx, now_ms);
+                let Some(url) = self
+                    .tiers
+                    .get(tier_idx)
+                    .and_then(|t| t.get(tracker_idx))
+                    .map(|e| e.url.clone())
+                else {
+                    continue;
+                };
+                for &hash_slot in &hash_slots {
+                    let already_completed =
+                        self.completed_trackers.contains(&(url.clone(), hash_slot));
+                    for &ep_id in &ep_ids {
+                        let new_key = TrackerSlotKey {
+                            tier_idx,
+                            tracker_idx,
+                            hash_slot,
+                            endpoint_id: ep_id,
+                        };
+                        if let Some((old_key, mut prev_slot)) =
+                            preserved.remove(&(url.clone(), hash_slot, ep_id))
+                        {
+                            if old_key != new_key {
+                                prev_slot.updating = false;
+                                prev_slot.slot_gen = self.alloc_slot_gen();
+                            }
+                            self.slots.insert(new_key, prev_slot);
+                        } else {
+                            let slot_gen = self.alloc_slot_gen();
+                            let mut slot = TrackerSlotState::new(now_ms, slot_gen);
+                            if self.completion_recorded
+                                && !self.started_as_seed
+                                && !already_completed
+                            {
+                                slot.completed_pending = true;
+                            }
+                            self.slots.insert(new_key, slot);
+                        }
+                    }
+                }
             }
         }
     }
 
     fn insert_slots_for_tracker(&mut self, tier_idx: usize, tracker_idx: usize, now_ms: u64) {
+        let Some(url) = self
+            .tiers
+            .get(tier_idx)
+            .and_then(|t| t.get(tracker_idx))
+            .map(|e| e.url.clone())
+        else {
+            return;
+        };
         let hash_slots = self.hash_slots();
+        let ep_ids: Vec<u64> = self.listen_endpoints.iter().map(|ep| ep.id).collect();
         for hash_slot in hash_slots {
-            for ep in &self.listen_endpoints {
+            let already_completed = self.completed_trackers.contains(&(url.clone(), hash_slot));
+            for &ep_id in &ep_ids {
                 let key = TrackerSlotKey {
                     tier_idx,
                     tracker_idx,
                     hash_slot,
-                    endpoint_id: ep.id,
+                    endpoint_id: ep_id,
                 };
-                let mut slot = TrackerSlotState::new(now_ms);
-                if self.completion_recorded && !self.started_as_seed {
+                let slot_gen = self.alloc_slot_gen();
+                let mut slot = TrackerSlotState::new(now_ms, slot_gen);
+                if self.completion_recorded && !self.started_as_seed && !already_completed {
                     slot.completed_pending = true;
                 }
                 self.slots.insert(key, slot);

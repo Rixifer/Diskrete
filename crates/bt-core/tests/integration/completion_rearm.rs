@@ -136,11 +136,20 @@ fn enabling_another_file_after_completion_emits_torrent_completed_again() {
         swarm.on_piece_verified(piece, Ok(VerifyResult::V1Passed(piece)), now_ms)
     };
 
-    // First completion: one event, seeding clock starts.
+    // First completion: one event, seeding clock starts, peer becomes not interested without
+    // disconnecting (partial torrent still needs the seeder in case more files are selected later).
     let first = deliver(&mut swarm, 0, 1_100);
     assert_eq!(completed_events(&first), 1);
     assert_eq!(swarm.seeding_started_ms, Some(1_100));
     assert!(swarm.status_snapshot().is_finished);
+    assert!(first.iter().any(|e| matches!(
+        e,
+        SwarmEffect::SendPeerCmd(peer, PeerTxCmd::SetAmInterested(false)) if *peer == pk
+    )));
+    assert!(!first.iter().any(|e| matches!(
+        e,
+        SwarmEffect::DisconnectPeer { peer_key, .. } if *peer_key == pk
+    )));
 
     // Re-applying a selection that adds nothing leaves the completed state alone.
     let same = swarm
@@ -149,8 +158,8 @@ fn enabling_another_file_after_completion_emits_torrent_completed_again() {
     assert_eq!(completed_events(&same), 0);
     assert_eq!(swarm.seeding_started_ms, Some(1_100));
 
-    // Growing the wanted set re-arms completion: the torrent is downloading again and its
-    // seeding clocks stop until it finishes again.
+    // Growing the wanted set re-arms completion: the torrent is downloading again, re-arms
+    // interest in the connected seeder, and clears seeding clocks until the second completion.
     let grown = swarm
         .set_selected_files(&[0, 1], false, None, 1_300)
         .unwrap_or_else(|e| panic!("select failed: {e}"));
@@ -158,18 +167,30 @@ fn enabling_another_file_after_completion_emits_torrent_completed_again() {
     assert_eq!(swarm.seeding_started_ms, None);
     assert_eq!(swarm.inactive_seeding_started_ms, None);
     assert!(!swarm.status_snapshot().is_finished);
+    assert!(grown.iter().any(|e| matches!(
+        e,
+        SwarmEffect::SendPeerCmd(peer, PeerTxCmd::SetAmInterested(true)) if *peer == pk
+    )));
     assert_eq!(
         requested_pieces(&grown),
         vec![1],
         "the newly enabled file is requested"
     );
 
-    // Second completion: the event fires again, so the post-completion pass runs for the new
-    // file too, and the seeding clock restarts from the new completion time.
+    // Second completion: all torrent pieces are now present (full seed), so the event fires again
+    // and the seed-to-seed connection is closed cleanly without banning.
     let second = deliver(&mut swarm, 1, 1_400);
     assert_eq!(completed_events(&second), 1);
     assert_eq!(swarm.seeding_started_ms, Some(1_400));
     assert!(swarm.status_snapshot().is_finished);
+    assert!(second.iter().any(|e| matches!(
+        e,
+        SwarmEffect::DisconnectPeer {
+            peer_key,
+            ban: false,
+            ..
+        } if *peer_key == pk
+    )));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

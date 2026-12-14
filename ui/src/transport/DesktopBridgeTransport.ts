@@ -13,6 +13,7 @@ import type {
   CreatePairQrRequest,
   CreateTorrentRequest,
   CreateTorrentResponse,
+  DebugLogStatusResponse,
   DeltaSyncPacket,
   DiagnosticsBundle,
   ErrorEnvelope,
@@ -348,6 +349,30 @@ export class DesktopBridgeControlTransport implements ControlTransport {
 
   getDiagnostics(): Promise<DiagnosticsBundle> {
     return this.call({ method: "GET", path: "/api/v1/diagnostics" });
+  }
+
+  getDebugLogs(limit = 200): Promise<DebugLogStatusResponse> {
+    return this.call({
+      method: "GET",
+      path: "/api/v1/diagnostics/logs",
+      query: { limit },
+    });
+  }
+
+  setDebugMode(enabled: boolean): Promise<DebugLogStatusResponse> {
+    return this.call({
+      method: "PUT",
+      path: "/api/v1/diagnostics/debug-mode",
+      body: { enabled },
+    });
+  }
+
+  clearDebugLogs(): Promise<DebugLogStatusResponse> {
+    return this.call({
+      method: "POST",
+      path: "/api/v1/diagnostics/logs/clear",
+      body: {},
+    });
   }
 
   getUpdateStatus(): Promise<UpdateStatusSnapshot> {

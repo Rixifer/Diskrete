@@ -63,22 +63,25 @@ impl GlobalUploadLimiter {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct DosPeerEntry {
+struct DosWindowEntry {
     window_start_ms: u64,
     count: u32,
-    blocked_until_ms: u64,
+    entry_gen: u64,
 }
 
-/// Fixed-window per-IP DHT DoS blocker with bounded memory and **ban extension**
-/// on continued flooding.
+/// Fixed-window per-IP DHT DoS blocker with bounded memory, isolated active-ban storage
+/// (immune to eviction by spoofed-IP floods), and **ban extension** on continued flooding.
 #[derive(Clone, Debug)]
 pub struct PerIpDosBlocker {
     window_ms: u64,
     max_packets_per_window: u32,
     ban_duration_ms: u64,
     max_entries: usize,
-    order: VecDeque<IpAddr>,
-    entries: BTreeMap<IpAddr, DosPeerEntry>,
+    next_gen: u64,
+    window_order: VecDeque<(IpAddr, u64)>,
+    window_entries: BTreeMap<IpAddr, DosWindowEntry>,
+    ban_order: VecDeque<(IpAddr, u64)>,
+    banned: BTreeMap<IpAddr, (u64, u64)>,
 }
 
 impl Default for PerIpDosBlocker {
@@ -101,9 +104,17 @@ impl PerIpDosBlocker {
             max_packets_per_window: max_packets_per_window.max(1),
             ban_duration_ms: ban_duration_ms.max(1),
             max_entries: max_entries.max(1),
-            order: VecDeque::new(),
-            entries: BTreeMap::new(),
+            next_gen: 0,
+            window_order: VecDeque::new(),
+            window_entries: BTreeMap::new(),
+            ban_order: VecDeque::new(),
+            banned: BTreeMap::new(),
         }
+    }
+
+    fn alloc_gen(&mut self) -> u64 {
+        self.next_gen = self.next_gen.wrapping_add(1);
+        self.next_gen
     }
 
     /// Evaluates an inbound packet from `ip` at `now_ms`.
@@ -111,35 +122,58 @@ impl PerIpDosBlocker {
     pub fn check_and_record(&mut self, ip: IpAddr, now_ms: u64) -> bool {
         let norm = normalize_ip(ip);
 
-        if let Some(entry) = self.entries.get_mut(&norm) {
-            if now_ms < entry.blocked_until_ms {
+        if let Some(&(blocked_until_ms, _)) = self.banned.get(&norm) {
+            if now_ms < blocked_until_ms {
                 // Continued flood extends the ban rather than letting timer lapse!
-                entry.blocked_until_ms = now_ms.saturating_add(self.ban_duration_ms);
+                let new_until = now_ms.saturating_add(self.ban_duration_ms);
+                let new_gen = self.alloc_gen();
+                self.banned.insert(norm, (new_until, new_gen));
+                self.ban_order.push_back((norm, new_gen));
+                self.maybe_compact_queues();
                 return false;
             }
+            self.banned.remove(&norm);
+        }
+
+        if let Some(entry) = self.window_entries.get_mut(&norm) {
             if now_ms.saturating_sub(entry.window_start_ms) >= self.window_ms {
                 entry.window_start_ms = now_ms;
                 entry.count = 1;
+                let new_gen = self.next_gen.wrapping_add(1);
+                self.next_gen = new_gen;
+                entry.entry_gen = new_gen;
+                self.window_order.push_back((norm, new_gen));
+                self.maybe_compact_queues();
                 return true;
             }
             entry.count = entry.count.saturating_add(1);
             if entry.count > self.max_packets_per_window {
-                entry.blocked_until_ms = now_ms.saturating_add(self.ban_duration_ms);
+                self.window_entries.remove(&norm);
+                let blocked_until = now_ms.saturating_add(self.ban_duration_ms);
+                let new_gen = self.alloc_gen();
+                self.banned.insert(norm, (blocked_until, new_gen));
+                self.ban_order.push_back((norm, new_gen));
+                self.maybe_compact_queues();
                 return false;
             }
             return true;
         }
 
-        self.evict_if_full(now_ms);
-        self.order.push_back(norm);
-        self.entries.insert(
+        if !self.make_room_for_window_entry(now_ms) {
+            // All `max_entries` slots are actively banned; preserve active bans without exceeding capacity.
+            return true;
+        }
+        let entry_gen = self.alloc_gen();
+        self.window_order.push_back((norm, entry_gen));
+        self.window_entries.insert(
             norm,
-            DosPeerEntry {
+            DosWindowEntry {
                 window_start_ms: now_ms,
                 count: 1,
-                blocked_until_ms: 0,
+                entry_gen,
             },
         );
+        self.maybe_compact_queues();
         true
     }
 
@@ -147,42 +181,72 @@ impl PerIpDosBlocker {
     #[must_use]
     pub fn is_banned(&self, ip: IpAddr, now_ms: u64) -> bool {
         let norm = normalize_ip(ip);
-        self.entries
+        self.banned
             .get(&norm)
-            .is_some_and(|e| now_ms < e.blocked_until_ms)
+            .is_some_and(|&(blocked_until_ms, _)| now_ms < blocked_until_ms)
     }
 
     /// Returns current active tracked IP table size (strictly `<= max_entries`).
     #[must_use]
     pub fn tracked_len(&self) -> usize {
-        self.entries.len()
+        self.window_entries.len().saturating_add(self.banned.len())
     }
 
-    fn evict_if_full(&mut self, now_ms: u64) {
-        if self.entries.len() < self.max_entries {
-            return;
+    fn make_room_for_window_entry(&mut self, now_ms: u64) -> bool {
+        if self.tracked_len() < self.max_entries {
+            return true;
         }
-        // First purge expired entries while keeping active bans if possible.
-        let mut retained = VecDeque::with_capacity(self.order.len());
-        while let Some(ip) = self.order.pop_front() {
-            let expired = self.entries.get(&ip).is_some_and(|e| {
-                now_ms >= e.blocked_until_ms
-                    && now_ms.saturating_sub(e.window_start_ms) >= self.window_ms
-            });
-            if expired {
-                self.entries.remove(&ip);
-            } else {
-                retained.push_back(ip);
-            }
-        }
-        self.order = retained;
 
-        // If still at capacity (e.g., spoofed-source flood), evict FIFO oldest to bound memory strictly.
-        while self.entries.len() >= self.max_entries {
-            let Some(oldest) = self.order.pop_front() else {
+        // Reclaim expired bans in O(1) bounded probes from the front of `ban_order`.
+        let mut ban_probes = 0_usize;
+        while self.tracked_len() >= self.max_entries && ban_probes < 4 {
+            let Some((cand_ip, cand_gen)) = self.ban_order.pop_front() else {
                 break;
             };
-            self.entries.remove(&oldest);
+            let Some(&(blocked_until_ms, live_gen)) = self.banned.get(&cand_ip) else {
+                continue;
+            };
+            if live_gen != cand_gen {
+                continue;
+            }
+            ban_probes = ban_probes.saturating_add(1);
+            if now_ms >= blocked_until_ms {
+                self.banned.remove(&cand_ip);
+            } else {
+                self.ban_order.push_front((cand_ip, cand_gen));
+                break;
+            }
+        }
+
+        // Evict oldest unbanned rate-window entries in O(1) amortized steps; never evict active bans.
+        while self.tracked_len() >= self.max_entries {
+            let Some((cand_ip, cand_gen)) = self.window_order.pop_front() else {
+                break;
+            };
+            if self
+                .window_entries
+                .get(&cand_ip)
+                .is_some_and(|e| e.entry_gen == cand_gen)
+            {
+                self.window_entries.remove(&cand_ip);
+            }
+        }
+
+        self.tracked_len() < self.max_entries
+    }
+
+    fn maybe_compact_queues(&mut self) {
+        let cap = self.max_entries.saturating_mul(2).max(8);
+        if self.window_order.len() > cap {
+            let entries = &self.window_entries;
+            self.window_order.retain(|(ip, entry_gen)| {
+                entries.get(ip).is_some_and(|e| e.entry_gen == *entry_gen)
+            });
+        }
+        if self.ban_order.len() > cap {
+            let banned = &self.banned;
+            self.ban_order
+                .retain(|(ip, entry_gen)| banned.get(ip).is_some_and(|&(_, g)| g == *entry_gen));
         }
     }
 }

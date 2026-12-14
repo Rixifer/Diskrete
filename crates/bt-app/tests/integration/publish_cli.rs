@@ -292,3 +292,49 @@ async fn publish_cli_parses_writes_deterministically_protects_overwrite_and_seed
     let _ = daemon.shutdown().await;
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[tokio::test]
+async fn publish_cli_strips_passkeyed_tracker_and_web_seed_from_magnet_uri() {
+    let root = make_temp_dir("publish-m17-redact");
+    let src_file = root.join("sample.bin");
+    let out_torrent = root.join("sample.torrent");
+    std::fs::write(&src_file, vec![0x4B_u8; 32 * 1024])
+        .unwrap_or_else(|e| panic!("write sample.bin: {e}"));
+
+    let parsed = must(
+        parse_cli_args([
+            "publish",
+            &src_file.to_string_lossy(),
+            "-o",
+            &out_torrent.to_string_lossy(),
+            "--tracker",
+            "https://priv.example/announce?passkey=secret_tr_pass_42",
+            "--tracker",
+            "https://pub.example/announce",
+            "--web-seed",
+            "https://cdn.example/sample.bin?token=secret_ws_tok_99",
+            "--web-seed",
+            "https://mirror.example/sample.bin",
+        ]),
+        "parse publish args",
+    );
+    let CliCommand::Publish(ref args) = parsed.command else {
+        panic!("expected Publish command");
+    };
+    let out = must(execute_publish_cli(args, None).await, "execute publish");
+    let magnet = out
+        .json
+        .get("magnet_uri")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    assert!(
+        !magnet.contains("secret_tr_pass_42") && !magnet.contains("secret_ws_tok_99"),
+        "publish magnet_uri must strip passkeyed tr=/ws=: {magnet}"
+    );
+    assert!(
+        magnet.contains("pub.example") && magnet.contains("mirror.example"),
+        "publish magnet_uri should preserve non-passkeyed tr=/ws=: {magnet}"
+    );
+
+    let _ = std::fs::remove_dir_all(root);
+}

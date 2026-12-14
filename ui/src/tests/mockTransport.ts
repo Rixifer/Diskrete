@@ -12,6 +12,7 @@ import type {
   ClusterRelocateRequest,
   ClusterRelocateResponse,
   CreatePairQrRequest,
+  DebugLogStatusResponse,
   DeltaSyncPacket,
   DiagnosticsBundle,
   FileInspectResponse,
@@ -140,6 +141,13 @@ export class MockControlTransport implements ControlTransport {
   readonly scanOrphansSpy = vi.fn<(req?: OrphanScanRequest) => void>();
   readonly sweepOrphansSpy = vi.fn<(req: OrphanSweepRequest) => void>();
   readonly getDiagnosticsSpy = vi.fn<() => void>();
+  readonly getDebugLogsSpy = vi.fn<(limit?: number) => void>();
+  readonly setDebugModeSpy = vi.fn<(enabled: boolean) => void>();
+  readonly clearDebugLogsSpy = vi.fn<() => void>();
+  public debugModeEnabled = false;
+  public debugLogLines: string[] = [
+    "1700000001000 [core] transfer tick id=1 state=downloading progress=12/100 left=880000B dl=524288B/s ul=65536B/s peers=4(unchoked=3 interested=4 choking=1 seeds=2 enc=4) table=18 inflight=12/48 partials=2(32768B/16777216B) write_retry=0 hash_stalled=0 metadata=true",
+  ];
   readonly getUpdateStatusSpy = vi.fn<() => void>();
   readonly updateUpdateConfigSpy = vi.fn<(patch: UpdateConfigPatch) => void>();
   readonly checkForUpdatesSpy = vi.fn<() => void>();
@@ -807,10 +815,42 @@ export class MockControlTransport implements ControlTransport {
         alt_limits: this.scheduleState.alt_limits,
         active_minute_count: this.scheduleState.hour_grid_utc.filter(Boolean).length * 60,
       },
+      debug_mode_enabled: this.debugModeEnabled,
       recent_log_lines: ["100 [daemon] started policy=vpn_interface"],
       redaction_notice:
         "Passkeys, tokens, tracker URLs, peer IPs, torrent names, and user home directories are omitted or redacted.",
     };
+  }
+
+  async getDebugLogs(limit = 200): Promise<DebugLogStatusResponse> {
+    this.getDebugLogsSpy(limit);
+    const lines = this.debugLogLines.slice(-Math.max(1, limit));
+    return {
+      enabled: this.debugModeEnabled,
+      log_path: "C:/ProgramData/Diskrete/logs/diskrete-debug.log",
+      log_dir: "C:/ProgramData/Diskrete/logs",
+      file_size_bytes: lines.join("\n").length,
+      max_bytes: 16 * 1024 * 1024,
+      lines,
+      redaction_notice:
+        "Passkeys, tokens, URL credentials, cookies, and user home directories are redacted before writing.",
+    };
+  }
+
+  async setDebugMode(enabled: boolean): Promise<DebugLogStatusResponse> {
+    this.setDebugModeSpy(enabled);
+    this.debugModeEnabled = enabled;
+    const now = Date.now();
+    this.debugLogLines.push(
+      `${now} [daemon] ${enabled ? "debug mode enabled" : "debug mode disabled"}`,
+    );
+    return this.getDebugLogs(200);
+  }
+
+  async clearDebugLogs(): Promise<DebugLogStatusResponse> {
+    this.clearDebugLogsSpy();
+    this.debugLogLines = this.debugModeEnabled ? [`${Date.now()} [daemon] debug log cleared`] : [];
+    return this.getDebugLogs(200);
   }
 
   async getUpdateStatus(): Promise<UpdateStatusSnapshot> {

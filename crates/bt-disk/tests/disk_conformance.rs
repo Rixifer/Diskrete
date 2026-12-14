@@ -2310,3 +2310,350 @@ async fn regular_save_root_does_not_create_noindex_sidecar_markers() {
     }
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn fd_pool_close_torrent_fds_sync_fences_in_flight_opens() {
+    let dir = TempTestDir::new("fd_pool_close_race").expect("temp dir");
+    let path = dir.path().join("racing.bin");
+    std::fs::write(&path, b"hello-fd-pool").expect("seed file");
+
+    let pool = Arc::new(FdPool::new(4));
+    let key = FdKey {
+        torrent: TorrentId(910),
+        file_idx: 0,
+    };
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let gate = Arc::new((parking_lot::Mutex::new(false), parking_lot::Condvar::new()));
+    let close_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let pool_a = Arc::clone(&pool);
+    let path_a = path.clone();
+    let gate_a = Arc::clone(&gate);
+    let open_handle = std::thread::spawn(move || {
+        pool_a.get_or_open(key, OpenMode::ReadWrite, |mode| {
+            assert_eq!(mode, OpenMode::ReadWrite);
+            let _ = entered_tx.send(());
+            let mut started = gate_a.0.lock();
+            while !*started {
+                gate_a.1.wait(&mut started);
+            }
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path_a)
+                .map_err(|e| DiskError::Io {
+                    kind: e.kind(),
+                    message: e.to_string(),
+                })
+        })
+    });
+
+    entered_rx.recv().expect("opener entered");
+
+    let (close_starting_tx, close_starting_rx) = std::sync::mpsc::channel();
+    let pool_b = Arc::clone(&pool);
+    let close_done_b = Arc::clone(&close_done);
+    let close_handle = std::thread::spawn(move || {
+        let _ = close_starting_tx.send(());
+        pool_b.close_torrent_fds_sync(TorrentId(910));
+        close_done_b.store(true, Ordering::Release);
+    });
+
+    close_starting_rx.recv().expect("close thread started");
+    let epoch_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while pool.close_epoch(TorrentId(910)) < 1 && std::time::Instant::now() < epoch_deadline {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(
+        pool.close_epoch(TorrentId(910)) >= 1,
+        "close_torrent_fds_sync must bump close_epoch"
+    );
+
+    // `close_torrent_fds_sync` must remain blocked until the pre-close in-flight open drains.
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    assert!(
+        !close_done.load(Ordering::Acquire),
+        "close_torrent_fds_sync must wait for pre-close in-flight open"
+    );
+
+    {
+        let mut started = gate.0.lock();
+        *started = true;
+        gate.1.notify_all();
+    }
+
+    let open_res = open_handle.join().expect("open thread join");
+    assert!(
+        open_res.is_err(),
+        "pre-close in-flight open result must be discarded: {open_res:?}"
+    );
+    close_handle.join().expect("close thread join");
+    assert!(close_done.load(Ordering::Acquire));
+    assert_eq!(pool.open_count(), 0);
+    std::fs::remove_file(&path).expect("file must be deletable with zero lingering FDs");
+}
+
+#[test]
+fn fd_pool_panicking_opener_clears_in_flight_and_wakes_waiters() {
+    let dir = TempTestDir::new("fd_pool_panic").expect("temp dir");
+    let path = dir.path().join("panic_recovery.bin");
+    std::fs::write(&path, b"recover-ok").expect("seed file");
+
+    let pool = Arc::new(FdPool::new(4));
+    let key = FdKey {
+        torrent: TorrentId(911),
+        file_idx: 0,
+    };
+
+    let (leader_entered_tx, leader_entered_rx) = std::sync::mpsc::channel();
+    let pool_leader = Arc::clone(&pool);
+    let leader = std::thread::spawn(move || {
+        let _ = pool_leader.get_or_open(
+            key,
+            OpenMode::ReadOnly,
+            |_| -> Result<std::fs::File, DiskError> {
+                let _ = leader_entered_tx.send(());
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while pool_leader.stats().in_flight_dedups == 0
+                    && std::time::Instant::now() < deadline
+                {
+                    std::thread::yield_now();
+                }
+                panic!("simulated opener panic");
+            },
+        );
+    });
+
+    leader_entered_rx.recv().expect("leader entered opener");
+
+    let pool_waiter = Arc::clone(&pool);
+    let path_waiter = path.clone();
+    let waiter = std::thread::spawn(move || {
+        pool_waiter.get_or_open(key, OpenMode::ReadOnly, |_| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .open(&path_waiter)
+                .map_err(|e| DiskError::Io {
+                    kind: e.kind(),
+                    message: e.to_string(),
+                })
+        })
+    });
+
+    assert!(leader.join().is_err(), "leader thread must panic");
+    let waiter_res = waiter.join().expect("waiter thread must not deadlock");
+    assert!(
+        waiter_res.is_err(),
+        "waiter must wake with Err when leader panics: {waiter_res:?}"
+    );
+
+    // Subsequent open for the same key must succeed cleanly rather than hanging on stale `in_flight`.
+    let retry = pool.get_or_open(key, OpenMode::ReadOnly, |_| {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .open(&path)
+            .map_err(|e| DiskError::Io {
+                kind: e.kind(),
+                message: e.to_string(),
+            })
+    });
+    assert!(
+        retry.is_ok(),
+        "subsequent open after panic must succeed: {retry:?}"
+    );
+    drop(retry);
+    pool.close_torrent_fds_sync(TorrentId(911));
+    assert_eq!(pool.open_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn move_storage_drains_inflight_background_flush_without_losing_dirty_blocks() {
+    for io_threads in [1_usize, 2_usize] {
+        let gate = Arc::new(SlowDiskGate::new(true));
+        let mut sim_disk = SimDisk::new(
+            SimDiskConfig::default(),
+            0x5150_u64.saturating_add(u64::try_from(io_threads).unwrap_or(0)),
+        );
+        let src_root = format!("/sim/m1_src_{io_threads}");
+        let dst_root = format!("/sim/m1_dst_{io_threads}");
+        sim_disk.set_mounted(&src_root, true);
+        sim_disk.set_mounted(&dst_root, true);
+
+        let backend = Arc::new(SimStorageBackend::with_slow_gate(
+            sim_disk,
+            Arc::clone(&gate),
+        ));
+        let engine = Arc::new(BtDiskEngine::with_backend(
+            DiskConfig {
+                cache_size_bytes: 4 * BLOCK_SIZE,
+                max_freelist_bytes: 4 * BLOCK_SIZE,
+                io_threads,
+                hash_threads: 1,
+                probe_io_uring: false,
+                ..DiskConfig::default()
+            },
+            backend,
+            Arc::new(SimClock::new()),
+        ));
+
+        let piece_len = u32::try_from(2 * BLOCK_SIZE).expect("32 KiB");
+        let p0 = prng_bytes(0xAA01, 0, usize::try_from(piece_len).expect("usize"));
+        let p1 = prng_bytes(0xAA02, 0, usize::try_from(piece_len).expect("usize"));
+        let tid = TorrentId(920_u64.saturating_add(u64::try_from(io_threads).unwrap_or(0)));
+        let layout = TorrentStorageLayout::new_v1(
+            tid,
+            src_root.clone(),
+            piece_len,
+            vec![FileLayoutEntry {
+                rel_path: "m1_move.bin".to_owned(),
+                len: u64::from(piece_len).saturating_mul(2),
+                is_pad: false,
+                priority: 1,
+            }],
+            vec![sha1_of(&p0), sha1_of(&p1)],
+        )
+        .expect("layout");
+        engine.register_torrent(layout).expect("register");
+
+        for (piece_idx, p_data) in [(0_u32, &p0), (1_u32, &p1)] {
+            for b in 0..2_usize {
+                let off = b.saturating_mul(BLOCK_SIZE);
+                let mut blk = engine.allocate_mut_block().await.expect("alloc");
+                if let (Some(d), Some(s)) = (
+                    blk.as_mut_slice().get_mut(..BLOCK_SIZE),
+                    p_data.get(off..off.saturating_add(BLOCK_SIZE)),
+                ) {
+                    d.copy_from_slice(s);
+                }
+                engine
+                    .write_block(
+                        BlockRef {
+                            torrent: tid,
+                            piece: piece_idx,
+                            offset: u32::try_from(off).expect("u32"),
+                            len: u32::try_from(BLOCK_SIZE).expect("u32"),
+                        },
+                        Arc::new(blk),
+                    )
+                    .await
+                    .expect("write block");
+            }
+        }
+
+        // Wait for background flush (triggered at high watermark = 3/4 blocks) to enter the gate
+        // so at least one piece is `flushing = true` while dirty blocks remain buffered.
+        let gate_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while gate.blocked_count() == 0 && std::time::Instant::now() < gate_deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        assert!(
+            gate.blocked_count() >= 1,
+            "background flush must enter slow gate (io_threads={io_threads})"
+        );
+
+        let eng_move = Arc::clone(&engine);
+        let dst_move = dst_root.clone();
+        let move_handle = tokio::spawn(async move { eng_move.move_storage(tid, dst_move).await });
+
+        // Give `move_storage` a moment to contend on the fence while background flush is mid-batch,
+        // then unpause the slow gate. Must complete with zero deadlock even when `io_threads == 1`.
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        gate.set_paused(false);
+
+        let move_res = tokio::time::timeout(std::time::Duration::from_secs(5), move_handle)
+            .await
+            .unwrap_or_else(|_| panic!("move_storage deadlocked for io_threads={io_threads}"))
+            .expect("join move_storage");
+        assert_eq!(move_res, Ok(()));
+        assert_eq!(engine.stats().dirty_blocks, 0);
+        assert!(
+            !engine
+                .check_missing_files(tid)
+                .await
+                .expect("check missing at dst")
+        );
+        assert_eq!(
+            engine.verify_piece(tid, 0).await.expect("verify p0"),
+            VerifyResult::V1Passed(0)
+        );
+        assert_eq!(
+            engine.verify_piece(tid, 1).await.expect("verify p1"),
+            VerifyResult::V1Passed(1)
+        );
+    }
+}
+
+#[tokio::test]
+async fn windows_allocate_mode_sets_sparse_and_writes_tail_without_stall() {
+    let dir = TempTestDir::new("alloc_sparse_tail").expect("temp dir");
+    let engine = BtDiskEngine::new(DiskConfig::default());
+
+    let piece_len = u32::try_from(BLOCK_SIZE).expect("16 KiB");
+    let num_pieces = 1024_u32; // 16 MiB total
+    let file_len = u64::from(piece_len).saturating_mul(u64::from(num_pieces));
+    let tail_data = prng_bytes(0xBEEF_9900, 0, BLOCK_SIZE);
+    let mut hashes = vec![[0_u8; 20]; usize::try_from(num_pieces).expect("usize")];
+    if let Some(last) = hashes.last_mut() {
+        *last = sha1_of(&tail_data);
+    }
+
+    let tid = TorrentId(925);
+    let layout = TorrentStorageLayout::new_v1(
+        tid,
+        dir.str_path(),
+        piece_len,
+        vec![FileLayoutEntry {
+            rel_path: "tail_alloc.bin".to_owned(),
+            len: file_len,
+            is_pad: false,
+            priority: 1,
+        }],
+        hashes,
+    )
+    .expect("layout")
+    .with_allocation_mode(AllocationMode::Allocate);
+
+    engine.register_torrent(layout).expect("register");
+
+    let mut blk = PooledBlock::new_zeroed();
+    blk.as_mut_slice().copy_from_slice(&tail_data);
+    let tail_piece = num_pieces.saturating_sub(1);
+    engine
+        .write_block(
+            BlockRef {
+                torrent: tid,
+                piece: tail_piece,
+                offset: 0,
+                len: piece_len,
+            },
+            Arc::new(blk),
+        )
+        .await
+        .expect("write tail");
+    engine
+        .flush_piece(tid, tail_piece)
+        .await
+        .expect("flush tail");
+
+    let file_path = dir.path().join("tail_alloc.bin");
+    let meta = std::fs::metadata(&file_path).expect("meta");
+    assert_eq!(meta.len(), file_len);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_SPARSE_FILE: u32 = 0x0200;
+        assert_ne!(
+            meta.file_attributes() & FILE_ATTRIBUTE_SPARSE_FILE,
+            0,
+            "AllocationMode::Allocate on Windows must mark file sparse before set_len"
+        );
+    }
+    assert_eq!(
+        engine
+            .verify_piece(tid, tail_piece)
+            .await
+            .expect("verify tail"),
+        VerifyResult::V1Passed(tail_piece)
+    );
+}

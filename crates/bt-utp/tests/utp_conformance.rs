@@ -17,18 +17,19 @@ use std::time::Duration;
 use bt_net::{
     AddressFamilyPolicy, CompartmentPolicy, DnsPolicy, InterfaceProvider, MockInterfaceProvider,
     NetError, NetTransport, NetworkCompartment, NetworkCompartmentConfig, ProxyKind, ProxyUdpMode,
-    StrictTlsConfig, TransportDatagram,
+    SimNetHarness, StrictTlsConfig, TransportDatagram,
 };
 use bt_sim::{
     Clock, DeterministicRng, LinkConfig, QueueModel, SendOutcome, SimClock, SimNetwork, SimProto,
     SimRng, SystemClock,
 };
 use bt_utp::{
-    BaseDelayHistory, CongestionAlgorithm, ConnState, EXT_CLOSE_REASON, EXT_NONE, EXT_PADDING,
-    EXT_SACK, MAX_EXTENSIONS, OutboundDatagram, PacketType, SelectiveAck, StandardUtpMux,
-    UTP_HEADER_LEN, UTP_VERSION, UdpSendErrorKind, UtpActorHandle, UtpConfig, UtpConnId, UtpError,
-    UtpHeader, UtpMux, UtpPacket, UtpPollEvent, UtpSocketActor, classify_udp_send_error,
-    encode_packet_into, ip_udp_overhead, seq_diff, seq_less, socks5_udp_headroom, ts_diff_us,
+    BaseDelayHistory, CongestionAlgorithm, CongestionController, ConnState, EXT_CLOSE_REASON,
+    EXT_NONE, EXT_PADDING, EXT_SACK, MAX_EXTENSIONS, OutboundDatagram, PacketType, SelectiveAck,
+    StandardUtpMux, UTP_HEADER_LEN, UTP_VERSION, UdpSendErrorKind, UtpActorHandle, UtpConfig,
+    UtpConnId, UtpError, UtpHeader, UtpMux, UtpPacket, UtpPollEvent, UtpSocketActor,
+    classify_udp_send_error, encode_packet_into, ip_udp_overhead, seq_diff, seq_less,
+    socks5_udp_headroom, ts_diff_us,
 };
 
 fn addr_a() -> SocketAddr {
@@ -2029,5 +2030,465 @@ async fn utp_06_syn_flood_backpressure_and_os_loopback() {
         actor_a.shutdown().await;
         actor_b.shutdown().await;
         let _ = tokio::join!(join_a, join_b);
+    }
+}
+
+fn encode_reset_packet(connection_id: u16, timestamp_us: u32, seq_nr: u16, ack_nr: u16) -> Vec<u8> {
+    let hdr = UtpHeader {
+        packet_type: PacketType::Reset,
+        version: UTP_VERSION,
+        extension: 0,
+        connection_id,
+        timestamp_us,
+        timestamp_diff_us: 0,
+        wnd_size: 0,
+        seq_nr,
+        ack_nr,
+    };
+    let mut buf = Vec::new();
+    let _ = encode_packet_into(&hdr, None, None, 0, &[], &mut buf);
+    buf
+}
+
+#[test]
+fn utp_07_st_reset_conn_id_send_both_directions_and_invalid_rejection() {
+    // 1. Initiator (outbound) direction: `demux` keyed by `conn_id_recv = C`,
+    //    `conn_id_send = C.wrapping_add(1)`.
+    {
+        let mut mux_a = StandardUtpMux::new(UtpConfig {
+            rng_seed: Some(71),
+            enforce_per_ip_syn_ratelimit: false,
+            ..UtpConfig::default()
+        });
+        let mut mux_b = StandardUtpMux::new(UtpConfig {
+            rng_seed: Some(72),
+            enforce_per_ip_syn_ratelimit: false,
+            ..UtpConfig::default()
+        });
+
+        let id_a = mux_a
+            .connect(addr_b(), 1_000)
+            .unwrap_or_else(|e| panic!("connect failed: {e:?}"));
+        let syn = mux_a
+            .poll_outbound()
+            .unwrap_or_else(|| panic!("expected ST_SYN"));
+        let decoded_syn =
+            UtpPacket::decode(&syn.payload).unwrap_or_else(|e| panic!("decode ST_SYN: {e:?}"));
+        let initiator_recv = decoded_syn.header.connection_id;
+        let initiator_send = initiator_recv.wrapping_add(1);
+
+        let _ = mux_b
+            .on_udp_packet(addr_a(), &syn.payload, 2_000)
+            .unwrap_or_else(|e| panic!("mux_b syn failed: {e:?}"));
+        let synack = mux_b
+            .poll_outbound()
+            .unwrap_or_else(|| panic!("expected SYN-ACK"));
+        let ev_a = mux_a
+            .on_udp_packet(addr_b(), &synack.payload, 3_000)
+            .unwrap_or_else(|e| panic!("mux_a synack failed: {e:?}"));
+        assert!(ev_a.contains(&UtpPollEvent::Connected(id_a)));
+        assert_eq!(mux_a.conn_state(id_a), Some(ConnState::Established));
+
+        // Invalid conn_ids adjacent to `conn_id_recv` / `conn_id_send` MUST be rejected.
+        for bad_id in [
+            initiator_recv.wrapping_sub(1),
+            initiator_send.wrapping_add(1),
+        ] {
+            let bad_reset = encode_reset_packet(bad_id, 4_000, 1, 0);
+            let evs = mux_a
+                .on_udp_packet(addr_b(), &bad_reset, 4_000)
+                .unwrap_or_else(|e| panic!("bad reset failed: {e:?}"));
+            assert!(
+                evs.is_empty(),
+                "invalid reset conn_id {bad_id} must be ignored"
+            );
+            assert_eq!(mux_a.conn_state(id_a), Some(ConnState::Established));
+        }
+        assert_eq!(mux_a.mux_stats().spoofed_resets_dropped, 2);
+
+        // Valid ST_RESET carrying `conn_id_send` (`conn_id_recv + 1`) tears down cleanly.
+        let reset_send = encode_reset_packet(initiator_send, 5_000, 1, 0);
+        let evs = mux_a
+            .on_udp_packet(addr_b(), &reset_send, 5_000)
+            .unwrap_or_else(|e| panic!("valid reset failed: {e:?}"));
+        assert_eq!(
+            evs,
+            vec![UtpPollEvent::Error(id_a, UtpError::ConnectionReset)]
+        );
+        assert!(mux_a.conn_state(id_a).is_none());
+        assert_eq!(mux_a.mux_stats().active_connections, 0);
+        assert_eq!(mux_a.mux_stats().spoofed_resets_dropped, 2);
+    }
+
+    // 2. Responder (inbound) direction: `demux` keyed by `conn_id_recv = C + 1`,
+    //    `conn_id_send = C = conn_id_recv.wrapping_sub(1)`.
+    {
+        let mut mux_a = StandardUtpMux::new(UtpConfig {
+            rng_seed: Some(81),
+            enforce_per_ip_syn_ratelimit: false,
+            ..UtpConfig::default()
+        });
+        let mut mux_b = StandardUtpMux::new(UtpConfig {
+            rng_seed: Some(82),
+            enforce_per_ip_syn_ratelimit: false,
+            ..UtpConfig::default()
+        });
+
+        let id_a = mux_a
+            .connect(addr_b(), 1_000)
+            .unwrap_or_else(|e| panic!("connect failed: {e:?}"));
+        let syn = mux_a
+            .poll_outbound()
+            .unwrap_or_else(|| panic!("expected ST_SYN"));
+        let decoded_syn =
+            UtpPacket::decode(&syn.payload).unwrap_or_else(|e| panic!("decode ST_SYN: {e:?}"));
+        let responder_send = decoded_syn.header.connection_id;
+        let responder_recv = responder_send.wrapping_add(1);
+
+        let ev_b = mux_b
+            .on_udp_packet(addr_a(), &syn.payload, 2_000)
+            .unwrap_or_else(|e| panic!("mux_b syn failed: {e:?}"));
+        let id_b = ev_b
+            .iter()
+            .find_map(|e| match e {
+                UtpPollEvent::IncomingAccepted(id, _) => Some(*id),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected IncomingAccepted"));
+        let synack = mux_b
+            .poll_outbound()
+            .unwrap_or_else(|| panic!("expected SYN-ACK"));
+        let _ = mux_a
+            .on_udp_packet(addr_b(), &synack.payload, 3_000)
+            .unwrap_or_else(|e| panic!("mux_a synack failed: {e:?}"));
+        let _ = mux_a.send(id_a, b"confirm", 3_500);
+        let data_pkt = mux_a
+            .poll_outbound()
+            .unwrap_or_else(|| panic!("expected ST_DATA"));
+        let _ = mux_b
+            .on_udp_packet(addr_a(), &data_pkt.payload, 4_000)
+            .unwrap_or_else(|e| panic!("mux_b data failed: {e:?}"));
+        let mut drain_buf = [0_u8; 64];
+        let _ = mux_b.recv(id_b, &mut drain_buf);
+        assert_eq!(mux_b.conn_state(id_b), Some(ConnState::Established));
+        assert_eq!(mux_b.mux_stats().unconfirmed_inbound, 0);
+
+        // Invalid conn_ids adjacent to responder `conn_id_recv` / `conn_id_send` MUST be rejected.
+        for bad_id in [
+            responder_recv.wrapping_add(1),
+            responder_send.wrapping_sub(1),
+        ] {
+            let bad_reset = encode_reset_packet(bad_id, 5_000, 1, 0);
+            let evs = mux_b
+                .on_udp_packet(addr_a(), &bad_reset, 5_000)
+                .unwrap_or_else(|e| panic!("bad reset failed: {e:?}"));
+            assert!(
+                evs.is_empty(),
+                "invalid reset conn_id {bad_id} must be ignored"
+            );
+            assert_eq!(mux_b.conn_state(id_b), Some(ConnState::Established));
+        }
+        assert_eq!(mux_b.mux_stats().spoofed_resets_dropped, 2);
+
+        // Valid ST_RESET carrying `conn_id_send` (`conn_id_recv - 1`) tears down cleanly.
+        let reset_send = encode_reset_packet(responder_send, 6_000, 1, 0);
+        let evs = mux_b
+            .on_udp_packet(addr_a(), &reset_send, 6_000)
+            .unwrap_or_else(|e| panic!("valid reset failed: {e:?}"));
+        assert_eq!(
+            evs,
+            vec![UtpPollEvent::Error(id_b, UtpError::ConnectionReset)]
+        );
+        assert!(mux_b.conn_state(id_b).is_none());
+        assert_eq!(mux_b.mux_stats().active_connections, 0);
+        assert_eq!(mux_b.mux_stats().spoofed_resets_dropped, 2);
+    }
+
+    // 3. Wraparound (`u16::MAX` <-> `0`), unconfirmed inbound cleanup, FinWait `Closed`,
+    //    and non-shadowing by an adjacent demux entry.
+    {
+        let mut srv = StandardUtpMux::new(UtpConfig {
+            rng_seed: Some(91),
+            enforce_per_ip_syn_ratelimit: false,
+            ..UtpConfig::default()
+        });
+
+        let make_syn = |conn_id: u16, seq: u16| -> Vec<u8> {
+            let hdr = UtpHeader {
+                packet_type: PacketType::Syn,
+                version: UTP_VERSION,
+                extension: 0,
+                connection_id: conn_id,
+                timestamp_us: 1_000,
+                timestamp_diff_us: 0,
+                wnd_size: 65_536,
+                seq_nr: seq,
+                ack_nr: 0,
+            };
+            let mut buf = Vec::new();
+            let _ = encode_packet_into(&hdr, None, None, 0, &[], &mut buf);
+            buf
+        };
+
+        // Inbound SYN with `conn_id = u16::MAX` -> `conn_id_recv = 0`, `conn_id_send = u16::MAX`.
+        let syn_wrap = make_syn(u16::MAX, 1);
+        let ev_wrap = srv
+            .on_udp_packet(addr_a(), &syn_wrap, 1_000)
+            .unwrap_or_else(|e| panic!("syn_wrap failed: {e:?}"));
+        let id_wrap = ev_wrap
+            .iter()
+            .find_map(|e| match e {
+                UtpPollEvent::IncomingAccepted(id, _) => Some(*id),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected id_wrap"));
+        assert_eq!(srv.mux_stats().unconfirmed_inbound, 1);
+
+        // Invalid `conn_id = 1` (`0 + 1`) rejected.
+        let bad_wrap_reset = encode_reset_packet(1, 2_000, 1, 0);
+        let ev_bad = srv
+            .on_udp_packet(addr_a(), &bad_wrap_reset, 2_000)
+            .unwrap_or_else(|e| panic!("bad wrap reset: {e:?}"));
+        assert!(ev_bad.is_empty());
+        assert_eq!(srv.mux_stats().unconfirmed_inbound, 1);
+        assert_eq!(srv.mux_stats().spoofed_resets_dropped, 1);
+
+        // Valid `ST_RESET` with `conn_id_send = u16::MAX` wraps `u16::MAX + 1 == 0` -> tears down!
+        let good_wrap_reset = encode_reset_packet(u16::MAX, 3_000, 1, 0);
+        let ev_good = srv
+            .on_udp_packet(addr_a(), &good_wrap_reset, 3_000)
+            .unwrap_or_else(|e| panic!("good wrap reset: {e:?}"));
+        assert_eq!(
+            ev_good,
+            vec![UtpPollEvent::Error(id_wrap, UtpError::ConnectionReset)]
+        );
+        assert!(srv.conn_state(id_wrap).is_none());
+        assert_eq!(srv.mux_stats().unconfirmed_inbound, 0);
+        assert_eq!(srv.mux_stats().active_connections, 0);
+
+        // Adjacent connection non-shadowing + `FinWait` -> `Closed(id_target)`:
+        // `id_adj` has `recv = 201, send = 200`; `id_target` has `recv = 203, send = 202`.
+        // `ST_RESET` with `hdr_id = 202` probes `201` (rejected by `id_adj.is_valid_reset_conn_id(202)`)
+        // and then `203` (accepted by `id_target`)!
+        let syn_adj = make_syn(200, 10);
+        let ev_adj = srv
+            .on_udp_packet(addr_a(), &syn_adj, 4_000)
+            .unwrap_or_else(|e| panic!("syn_adj: {e:?}"));
+        let id_adj = ev_adj
+            .iter()
+            .find_map(|e| match e {
+                UtpPollEvent::IncomingAccepted(id, _) => Some(*id),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected id_adj"));
+
+        let syn_target = make_syn(202, 20);
+        let ev_target = srv
+            .on_udp_packet(addr_a(), &syn_target, 5_000)
+            .unwrap_or_else(|e| panic!("syn_target: {e:?}"));
+        let id_target = ev_target
+            .iter()
+            .find_map(|e| match e {
+                UtpPollEvent::IncomingAccepted(id, _) => Some(*id),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected id_target"));
+        assert!(srv.close(id_target, 6_000).is_ok());
+        assert_eq!(srv.conn_state(id_target), Some(ConnState::FinWait));
+
+        let reset_target = encode_reset_packet(202, 7_000, 1, 0);
+        let ev_reset_target = srv
+            .on_udp_packet(addr_a(), &reset_target, 7_000)
+            .unwrap_or_else(|e| panic!("reset_target: {e:?}"));
+        assert_eq!(ev_reset_target, vec![UtpPollEvent::Closed(id_target)]);
+        assert!(srv.conn_state(id_target).is_none());
+        assert_eq!(srv.conn_state(id_adj), Some(ConnState::Established));
+    }
+}
+
+#[tokio::test]
+async fn utp_08_m24_cubic_timeout_updates_wmax_k_and_bulk_slice_transfer() {
+    // 1. Verify `CongestionController::on_timeout` updates `cubic_w_max_bytes`,
+    //    `cubic_w_last_max_bytes`, and `cubic_k` under CUBIC mode.
+    {
+        let mss = 1_400_u32;
+        let mut cc = CongestionController::new(CongestionAlgorithm::Cubic, mss, 10 * 1024 * 1024);
+        let mut t_us = 10_000_u64;
+        // Grow cwnd in slow start to 100 * MSS (`140_000` bytes).
+        while cc.cwnd_bytes() < 100_u32.saturating_mul(mss) {
+            let cur = cc.cwnd_bytes();
+            cc.on_ack(t_us, mss, cur, Some(20_000), 20_000);
+            t_us = t_us.saturating_add(20_000);
+        }
+        let cwnd_before_rto = f64::from(cc.cwnd_bytes());
+        assert!(cwnd_before_rto >= 140_000.0);
+
+        cc.on_timeout(t_us);
+        assert_eq!(cc.cwnd_bytes(), mss);
+        assert!(
+            (cc.cubic_w_last_max_bytes() - cwnd_before_rto).abs() < 1e-6,
+            "expected W_last_max={cwnd_before_rto}, got {}",
+            cc.cubic_w_last_max_bytes()
+        );
+        assert!(
+            (cc.cubic_w_max_bytes() - cwnd_before_rto).abs() < 1e-6,
+            "expected W_max={cwnd_before_rto}, got {}",
+            cc.cubic_w_max_bytes()
+        );
+        let expected_k =
+            (((cwnd_before_rto / f64::from(mss)) - (0.5 * cwnd_before_rto / f64::from(mss))) / 0.4)
+                .cbrt();
+        assert!(
+            (cc.cubic_k() - expected_k).abs() < 1e-6,
+            "expected K={expected_k}, got {}",
+            cc.cubic_k()
+        );
+        assert!(cc.cubic_k() > 4.0);
+
+        // Grow back up to 80 * MSS (< W_last_max) and trigger a second timeout -> fast convergence!
+        t_us = t_us.saturating_add(100_000);
+        while cc.cwnd_bytes() < 80_u32.saturating_mul(mss) {
+            let cur = cc.cwnd_bytes();
+            cc.on_ack(t_us, mss, cur, Some(20_000), 20_000);
+            t_us = t_us.saturating_add(20_000);
+        }
+        let cwnd_second_rto = f64::from(cc.cwnd_bytes());
+        assert!(cwnd_second_rto < cwnd_before_rto);
+        cc.on_timeout(t_us);
+        let exact_w_last = cc.cubic_w_last_max_bytes();
+        assert!(
+            (exact_w_last - cwnd_second_rto).abs() <= 1.0,
+            "expected W_last_max≈{cwnd_second_rto}, got {exact_w_last}"
+        );
+        let expected_fast_conv_wmax = exact_w_last * 0.85;
+        assert!(
+            (cc.cubic_w_max_bytes() - expected_fast_conv_wmax).abs() < 1e-6,
+            "expected fast-convergence W_max={expected_fast_conv_wmax}, got {}",
+            cc.cubic_w_max_bytes()
+        );
+        let expected_k2 = (((expected_fast_conv_wmax / f64::from(mss))
+            - (0.5 * exact_w_last / f64::from(mss)))
+            / 0.4)
+            .cbrt();
+        assert!((cc.cubic_k() - expected_k2).abs() < 1e-6);
+    }
+
+    // 2. Verify bulk send/recv with slice-based `VecDeque` drain, hoisted `build_sack()`,
+    //    and pending empty `recv()` over `UtpSocketActor`.
+    {
+        let clock = SimClock::new();
+        let harness = SimNetHarness::with_clock(clock.clone(), 0xA424);
+        let ip_a = IpAddr::V4(Ipv4Addr::new(10, 30, 0, 1));
+        let ip_b = IpAddr::V4(Ipv4Addr::new(10, 30, 0, 2));
+        harness.add_interface("if_a", vec![ip_a]);
+        harness.add_interface("if_b", vec![ip_b]);
+        harness.set_interface_link("if_a", "if_b", LinkConfig::ideal());
+        harness.set_interface_link("if_b", "if_a", LinkConfig::ideal());
+
+        let tls = StrictTlsConfig::system_roots().unwrap_or_else(|e| panic!("tls: {e:?}"));
+        let trans_a = harness.transport(
+            CompartmentPolicy::VpnInterface {
+                if_name: "if_a".to_owned(),
+                address_family: AddressFamilyPolicy::Ipv4Only,
+                strict_kill_switch: true,
+                suppress_v6_if_v4_only: true,
+                dns_policy: DnsPolicy::InterfaceDnsOnly,
+            },
+            "if_a",
+            tls.clone(),
+        );
+        let trans_b = harness.transport(
+            CompartmentPolicy::VpnInterface {
+                if_name: "if_b".to_owned(),
+                address_family: AddressFamilyPolicy::Ipv4Only,
+                strict_kill_switch: true,
+                suppress_v6_if_v4_only: true,
+                dns_policy: DnsPolicy::InterfaceDnsOnly,
+            },
+            "if_b",
+            tls,
+        );
+
+        let udp_a = trans_a
+            .bind_udp(0)
+            .await
+            .unwrap_or_else(|e| panic!("bind_udp A: {e:?}"));
+        let udp_b = trans_b
+            .bind_udp(0)
+            .await
+            .unwrap_or_else(|e| panic!("bind_udp B: {e:?}"));
+        let arc_clock: Arc<dyn Clock> = Arc::new(clock.clone());
+        let cfg = UtpConfig {
+            congestion: CongestionAlgorithm::Cubic,
+            send_buffer_bytes: 512 * 1024,
+            recv_buffer_bytes: 512 * 1024,
+            ..UtpConfig::default()
+        };
+
+        let (actor_a, join_a) = UtpSocketActor::spawn(udp_a, Arc::clone(&arc_clock), cfg.clone())
+            .unwrap_or_else(|e| panic!("spawn A: {e:?}"));
+        let (actor_b, join_b) = UtpSocketActor::spawn(udp_b, Arc::clone(&arc_clock), cfg)
+            .unwrap_or_else(|e| panic!("spawn B: {e:?}"));
+
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_tick = Arc::clone(&done);
+        let clock_tick = clock.clone();
+        let ticker = tokio::spawn(async move {
+            while !done_tick.load(std::sync::atomic::Ordering::Acquire) {
+                tokio::task::yield_now().await;
+                clock_tick.advance_ms(5);
+            }
+        });
+
+        let addr_b = actor_b.local_addr();
+        let (res_a, res_b) = tokio::join!(actor_a.connect(addr_b), actor_b.accept());
+        let id_a = res_a.unwrap_or_else(|e| panic!("connect: {e:?}"));
+        let (id_b, _) = res_b.unwrap_or_else(|| panic!("accept"));
+
+        let (payload, expected_hash) = make_prng_payload(0x2424_2424, 256 * 1024);
+
+        // Start receiver first so the initial `recv()` hits the empty-buffer path before TX begins.
+        let recv_b = actor_b.clone();
+        let expected_len = payload.len();
+        let rx_task = tokio::spawn(async move {
+            let mut out = Vec::with_capacity(expected_len);
+            let mut buf = vec![0_u8; 64 * 1024];
+            loop {
+                let n = recv_b
+                    .recv(id_b, &mut buf)
+                    .await
+                    .unwrap_or_else(|e| panic!("recv: {e:?}"));
+                if n == 0 {
+                    break;
+                }
+                if let Some(s) = buf.get(..n) {
+                    out.extend_from_slice(s);
+                }
+            }
+            out
+        });
+
+        tokio::task::yield_now().await;
+        actor_a
+            .send_all(id_a, &payload)
+            .await
+            .unwrap_or_else(|e| panic!("send_all: {e:?}"));
+        actor_a
+            .close_and_wait(id_a)
+            .await
+            .unwrap_or_else(|e| panic!("close_and_wait: {e:?}"));
+
+        let got = tokio::time::timeout(Duration::from_secs(10), rx_task)
+            .await
+            .unwrap_or_else(|_| panic!("bulk transfer timed out"))
+            .unwrap_or_else(|e| panic!("rx_task join: {e:?}"));
+        assert_eq!(got.len(), payload.len());
+        assert_eq!(SimRng::fnv1a_64(&got), expected_hash);
+
+        let _ = actor_b.close(id_b).await;
+        actor_a.shutdown().await;
+        actor_b.shutdown().await;
+        done.store(true, std::sync::atomic::Ordering::Release);
+        let _ = tokio::join!(join_a, join_b, ticker);
     }
 }

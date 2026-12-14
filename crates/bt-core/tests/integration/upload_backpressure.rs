@@ -285,6 +285,7 @@ async fn peer_pipelining_250_requests_gets_every_block_within_the_watermark_boun
         rate_limiter: SessionRateLimiter::new(Arc::clone(&clock_dyn)),
         blocklist: Arc::new(parking_lot::RwLock::new(IpBlocklist::new())),
         debug_log: None,
+        debug_log_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         change_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         parser_backend: Arc::new(bt_core::InProcessParser),
         index: Arc::new(parking_lot::RwLock::new(bt_core::TorrentIndex::new())),
@@ -599,4 +600,225 @@ async fn never_reading_peer_is_disconnected_by_the_write_stall_timeout() {
     );
     let _ = peer.task.await;
     assert!(peer.remote.is_closed());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exhausted_write_slabs_never_stalls_outbound_writes_or_control_reads() {
+    use bt_core::shard::SwarmDisk;
+    use bt_wire::PeerWireCodec;
+
+    let harness = SimNetHarness::new(0x5219_0001);
+    let clock = harness.clock();
+    let clock_dyn: Arc<dyn Clock> = Arc::new(clock.clone());
+    harness.add_interface("a", vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10))]);
+    harness.add_interface("b", vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 11))]);
+
+    let ta = harness.transport(clearnet_policy(), "a", empty_tls());
+    let tb = harness.transport(clearnet_policy(), "b", empty_tls());
+    let mut listener = ta
+        .listen_tcp(0)
+        .await
+        .unwrap_or_else(|e| panic!("listen failed: {e}"));
+    let listen_addr = listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("local_addr failed: {e}"));
+
+    let accept_fut = listener.accept();
+    let connect_fut = tb.connect_tcp(bt_net::TargetEndpoint::SocketAddr(listen_addr));
+    tokio::pin!(accept_fut);
+    tokio::pin!(connect_fut);
+    let mut accepted_opt = None;
+    let mut remote_opt = None;
+    for _ in 0..100 {
+        tokio::select! {
+            biased;
+            res = &mut accept_fut, if accepted_opt.is_none() => {
+                accepted_opt = Some(res.unwrap_or_else(|e| panic!("accept failed: {e}")));
+            }
+            res = &mut connect_fut, if remote_opt.is_none() => {
+                remote_opt = Some(res.unwrap_or_else(|e| panic!("connect failed: {e}")));
+            }
+            () = tokio::time::sleep(Duration::from_millis(1)) => {}
+        }
+        harness.deliver_due_now();
+        if accepted_opt.is_some() && remote_opt.is_some() {
+            break;
+        }
+    }
+    let accepted = accepted_opt.unwrap_or_else(|| panic!("accept did not complete"));
+    let mut remote = remote_opt.unwrap_or_else(|| panic!("connect did not complete"));
+
+    let total = usize::try_from(PIPELINE)
+        .unwrap_or(0)
+        .saturating_mul(16_384);
+    let (meta, _) = build_v1_torrent("h1.bin", BLOCK, &[("h1.bin", 19, total)], &[]);
+    let (disk, _backend) = create_sim_disk_engine(Arc::clone(&clock_dyn), "/sim/h1", &[], 0x4831);
+    let disk_trait: Arc<dyn SwarmDisk> = disk;
+
+    // Exhaust the entire write-slab pool while holding every allocated block.
+    let mut held_slabs = Vec::new();
+    while let Some(slab) = disk_trait.try_allocate_write_slab() {
+        held_slabs.push(slab);
+    }
+    assert!(
+        !held_slabs.is_empty(),
+        "BtDiskEngine must expose non-empty slab pool"
+    );
+    assert!(disk_trait.try_allocate_write_slab().is_none());
+
+    let mut codec = StandardWireCodec::new(bt_wire::DEFAULT_MAX_FRAME_SIZE);
+    let mut unchoke_bytes = Vec::new();
+    codec
+        .encode(&PeerMessage::Unchoke, &mut unchoke_bytes)
+        .unwrap_or_else(|e| panic!("encode unchoke: {e}"));
+
+    let mut driver = handshaken_inbound_driver(
+        meta.info_hashes.primary_v1_or_truncated(),
+        PIPELINE,
+        BLOCK,
+        u64::try_from(total).unwrap_or(0),
+    );
+    let _ = driver
+        .on_bytes(&unchoke_bytes, 1_002)
+        .unwrap_or_else(|e| panic!("unchoke failed: {e}"));
+    let _ = driver.take_outbound();
+
+    let (tx, tx_rx) = tokio::sync::mpsc::channel::<PeerTxCmd>(64);
+    let (inbound_tx, mut inbound_rx) = tokio::sync::mpsc::channel::<PeerInboundMsg>(256);
+    let permit = ConnectionLimiter::new(8, 8)
+        .try_acquire_connection()
+        .unwrap_or_else(|| panic!("permit"));
+    let peer_task = tokio::spawn(run_bound_peer_loop_with_services(
+        BoundPeerContext {
+            torrent: TorrentId(63),
+            generation: 1,
+            peer_key: PeerKey(1),
+            addr: SocketAddr::from(([198, 51, 100, 11], 51_413)),
+            transport_kind: PeerTransportKind::Tcp,
+        },
+        PeerStream::Tcp(accepted.0),
+        driver,
+        tx_rx,
+        inbound_tx,
+        clock_dyn,
+        permit,
+        Some(disk_trait),
+        None,
+    ));
+
+    // Queue 1 outbound request (so `has_outbound_requests() == true`) AND 4 outbound Piece replies.
+    tx.send(PeerTxCmd::QueueRequest {
+        index: 0,
+        begin: 0,
+        length: BLOCK,
+    })
+    .await
+    .unwrap_or_else(|e| panic!("QueueRequest send failed: {e}"));
+    for idx in 0..4_u32 {
+        tx.send(PeerTxCmd::SendMessage(PeerMessage::Piece {
+            index: idx,
+            begin: 0,
+            data: vec![0x3C_u8; usize::try_from(BLOCK).unwrap_or(16_384)],
+        }))
+        .await
+        .unwrap_or_else(|e| panic!("Piece send failed: {e}"));
+    }
+
+    let mut remote_ring = WireRingBuffer::with_max_frame_size(bt_wire::DEFAULT_MAX_FRAME_SIZE);
+    let mut remote_buf = vec![0_u8; 64 * 1024];
+    let mut received_pieces = 0_usize;
+    let mut received_requests = 0_usize;
+    let mut ctrl_sent = false;
+    let mut saw_choke = false;
+    let mut saw_disconnect = false;
+
+    for _ in 0..300 {
+        if received_requests >= 1 && !ctrl_sent {
+            let mut ctrl_bytes = Vec::new();
+            codec
+                .encode(&PeerMessage::Choke, &mut ctrl_bytes)
+                .unwrap_or_else(|e| panic!("encode choke: {e}"));
+            codec
+                .encode(&PeerMessage::KeepAlive, &mut ctrl_bytes)
+                .unwrap_or_else(|e| panic!("encode keepalive: {e}"));
+            let mut ctrl_pos = 0_usize;
+            while ctrl_pos < ctrl_bytes.len() {
+                let n = remote
+                    .write(ctrl_bytes.get(ctrl_pos..).unwrap_or(&[]))
+                    .await
+                    .unwrap_or_else(|e| panic!("remote write failed: {e}"));
+                ctrl_pos = ctrl_pos.saturating_add(n);
+                harness.deliver_due_now();
+            }
+            ctrl_sent = true;
+        }
+        while let Ok(msg) = inbound_rx.try_recv() {
+            match msg {
+                PeerInboundMsg::WireEvents { events, .. } => {
+                    if events.iter().any(|e| matches!(e, PeerWireEvent::Choke)) {
+                        saw_choke = true;
+                    }
+                }
+                PeerInboundMsg::Disconnected { .. } => {
+                    saw_disconnect = true;
+                }
+                PeerInboundMsg::UploadFlushed { .. } => {}
+            }
+        }
+        tokio::select! {
+            biased;
+            res = remote.read(&mut remote_buf) => {
+                if let Ok(n) = res && n > 0 {
+                    let mut frames = Vec::new();
+                    remote_ring
+                        .feed_and_decode(remote_buf.get(..n).unwrap_or(&[]), &mut codec, &mut frames)
+                        .unwrap_or_else(|e| panic!("decode failed: {e}"));
+                    for f in frames {
+                        match f {
+                            PeerMessage::Request { .. } => {
+                                received_requests = received_requests.saturating_add(1);
+                            }
+                            PeerMessage::Piece { .. } => {
+                                received_pieces = received_pieces.saturating_add(1);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            () = tokio::time::sleep(Duration::from_millis(2)) => {}
+        }
+        harness.deliver_due_now();
+        if received_pieces >= 4 && saw_choke {
+            break;
+        }
+    }
+    assert_eq!(
+        received_pieces, 4,
+        "outbound Piece replies must flush even when write slabs are exhausted"
+    );
+    assert!(
+        saw_choke,
+        "inbound Choke/KeepAlive must still be read while write slabs are exhausted"
+    );
+
+    // Advance virtual clock past PEER_WRITE_STALL_TIMEOUT_MS; peer must stay connected.
+    for _ in 0..8 {
+        clock.advance_ms(5_000);
+        harness.deliver_due_now();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    while let Ok(msg) = inbound_rx.try_recv() {
+        if matches!(msg, PeerInboundMsg::Disconnected { .. }) {
+            saw_disconnect = true;
+        }
+    }
+    assert!(
+        !saw_disconnect,
+        "exhausted write slabs must not trigger 30s write-stall disconnect"
+    );
+
+    drop(held_slabs);
+    let _ = tx.send(PeerTxCmd::Close).await;
+    let _ = peer_task.await;
 }

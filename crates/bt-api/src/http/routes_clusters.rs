@@ -126,9 +126,8 @@ pub(super) async fn handle_relocate_torrent_cluster<S: StreamIo>(
     let body: ClusterRelocateRequest = parse_json_body(&req.body)?;
 
     let _permit = Arc::clone(&runtime.cluster_jobs)
-        .acquire_owned()
-        .await
-        .map_err(|_| ControlError::Internal("cluster semaphore closed".to_owned()))?;
+        .try_acquire_owned()
+        .map_err(|_| ControlError::Api(ApiError::RateLimited))?;
 
     let approved_roots = runtime.approved_save_roots();
     if let Ok(pre_index) =
@@ -214,9 +213,8 @@ pub(super) async fn handle_delete_torrent<S: StreamIo>(
     }
 
     let _permit = Arc::clone(&runtime.cluster_jobs)
-        .acquire_owned()
-        .await
-        .map_err(|_| ControlError::Internal("cluster semaphore closed".to_owned()))?;
+        .try_acquire_owned()
+        .map_err(|_| ControlError::Api(ApiError::RateLimited))?;
 
     let snap = runtime
         .session
@@ -385,9 +383,8 @@ pub(crate) async fn handle_qbt_delete_torrents<S: StreamIo>(
     }
 
     let _permit = Arc::clone(&runtime.cluster_jobs)
-        .acquire_owned()
-        .await
-        .map_err(|_| ControlError::Internal("cluster semaphore closed".to_owned()))?;
+        .try_acquire_owned()
+        .map_err(|_| ControlError::Api(ApiError::RateLimited))?;
 
     let initial_index =
         TorrentClusterIndex::from_session(&runtime.session, cluster_inspection_roots(runtime))
@@ -496,4 +493,195 @@ pub(crate) async fn handle_qbt_delete_torrents<S: StreamIo>(
         .await;
     write_text_response(stream, 200, "", &[], false).await?;
     Ok(ConnectionAction::KeepAlive)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::Arc;
+
+    use bt_core::{SessionConfig, SessionOptions, SessionSupervisor, SwarmDisk};
+    use bt_disk::{BtDiskEngine, DiskConfig, SimStorageBackend};
+    use bt_net::{CompartmentPolicy, DnsPolicy, SimNetHarness, StrictTlsConfig};
+    use bt_sim::{Clock, SimClock, SimDisk, SimDiskConfig};
+    use bt_state::{EphemeralStateStore, StateStore};
+    use tokio::sync::watch;
+
+    use super::*;
+    use crate::auth::{AuthStore, RateLimitConfig};
+    use crate::security::SecurityConfig;
+    use crate::stream_io::StreamIo;
+    use crate::sync::{SharedSnapshotStore, TorrentView};
+
+    #[derive(Default)]
+    struct DummyStream;
+
+    impl StreamIo for DummyStream {
+        fn read_bytes<'a>(
+            &'a mut self,
+            _buf: &'a mut [u8],
+        ) -> crate::stream_io::BoxIoFuture<'a, usize> {
+            Box::pin(async { Ok(0) })
+        }
+
+        fn write_all_bytes<'a>(
+            &'a mut self,
+            _buf: &'a [u8],
+        ) -> crate::stream_io::BoxIoFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn flush_stream(&mut self) -> crate::stream_io::BoxIoFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn shutdown_stream(&mut self) -> crate::stream_io::BoxIoFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn cluster_jobs_busy_fails_fast_with_429_rate_limited() {
+        let clock = Arc::new(SimClock::new());
+        let harness = SimNetHarness::new(0x0024_0001);
+        harness.add_interface("lan0", vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))]);
+        let tls = StrictTlsConfig::with_custom_roots(Vec::new())
+            .unwrap_or_else(|e| panic!("tls init failed: {e}"));
+        let transport = Arc::new(harness.transport(
+            CompartmentPolicy::Clearnet {
+                dns_policy: DnsPolicy::InterfaceDnsOnly,
+            },
+            "lan0",
+            tls.clone(),
+        ));
+        let backend = Arc::new(SimStorageBackend::new(SimDisk::new(
+            SimDiskConfig::default(),
+            0x0024_0002,
+        )));
+        let disk = Arc::new(BtDiskEngine::with_backend(
+            DiskConfig {
+                probe_io_uring: false,
+                io_threads: 1,
+                hash_threads: 1,
+                ..DiskConfig::default()
+            },
+            backend,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        ));
+        let state = Arc::new(EphemeralStateStore::new_locked());
+        let mut opts = SessionOptions::new(SessionConfig::default(), tls);
+        opts.enable_tcp_listener = false;
+        opts.enable_utp = false;
+        opts.enable_dht = false;
+        let session = SessionSupervisor::start(
+            opts,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            transport,
+            disk as Arc<dyn SwarmDisk>,
+            state as Arc<dyn StateStore>,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("session start failed: {e}"));
+
+        let snapshots = Arc::new(SharedSnapshotStore::new(64));
+        let auth = Arc::new(AuthStore::new(
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            RateLimitConfig::default(),
+        ));
+        let (shutdown_tx, _) = watch::channel(false);
+        let runtime = Arc::new(ApiRuntime::new(
+            session.clone(),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            snapshots,
+            auth,
+            SecurityConfig::default(),
+            shutdown_tx,
+        ));
+
+        let _held_permit = Arc::clone(&runtime.cluster_jobs)
+            .try_acquire_owned()
+            .unwrap_or_else(|e| panic!("acquire cluster_jobs permit: {e}"));
+
+        let mut stream = DummyStream;
+        let admin_auth = AuthContext {
+            scope: RbacScope::Admin,
+            via_cookie: false,
+            is_local_ipc: true,
+            token_id: None,
+        };
+
+        let reloc_req = ParsedHttpRequest {
+            method: "POST".to_owned(),
+            raw_target: "/api/v1/torrents/1/cluster/relocate".to_owned(),
+            headers: BTreeMap::new(),
+            body: br#"{"dest":"/approved/moved"}"#.to_vec(),
+        };
+        let reloc_res = handle_relocate_torrent_cluster(
+            &mut stream,
+            &reloc_req,
+            TorrentId(1),
+            &admin_auth,
+            &runtime,
+        )
+        .await;
+        assert!(matches!(
+            reloc_res,
+            Err(ControlError::Api(ApiError::RateLimited))
+        ));
+
+        let mut del_q = BTreeMap::new();
+        del_q.insert("delete_files".to_owned(), "true".to_owned());
+        let del_res =
+            handle_delete_torrent(&mut stream, &del_q, TorrentId(1), &admin_auth, &runtime).await;
+        assert!(matches!(
+            del_res,
+            Err(ControlError::Api(ApiError::RateLimited))
+        ));
+
+        let target = TorrentView {
+            id: 1,
+            generation: 1,
+            name: "sample".to_owned(),
+            info_hash_v1: "0000000000000000000000000000000000000000".to_owned(),
+            info_hash_v2: None,
+            save_path: "/approved".to_owned(),
+            ui_state: crate::sync::TorrentUiState::Paused,
+            is_private: false,
+            paused: true,
+            metadata_known: true,
+            is_finished: false,
+            is_seeding: false,
+            progress_ppm: 0,
+            num_pieces: 1,
+            num_have: 0,
+            num_flushed: 0,
+            total_size: 16_384,
+            left_bytes: 16_384,
+            download_rate_bps: 0,
+            upload_rate_bps: 0,
+            eta_secs: None,
+            uploaded_delta: 0,
+            downloaded_delta: 0,
+            connected_peers: 0,
+            known_peers: 0,
+            banned_peers: 0,
+            encrypted_peers: 0,
+            mse_fallback_peers: 0,
+            blocked_internal_peers: 0,
+            awaiting_file_selection: false,
+            quarantine_reason: None,
+            paused_for_exit_change: false,
+            has_unregistered_tracker: false,
+            primary_tracker_domain: None,
+        };
+        let qbt_del_res =
+            handle_qbt_delete_torrents(&mut stream, &[target], true, None, &admin_auth, &runtime)
+                .await;
+        assert!(matches!(
+            qbt_del_res,
+            Err(ControlError::Api(ApiError::RateLimited))
+        ));
+
+        session.shutdown().await;
+    }
 }

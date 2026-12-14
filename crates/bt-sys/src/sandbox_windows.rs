@@ -784,7 +784,94 @@ fn build_minimal_windows_env_block() -> Option<Vec<u16>> {
     Some(block)
 }
 
-fn create_restricted_primary_token() -> io::Result<(OwnedWinHandle, bool)> {
+#[repr(C)]
+struct MandatoryLabelBuf {
+    label: TOKEN_MANDATORY_LABEL,
+    sid: [u64; 16],
+}
+
+fn apply_low_integrity_label(token: HANDLE, fail_closed: bool) -> io::Result<bool> {
+    const SE_GROUP_INTEGRITY_FLAG: u32 = 0x0000_0020;
+
+    let mut buf = MandatoryLabelBuf {
+        label: TOKEN_MANDATORY_LABEL {
+            Label: SID_AND_ATTRIBUTES {
+                Sid: core::ptr::null_mut(),
+                Attributes: SE_GROUP_INTEGRITY_FLAG,
+            },
+        },
+        sid: [0_u64; 16],
+    };
+    let mut sid_len: u32 = u32::try_from(core::mem::size_of_val(&buf.sid)).unwrap_or(128);
+    let buf_ptr: *mut MandatoryLabelBuf = &raw mut buf;
+    // SAFETY: `buf_ptr` points to live stack `MandatoryLabelBuf`; `buf.sid` provides 128 bytes
+    // of 8-byte aligned storage for `WinLowLabelSid`.
+    let sid_ptr = unsafe { (&raw mut (*buf_ptr).sid).cast::<c_void>() };
+    // SAFETY: `sid_ptr` provides `sid_len` writable bytes for `CreateWellKnownSid`.
+    if unsafe {
+        CreateWellKnownSid(
+            WinLowLabelSid,
+            core::ptr::null_mut(),
+            sid_ptr,
+            &raw mut sid_len,
+        )
+    } == 0
+    {
+        let err = io::Error::last_os_error();
+        if fail_closed {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("fail-closed CreateWellKnownSid(WinLowLabelSid) failed: {err}"),
+            ));
+        }
+        return Ok(false);
+    }
+
+    // SAFETY: `buf_ptr` points to live stack `MandatoryLabelBuf` and `sid_ptr` points to
+    // `buf.sid` inside that same contiguous `#[repr(C)]` allocation.
+    unsafe {
+        (*buf_ptr).label.Label.Sid = sid_ptr;
+    }
+    let header_len = u32::try_from(core::mem::offset_of!(MandatoryLabelBuf, sid)).unwrap_or(16);
+    let tml_len = header_len.saturating_add(sid_len);
+    let total_cap = u32::try_from(core::mem::size_of::<MandatoryLabelBuf>()).unwrap_or(144);
+    if tml_len > total_cap {
+        let err = io::Error::new(
+            io::ErrorKind::InvalidData,
+            "WinLowLabelSid exceeded MandatoryLabelBuf capacity",
+        );
+        if fail_closed {
+            return Err(err);
+        }
+        return Ok(false);
+    }
+
+    // SAFETY: `token` is the target Win32 token handle and `buf_ptr` points to a single
+    // contiguous `#[repr(C)]` `TOKEN_MANDATORY_LABEL` + SID buffer of `tml_len` bytes whose
+    // `Label.Sid` points into `buf.sid`.
+    if unsafe {
+        SetTokenInformation(
+            token,
+            TokenIntegrityLevel,
+            buf_ptr.cast_const().cast::<c_void>(),
+            tml_len,
+        )
+    } == 0
+    {
+        let err = io::Error::last_os_error();
+        if fail_closed {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("fail-closed SetTokenInformation(TokenIntegrityLevel) failed: {err}"),
+            ));
+        }
+        return Ok(false);
+    }
+
+    Ok(true)
+}
+
+fn create_restricted_primary_token(fail_closed: bool) -> io::Result<(OwnedWinHandle, bool)> {
     let mut cur_token: HANDLE = core::ptr::null_mut();
     // SAFETY: `GetCurrentProcess()` returns a pseudo-handle; `cur_token` is stack storage.
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &raw mut cur_token) } == 0 {
@@ -813,44 +900,7 @@ fn create_restricted_primary_token() -> io::Result<(OwnedWinHandle, bool)> {
 
     // Lower token mandatory integrity level to Low Integrity (`S-1-16-4096`) so the fallback
     // restricted worker cannot write to Medium-integrity user files, registry, or windows.
-    let mut sid_buf = [0_u64; 16];
-    let mut sid_len: u32 = 128;
-    let mut low_integrity = false;
-    // SAFETY: `sid_buf` provides 128 bytes of 8-byte aligned storage for `WinLowLabelSid`.
-    if unsafe {
-        CreateWellKnownSid(
-            WinLowLabelSid,
-            core::ptr::null_mut(),
-            sid_buf.as_mut_ptr().cast::<c_void>(),
-            &raw mut sid_len,
-        )
-    } != 0
-    {
-        const SE_GROUP_INTEGRITY_FLAG: u32 = 0x0000_0020;
-        let tml = TOKEN_MANDATORY_LABEL {
-            Label: SID_AND_ATTRIBUTES {
-                Sid: sid_buf.as_mut_ptr().cast::<c_void>(),
-                Attributes: SE_GROUP_INTEGRITY_FLAG,
-            },
-        };
-        let tml_len = u32::try_from(core::mem::size_of::<TOKEN_MANDATORY_LABEL>())
-            .unwrap_or(16)
-            .saturating_add(sid_len);
-        // SAFETY: `restricted_guard.0` is an owned primary token and `tml` / `sid_buf` stay live
-        // across `SetTokenInformation(TokenIntegrityLevel)`.
-        if unsafe {
-            SetTokenInformation(
-                restricted_guard.0,
-                TokenIntegrityLevel,
-                (&raw const tml).cast::<c_void>(),
-                tml_len,
-            )
-        } != 0
-        {
-            low_integrity = true;
-        }
-    }
-
+    let low_integrity = apply_low_integrity_label(restricted_guard.0, fail_closed)?;
     Ok((restricted_guard, low_integrity))
 }
 
@@ -944,7 +994,7 @@ pub fn spawn_windows_restricted_worker(
     }
 
     if !used_lpac {
-        let (restricted_token, low_il) = create_restricted_primary_token()?;
+        let (restricted_token, low_il) = create_restricted_primary_token(policy.fail_closed)?;
         low_integrity_fallback = low_il;
         let mut attr_list = ProcThreadAttrList::new(1)?;
         attr_list.update(
@@ -1054,4 +1104,93 @@ pub fn spawn_windows_restricted_worker(
             detail,
         },
     })
+}
+
+#[cfg(all(test, not(miri)))]
+mod tests {
+    use windows_sys::Win32::Security::EqualSid;
+
+    use super::*;
+
+    #[test]
+    fn mandatory_label_buf_is_contiguous_and_applies_low_integrity_or_fails_closed() {
+        assert_eq!(core::mem::offset_of!(MandatoryLabelBuf, label), 0);
+        assert_eq!(
+            core::mem::offset_of!(MandatoryLabelBuf, sid),
+            core::mem::size_of::<TOKEN_MANDATORY_LABEL>()
+        );
+
+        let (token_guard, low_il) = create_restricted_primary_token(true)
+            .unwrap_or_else(|e| panic!("create_restricted_primary_token(true) failed: {e}"));
+        assert!(low_il, "fail-closed restricted token must apply Low IL");
+
+        // Verify via GetTokenInformation(TokenIntegrityLevel) that the token SID is WinLowLabelSid.
+        let mut needed: u32 = 0;
+        // SAFETY: Query required buffer size with null output pointer.
+        let _ = unsafe {
+            GetTokenInformation(
+                token_guard.0,
+                TokenIntegrityLevel,
+                core::ptr::null_mut(),
+                0,
+                &raw mut needed,
+            )
+        };
+        assert!(
+            needed >= u32::try_from(core::mem::size_of::<TOKEN_MANDATORY_LABEL>()).unwrap_or(16)
+        );
+        let mut info_buf = vec![0_u64; usize::try_from(needed).unwrap_or(32).div_ceil(8).max(1)];
+        let cap = u32::try_from(info_buf.len().saturating_mul(8)).unwrap_or(256);
+        // SAFETY: `token_guard.0` is live and `info_buf` has `cap` writable bytes.
+        let ok = unsafe {
+            GetTokenInformation(
+                token_guard.0,
+                TokenIntegrityLevel,
+                info_buf.as_mut_ptr().cast::<c_void>(),
+                cap,
+                &raw mut needed,
+            )
+        };
+        assert_ne!(ok, 0, "GetTokenInformation(TokenIntegrityLevel) failed");
+        // SAFETY: `info_buf` holds an initialized `TOKEN_MANDATORY_LABEL` from `GetTokenInformation`.
+        let actual_sid = unsafe {
+            (*info_buf.as_ptr().cast::<TOKEN_MANDATORY_LABEL>())
+                .Label
+                .Sid
+        };
+
+        let mut expected_sid = [0_u64; 16];
+        let mut expected_len: u32 = 128;
+        // SAFETY: `expected_sid` provides 128 writable bytes for `WinLowLabelSid`.
+        let sid_ok = unsafe {
+            CreateWellKnownSid(
+                WinLowLabelSid,
+                core::ptr::null_mut(),
+                expected_sid.as_mut_ptr().cast::<c_void>(),
+                &raw mut expected_len,
+            )
+        };
+        assert_ne!(sid_ok, 0);
+        // SAFETY: Both `actual_sid` and `expected_sid` are valid SIDs for the duration of the call.
+        let sids_equal = unsafe {
+            EqualSid(
+                actual_sid,
+                expected_sid.as_ptr().cast_mut().cast::<c_void>(),
+            )
+        };
+        assert_ne!(
+            sids_equal, 0,
+            "restricted token integrity level must equal WinLowLabelSid"
+        );
+
+        // When applying the low integrity label fails with fail_closed enabled, return Err instead of degrading to Medium IL.
+        let fail_closed_err = apply_low_integrity_label(core::ptr::null_mut(), true)
+            .err()
+            .unwrap_or_else(|| panic!("invalid token handle with fail_closed=true must fail"));
+        assert_eq!(fail_closed_err.kind(), io::ErrorKind::PermissionDenied);
+
+        let best_effort = apply_low_integrity_label(core::ptr::null_mut(), false)
+            .unwrap_or_else(|e| panic!("fail_closed=false should degrade gracefully: {e}"));
+        assert!(!best_effort);
+    }
 }

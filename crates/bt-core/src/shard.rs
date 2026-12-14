@@ -4,7 +4,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use bt_disk::{
     BLOCK_SIZE, BlockRef, BtDiskEngine, DiskEngine, DiskError, PooledBlock, TorrentStorageLayout,
@@ -37,7 +37,7 @@ use crate::peer_conn::{
 use crate::peer_table::{PeerKey, PeerSource};
 use crate::queue::{QueuedTorrentSnapshot, ShareLimitPolicy};
 use crate::rate_limit::SessionRateLimiter;
-use crate::supervisor::{DebugLogHook, emit_debug};
+use crate::supervisor::{DebugLogHook, emit_debug_gated};
 use crate::swarm::{
     SwarmEffect, SwarmEvent, SwarmIdentity, SwarmInitConfig, TorrentExtrasRecord,
     TorrentStatusSnapshot, TorrentStreamInfo, TorrentSwarm, swarm_to_queue_snapshot,
@@ -192,6 +192,11 @@ pub trait SwarmDisk: DiskEngine {
     fn unregister_torrent_layout(&self, torrent: TorrentId)
     -> BoxFuture<'_, Result<(), DiskError>>;
     fn allocate_write_slab(&self) -> BoxFuture<'_, Result<PooledBlock, DiskError>>;
+    /// Non-blocking write-slab allocation hook. Returns `None` when the pool is exhausted
+    /// (or not supported by a mock disk engine) so peer loops can backpressure without blocking.
+    fn try_allocate_write_slab(&self) -> Option<PooledBlock> {
+        None
+    }
     fn flush_torrent_cache(&self, torrent: TorrentId) -> BoxFuture<'_, Result<(), DiskError>>;
     fn ensure_empty_torrent_files(
         &self,
@@ -227,6 +232,10 @@ impl SwarmDisk for BtDiskEngine {
 
     fn allocate_write_slab(&self) -> BoxFuture<'_, Result<PooledBlock, DiskError>> {
         Box::pin(async move { self.allocate_mut_block().await })
+    }
+
+    fn try_allocate_write_slab(&self) -> Option<PooledBlock> {
+        self.try_allocate_mut_block()
     }
 
     fn flush_torrent_cache(&self, torrent: TorrentId) -> BoxFuture<'_, Result<(), DiskError>> {
@@ -423,6 +432,9 @@ pub enum ShardCmd {
         id: TorrentId,
         reply: oneshot::Sender<Option<Vec<TrackerStatusSnapshot>>>,
     },
+    CollectAllTrackers {
+        reply: oneshot::Sender<Vec<(TorrentId, Vec<TrackerStatusSnapshot>)>>,
+    },
     ApplyTrackerBatchOp {
         id: TorrentId,
         op: TrackerBatchOperation,
@@ -553,6 +565,13 @@ pub enum ShardCmd {
     CollectQueueSnapshots {
         reply: oneshot::Sender<Vec<QueuedTorrentSnapshot>>,
     },
+    ApplyQueueSchedule {
+        active_downloads: Arc<HashSet<TorrentId>>,
+        active_seeds: Arc<HashSet<TorrentId>>,
+        active_checking: Arc<HashSet<TorrentId>>,
+        slow_inactive: Arc<HashSet<TorrentId>>,
+        reply: oneshot::Sender<()>,
+    },
     CollectFileOwnership {
         reply: oneshot::Sender<Vec<crate::lifecycle::TorrentFileOwnershipRecord>>,
     },
@@ -614,6 +633,7 @@ pub struct ShardEnv {
     pub rate_limiter: Arc<SessionRateLimiter>,
     pub blocklist: Arc<RwLock<IpBlocklist>>,
     pub debug_log: Option<DebugLogHook>,
+    pub debug_log_enabled: Arc<AtomicBool>,
     pub change_seq: Arc<AtomicU64>,
     pub parser_backend: Arc<dyn ParserBackend>,
     pub index: Arc<RwLock<crate::TorrentIndex>>,
@@ -623,6 +643,16 @@ pub struct ShardEnv {
     pub passive_external_ip: Arc<parking_lot::Mutex<bt_net::PassiveExternalIpVoter>>,
 }
 
+const MAX_CRITICAL_PEER_SENDS_IN_FLIGHT: usize = 8;
+
+struct CriticalSendInFlightGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for CriticalSendInFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 fn send_peer_cmd_critical(tx: &mpsc::Sender<PeerTxCmd>, cmd: PeerTxCmd) {
     if let Err(tokio::sync::mpsc::error::TrySendError::Full(cmd)) = tx.try_send(cmd) {
         let tx_cl = tx.clone();
@@ -630,6 +660,55 @@ fn send_peer_cmd_critical(tx: &mpsc::Sender<PeerTxCmd>, cmd: PeerTxCmd) {
             let _ = tx_cl.send(cmd).await;
         });
     }
+}
+
+/// Attempts non-blocking delivery of a state-critical peer command; on `Full`, spawns at most
+/// `MAX_CRITICAL_PEER_SENDS_IN_FLIGHT` async senders per peer. Returns `false` if the in-flight
+/// cap is exceeded (caller should disconnect the stalled peer to avoid silent state desync).
+fn send_peer_cmd_bounded_critical(
+    tx: &mpsc::Sender<PeerTxCmd>,
+    in_flight: &Arc<std::sync::atomic::AtomicUsize>,
+    cmd: PeerTxCmd,
+) -> bool {
+    match tx.try_send(cmd) {
+        Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => true,
+        Err(tokio::sync::mpsc::error::TrySendError::Full(cmd)) => {
+            let cur = in_flight.try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < MAX_CRITICAL_PEER_SENDS_IN_FLIGHT).then(|| n.saturating_add(1))
+            });
+            if cur.is_err() {
+                return false;
+            }
+            let guard = CriticalSendInFlightGuard(Arc::clone(in_flight));
+            let tx_cl = tx.clone();
+            tokio::spawn(async move {
+                let _guard = guard;
+                let _ = tx_cl.send(cmd).await;
+            });
+            true
+        }
+    }
+}
+
+fn is_state_critical_peer_cmd(cmd: &PeerTxCmd) -> bool {
+    matches!(
+        cmd,
+        PeerTxCmd::SetAmChoking(_)
+            | PeerTxCmd::SetAmInterested(_)
+            | PeerTxCmd::SendCancel { .. }
+            | PeerTxCmd::ClearInboundRequest { .. }
+            | PeerTxCmd::SendOurBitfield { .. }
+            | PeerTxCmd::SendAllowedFast
+            | PeerTxCmd::SendExtendedHandshake { .. }
+            | PeerTxCmd::SendMessage(
+                bt_wire::PeerMessage::RejectRequest { .. }
+                    | bt_wire::PeerMessage::Hashes { .. }
+                    | bt_wire::PeerMessage::Have { .. }
+                    | bt_wire::PeerMessage::HaveAll
+                    | bt_wire::PeerMessage::HaveNone
+                    | bt_wire::PeerMessage::Bitfield(_)
+            )
+    )
 }
 
 /// Single deterministic swarm shard owning a disjoint subset of torrents.
@@ -651,6 +730,8 @@ pub struct SwarmShard {
     inbound_tx: mpsc::Sender<PeerInboundMsg>,
     inbound_rx: mpsc::Receiver<PeerInboundMsg>,
     state_op_chain: parking_lot::Mutex<StateOpChain>,
+    /// Tracks the last monotonic timestamp when periodic transfer telemetry was emitted per torrent.
+    last_debug_telemetry_ms: HashMap<TorrentId, u64>,
     /// Torrents with upload block reads waiting for a free disk-read permit.
     upload_deferred_torrents: HashSet<TorrentId>,
     current_public_epoch: u64,
@@ -716,12 +797,17 @@ impl SwarmShard {
             inbound_tx,
             inbound_rx,
             state_op_chain: parking_lot::Mutex::new(StateOpChain::default()),
+            last_debug_telemetry_ms: HashMap::new(),
             upload_deferred_torrents: HashSet::new(),
             current_public_epoch,
             public_tracker_key_secret,
         };
         let handle = tokio::spawn(shard.run());
         (cmd_tx, handle)
+    }
+
+    fn emit_debug(&self, f: impl FnOnce() -> String) {
+        emit_debug_gated(self.env.debug_log.as_ref(), &self.env.debug_log_enabled, f);
     }
 
     async fn run(mut self) {
@@ -782,6 +868,10 @@ impl SwarmShard {
             self.teardown_torrent(id, false);
         }
         let _ = reply.send(());
+    }
+
+    fn debug_enabled(&self) -> bool {
+        self.env.debug_log.is_some() && self.env.debug_log_enabled.load(Ordering::Relaxed)
     }
 
     #[inline]
@@ -1009,15 +1099,23 @@ impl SwarmShard {
             return;
         }
         let batch: Vec<TorrentResumeRecord> = self.dirty_resume.drain().map(|(_, v)| v).collect();
-        for rec in batch {
-            let st = Arc::clone(&self.env.state);
+        let st = Arc::clone(&self.env.state);
+        let mut prevs = Vec::with_capacity(batch.len());
+        let mut done_txs = Vec::with_capacity(batch.len());
+        for rec in &batch {
             let (prev, done_tx) = self.chain_state_op(rec.id);
-            tokio::spawn(async move {
-                Self::wait_state_op(prev).await;
-                let _ = st.save_torrent(&rec).await;
-                let _ = done_tx.send(true);
-            });
+            prevs.push(prev);
+            done_txs.push(done_tx);
         }
+        tokio::spawn(async move {
+            for prev in prevs {
+                Self::wait_state_op(prev).await;
+            }
+            let _ = st.save_torrents_batch(&batch).await;
+            for done_tx in done_txs {
+                let _ = done_tx.send(true);
+            }
+        });
     }
 
     fn sync_inbound_accept(&self, id: TorrentId, paused: bool) {
@@ -1114,6 +1212,7 @@ impl SwarmShard {
         let disk = Arc::clone(&self.env.disk);
         let shard_tx = self.cmd_tx.clone();
         let debug_log = self.env.debug_log.clone();
+        let debug_log_enabled = Arc::clone(&self.env.debug_log_enabled);
         tokio::spawn(async move {
             let result = disk
                 .move_storage(id, destination.clone())
@@ -1128,16 +1227,15 @@ impl SwarmShard {
                 .unwrap_or_default();
                 #[cfg(any(windows, target_os = "macos"))]
                 if outcome.unsupported > 0 || outcome.failed > 0 {
-                    emit_debug(
-                        debug_log.as_ref(),
+                    emit_debug_gated(debug_log.as_ref(), &debug_log_enabled, || {
                         format!(
                             "motw move restamp incomplete id={} stamped={} unsupported={} failed={}",
                             id.0, outcome.stamped, outcome.unsupported, outcome.failed
-                        ),
-                    );
+                        )
+                    });
                 }
                 #[cfg(not(any(windows, target_os = "macos")))]
-                let _ = (&debug_log, outcome);
+                let _ = (&debug_log, &debug_log_enabled, outcome);
             }
             let _ = shard_tx
                 .send(ShardCmd::MoveStorageCompleted {
@@ -1276,12 +1374,47 @@ impl SwarmShard {
 
         let mut any_active_peers = false;
         let mut all_effects = Vec::with_capacity(due_ids.len());
+        let debug_on = self.debug_enabled();
         for &id in &due_ids {
             if let Some(swarm) = self.torrents.get_mut(&id) {
                 if !swarm.active_peers.is_empty() || swarm.has_active_rate_trackers() {
                     any_active_peers = true;
                 }
                 let eff = swarm.on_tick(now_ms, &policy, backend, client_opt.as_deref());
+                if debug_on {
+                    let timed_out = swarm.take_last_tick_timed_out_requests();
+                    if timed_out > 0 {
+                        emit_debug_gated(
+                            self.env.debug_log.as_ref(),
+                            &self.env.debug_log_enabled,
+                            || {
+                                format!(
+                                    "peer requests timed_out id={} count={timed_out} (pipeline backed off)",
+                                    id.0
+                                )
+                            },
+                        );
+                    }
+                    if !swarm.paused
+                        && !swarm.queue_paused
+                        && (!swarm.active_peers.is_empty()
+                            || swarm.left_bytes > 0
+                            || !swarm.metadata_known)
+                    {
+                        let due = self
+                            .last_debug_telemetry_ms
+                            .get(&id)
+                            .is_none_or(|&prev| now_ms.saturating_sub(prev) >= 5_000);
+                        if due {
+                            self.last_debug_telemetry_ms.insert(id, now_ms);
+                            emit_debug_gated(
+                                self.env.debug_log.as_ref(),
+                                &self.env.debug_log_enabled,
+                                || swarm.debug_transfer_summary(now_ms),
+                            );
+                        }
+                    }
+                }
                 if !eff.is_empty() {
                     all_effects.push((id, eff));
                 }
@@ -1309,6 +1442,7 @@ impl SwarmShard {
                 | ShardCmd::CheckPickerInvariant { .. }
                 | ShardCmd::GetStreamInfo { .. }
                 | ShardCmd::GetTrackers { .. }
+                | ShardCmd::CollectAllTrackers { .. }
                 | ShardCmd::ApplyTrackerBatchOp { dry_run: true, .. }
                 | ShardCmd::HasPiece { .. }
                 | ShardCmd::Shutdown { .. }
@@ -1347,10 +1481,9 @@ impl SwarmShard {
                     match bt_net::try_generate_peer_id_os(&cfg.privacy, metainfo.is_private) {
                         Ok(bytes) => PeerId(bytes),
                         Err(err) => {
-                            emit_debug(
-                                self.env.debug_log.as_ref(),
-                                format!("torrent add failed id={} kind=metainfo (csprng)", id.0),
-                            );
+                            self.emit_debug(|| {
+                                format!("torrent add failed id={} kind=metainfo (csprng)", id.0)
+                            });
                             if let Some(r) = reply {
                                 let _ = r.send(Err(CoreError::Net(err)));
                             }
@@ -1379,13 +1512,13 @@ impl SwarmShard {
                         if swarm.is_private {
                             self.register_private_lockdown(&swarm.info_hashes);
                         }
-                        emit_debug(
-                            self.env.debug_log.as_ref(),
+                        let is_private_torrent = swarm.is_private;
+                        self.emit_debug(|| {
                             format!(
-                                "torrent added id={} kind=metainfo private={} tiers={tiers_count} tracker_urls={tracker_url_count}",
-                                id.0, swarm.is_private,
-                            ),
-                        );
+                                "torrent added id={} kind=metainfo private={is_private_torrent} tiers={tiers_count} tracker_urls={tracker_url_count}",
+                                id.0,
+                            )
+                        });
                         self.torrents.insert(id, swarm);
                         self.execute_effects(id, effects);
                         self.persist_raw_info_and_shed(id);
@@ -1395,10 +1528,7 @@ impl SwarmShard {
                         }
                     }
                     Err(e) => {
-                        emit_debug(
-                            self.env.debug_log.as_ref(),
-                            format!("torrent add failed id={} kind=metainfo", id.0),
-                        );
+                        self.emit_debug(|| format!("torrent add failed id={} kind=metainfo", id.0));
                         if let Some(r) = reply {
                             let _ = r.send(Err(e));
                         }
@@ -1429,10 +1559,9 @@ impl SwarmShard {
                 let local_peer_id = match bt_net::try_generate_peer_id_os(&cfg.privacy, false) {
                     Ok(bytes) => PeerId(bytes),
                     Err(err) => {
-                        emit_debug(
-                            self.env.debug_log.as_ref(),
-                            format!("torrent add failed id={} kind=magnet (csprng)", id.0),
-                        );
+                        self.emit_debug(|| {
+                            format!("torrent add failed id={} kind=magnet (csprng)", id.0)
+                        });
                         if let Some(r) = reply {
                             let _ = r.send(Err(CoreError::Net(err)));
                         }
@@ -1454,13 +1583,12 @@ impl SwarmShard {
                         now_ms,
                     )
                 };
-                emit_debug(
-                    self.env.debug_log.as_ref(),
+                self.emit_debug(|| {
                     format!(
-                        "torrent added id={} kind=magnet trackers={}",
-                        id.0, tracker_cnt,
-                    ),
-                );
+                        "torrent added id={} kind=magnet trackers={tracker_cnt}",
+                        id.0
+                    )
+                });
                 self.torrents.insert(id, swarm);
                 self.execute_effects(id, effects);
                 self.persist_extras_for(id);
@@ -1648,10 +1776,9 @@ impl SwarmShard {
                                     "Staging promotion to the final folder failed ({err}); \
                                      files remain in staging. Release again to retry."
                                 ));
-                                emit_debug(
-                                    self.env.debug_log.as_ref(),
-                                    format!("event staging_promotion_failed id={}", id.0),
-                                );
+                                self.emit_debug(|| {
+                                    format!("event staging_promotion_failed id={}", id.0)
+                                });
                             }
                             self.persist_extras_for(id);
                         }
@@ -1750,15 +1877,11 @@ impl SwarmShard {
                     return;
                 }
                 if !warnings.is_empty() {
+                    let warn_count = warnings.len();
                     swarm.quarantine_reason = Some(warnings.join("; "));
-                    emit_debug(
-                        self.env.debug_log.as_ref(),
-                        format!(
-                            "event quarantine_flagged id={} warnings={}",
-                            id.0,
-                            warnings.len()
-                        ),
-                    );
+                    self.emit_debug(|| {
+                        format!("event quarantine_flagged id={} warnings={warn_count}", id.0)
+                    });
                     self.persist_extras_for(id);
                     self.bump_change_seq();
                     return;
@@ -1792,6 +1915,14 @@ impl SwarmShard {
             }
             ShardCmd::GetTrackers { id, reply } => {
                 let trackers = self.torrents.get(&id).map(TorrentSwarm::tracker_snapshots);
+                let _ = reply.send(trackers);
+            }
+            ShardCmd::CollectAllTrackers { reply } => {
+                let trackers = self
+                    .torrents
+                    .iter()
+                    .map(|(&id, swarm)| (id, swarm.tracker_snapshots()))
+                    .collect();
                 let _ = reply.send(trackers);
             }
             ShardCmd::ApplyTrackerBatchOp {
@@ -2071,12 +2202,15 @@ impl SwarmShard {
                         },
                     );
                 }
-                emit_debug(
+                emit_debug_gated(
                     self.env.debug_log.as_ref(),
-                    format!(
-                        "peer connected id={} peer_key={} addr={addr} transport={transport:?} encrypted={encrypted}",
-                        id.0, peer_key.0
-                    ),
+                    &self.env.debug_log_enabled,
+                    || {
+                        format!(
+                            "peer connected id={} peer_key={} addr={addr} transport={transport:?} encrypted={encrypted}",
+                            id.0, peer_key.0
+                        )
+                    },
                 );
                 let effects =
                     swarm.on_peer_connected(peer_key, addr, transport, encrypted, tx, now_ms);
@@ -2107,10 +2241,9 @@ impl SwarmShard {
                 ok,
             } => {
                 if !ok {
-                    emit_debug(
-                        self.env.debug_log.as_ref(),
-                        format!("disk write failed id={} piece={piece} block={block}", id.0),
-                    );
+                    self.emit_debug(|| {
+                        format!("disk write failed id={} piece={piece} block={block}", id.0)
+                    });
                 }
                 if let Some(swarm) = self.torrents.get_mut(&id)
                     && swarm.generation == generation
@@ -2128,52 +2261,63 @@ impl SwarmShard {
             } => {
                 match &result {
                     Ok(VerifyResult::V1Failed(_)) => {
-                        emit_debug(
-                            self.env.debug_log.as_ref(),
-                            format!("piece verify failed id={} piece={piece} kind=v1", id.0),
-                        );
+                        self.emit_debug(|| {
+                            format!("piece verify failed id={} piece={piece} kind=v1", id.0)
+                        });
                     }
                     Ok(VerifyResult::V2BlockFailed { bad_blocks, .. }) => {
-                        emit_debug(
-                            self.env.debug_log.as_ref(),
+                        let bad_count = bad_blocks.len();
+                        self.emit_debug(|| {
                             format!(
-                                "piece verify failed id={} piece={piece} kind=v2 bad_blocks={}",
+                                "piece verify failed id={} piece={piece} kind=v2 bad_blocks={bad_count}",
                                 id.0,
-                                bad_blocks.len()
-                            ),
-                        );
+                            )
+                        });
                     }
                     Ok(VerifyResult::MissingExpectedHash(_)) => {
-                        emit_debug(
-                            self.env.debug_log.as_ref(),
+                        self.emit_debug(|| {
                             format!(
                                 "piece verify deferred missing expected hash id={} piece={piece}",
                                 id.0
-                            ),
-                        );
+                            )
+                        });
                     }
                     Ok(VerifyResult::HybridHashConflict(_)) => {
-                        emit_debug(
-                            self.env.debug_log.as_ref(),
+                        self.emit_debug(|| {
                             format!(
                                 "hybrid split-view hash conflict id={} piece={piece}; quarantining torrent",
                                 id.0
-                            ),
-                        );
+                            )
+                        });
                     }
                     Err(_) => {
-                        emit_debug(
-                            self.env.debug_log.as_ref(),
-                            format!("piece verify error id={} piece={piece}", id.0),
-                        );
+                        self.emit_debug(|| format!("piece verify error id={} piece={piece}", id.0));
                     }
                     Ok(VerifyResult::V1Passed(_) | VerifyResult::V2Passed(_)) => {}
                 }
                 let is_conflict = matches!(result, Ok(VerifyResult::HybridHashConflict(_)));
+                let is_passed = matches!(
+                    result,
+                    Ok(VerifyResult::V1Passed(_) | VerifyResult::V2Passed(_))
+                );
+                let debug_on = self.debug_enabled();
                 if let Some(swarm) = self.torrents.get_mut(&id)
                     && swarm.generation == generation
                 {
                     let effects = swarm.on_piece_verified(piece, result, now_ms);
+                    if is_passed && debug_on {
+                        let snap = swarm.status_snapshot();
+                        emit_debug_gated(
+                            self.env.debug_log.as_ref(),
+                            &self.env.debug_log_enabled,
+                            || {
+                                format!(
+                                    "piece verified id={} piece={piece} have={}/{} left={}B",
+                                    id.0, snap.num_have, snap.num_pieces, snap.left_bytes
+                                )
+                            },
+                        );
+                    }
                     self.execute_effects(id, effects);
                     if is_conflict {
                         self.flush_dirty_resume_for(id);
@@ -2269,26 +2413,33 @@ impl SwarmShard {
                                     .lock()
                                     .record_tracker_vote(&job.url, ext_ip, now_ms);
                             }
-                            let redacted_url = bt_metainfo::redact_tracker_url_passkey(&job.url);
-                            emit_debug(
+                            let peer_count = resp.peers.len();
+                            let interval = resp.interval_secs;
+                            emit_debug_gated(
                                 self.env.debug_log.as_ref(),
-                                format!(
-                                    "tracker announce ok id={} url={} peers={} interval={}s",
-                                    id.0,
-                                    redacted_url,
-                                    resp.peers.len(),
-                                    resp.interval_secs
-                                ),
+                                &self.env.debug_log_enabled,
+                                || {
+                                    let redacted_url =
+                                        bt_metainfo::redact_tracker_url_passkey(&job.url);
+                                    format!(
+                                        "tracker announce ok id={} url={redacted_url} peers={peer_count} interval={interval}s",
+                                        id.0,
+                                    )
+                                },
                             );
                         }
                         Err(err) => {
-                            let redacted_url = bt_metainfo::redact_tracker_url_passkey(&job.url);
-                            emit_debug(
+                            emit_debug_gated(
                                 self.env.debug_log.as_ref(),
-                                format!(
-                                    "tracker announce err id={} url={} err={err}",
-                                    id.0, redacted_url
-                                ),
+                                &self.env.debug_log_enabled,
+                                || {
+                                    let redacted_url =
+                                        bt_metainfo::redact_tracker_url_passkey(&job.url);
+                                    format!(
+                                        "tracker announce err id={} url={redacted_url} err={err}",
+                                        id.0,
+                                    )
+                                },
                             );
                         }
                     }
@@ -2451,6 +2602,51 @@ impl SwarmShard {
                     .collect();
                 let _ = reply.send(snaps);
             }
+            ShardCmd::ApplyQueueSchedule {
+                active_downloads,
+                active_seeds,
+                active_checking,
+                slow_inactive,
+                reply,
+            } => {
+                let ids: Vec<TorrentId> = self.torrents.keys().copied().collect();
+                for id in ids {
+                    let (effects, changed) = if let Some(swarm) = self.torrents.get_mut(&id) {
+                        if swarm.paused {
+                            swarm.queue_paused = false;
+                            (Vec::new(), false)
+                        } else {
+                            let snap = swarm_to_queue_snapshot(swarm, now_ms);
+                            let should_be_active = match snap.kind {
+                                crate::queue::TorrentQueueKind::Paused => false,
+                                crate::queue::TorrentQueueKind::Checking => {
+                                    active_checking.contains(&id)
+                                }
+                                crate::queue::TorrentQueueKind::Downloading => {
+                                    active_downloads.contains(&id) || slow_inactive.contains(&id)
+                                }
+                                crate::queue::TorrentQueueKind::Seeding => {
+                                    active_seeds.contains(&id) || slow_inactive.contains(&id)
+                                }
+                            };
+                            let eff = swarm.set_queue_paused(
+                                !should_be_active,
+                                self.env.tracker_client.as_deref(),
+                                now_ms,
+                            );
+                            let did_change = !eff.is_empty();
+                            (eff, did_change)
+                        }
+                    } else {
+                        (Vec::new(), false)
+                    };
+                    if changed {
+                        self.execute_effects(id, effects);
+                        self.refresh_torrent_wake(id);
+                    }
+                }
+                let _ = reply.send(());
+            }
             ShardCmd::CollectFileOwnership { reply } => {
                 let records = self
                     .torrents
@@ -2560,13 +2756,12 @@ impl SwarmShard {
                     }
                 } else if unshed == Some(true) {
                     self.in_flight_info_writes.remove(&id);
-                    emit_debug(
-                        self.env.debug_log.as_ref(),
+                    self.emit_debug(|| {
                         format!(
                             "torrent_info persist failed id={} attempt={attempt}; metadata kept in memory, retrying",
                             id.0
-                        ),
-                    );
+                        )
+                    });
                     self.persist_raw_info_then_shed(id, attempt.saturating_add(1));
                 }
             }
@@ -2604,10 +2799,9 @@ impl SwarmShard {
                         match bt_net::try_generate_peer_id_os(swarm.privacy_policy(), false) {
                             Ok(bytes) => PeerId(bytes),
                             Err(err) => {
-                                emit_debug(
-                                    self.env.debug_log.as_ref(),
-                                    format!("exit rotation csprng failed id={} err={err}", id.0),
-                                );
+                                self.emit_debug(|| {
+                                    format!("exit rotation csprng failed id={} err={err}", id.0)
+                                });
                                 continue;
                             }
                         }
@@ -2671,33 +2865,54 @@ impl SwarmShard {
                 for ev in &events {
                     match ev {
                         PeerWireEvent::HandshakeCompleted(_) => {
-                            emit_debug(
+                            emit_debug_gated(
                                 self.env.debug_log.as_ref(),
-                                format!(
-                                    "peer handshake ok id={} peer_key={} addr={addr} encrypted={encrypted}",
-                                    torrent.0, peer_key.0
-                                ),
+                                &self.env.debug_log_enabled,
+                                || {
+                                    format!(
+                                        "peer handshake ok id={} peer_key={} addr={addr} encrypted={encrypted}",
+                                        torrent.0, peer_key.0
+                                    )
+                                },
                             );
                         }
                         PeerWireEvent::Unchoke => {
-                            emit_debug(
+                            emit_debug_gated(
                                 self.env.debug_log.as_ref(),
-                                format!(
-                                    "peer unchoked id={} peer_key={} addr={addr} encrypted={encrypted}",
-                                    torrent.0, peer_key.0
-                                ),
+                                &self.env.debug_log_enabled,
+                                || {
+                                    format!(
+                                        "peer unchoked id={} peer_key={} addr={addr} encrypted={encrypted}",
+                                        torrent.0, peer_key.0
+                                    )
+                                },
+                            );
+                        }
+                        PeerWireEvent::Choke => {
+                            emit_debug_gated(
+                                self.env.debug_log.as_ref(),
+                                &self.env.debug_log_enabled,
+                                || {
+                                    format!(
+                                        "peer choked id={} peer_key={} addr={addr} encrypted={encrypted}",
+                                        torrent.0, peer_key.0
+                                    )
+                                },
                             );
                         }
                         PeerWireEvent::BitfieldInitialized => {
                             let have = updated_bitfield
                                 .as_ref()
                                 .map_or(0, bt_wire::PeerBitfield::have_count);
-                            emit_debug(
+                            emit_debug_gated(
                                 self.env.debug_log.as_ref(),
-                                format!(
-                                    "peer bitfield id={} peer_key={} addr={addr} have={have}",
-                                    torrent.0, peer_key.0
-                                ),
+                                &self.env.debug_log_enabled,
+                                || {
+                                    format!(
+                                        "peer bitfield id={} peer_key={} addr={addr} have={have}",
+                                        torrent.0, peer_key.0
+                                    )
+                                },
                             );
                         }
                         PeerWireEvent::ExtendedHandshake(ext) => {
@@ -2735,12 +2950,15 @@ impl SwarmShard {
                     && swarm.generation == generation
                 {
                     if let Some(ref r) = reason {
-                        emit_debug(
+                        emit_debug_gated(
                             self.env.debug_log.as_ref(),
-                            format!(
-                                "peer disconnected id={} peer_key={} reason={r}",
-                                torrent.0, peer_key.0
-                            ),
+                            &self.env.debug_log_enabled,
+                            || {
+                                format!(
+                                    "peer disconnected id={} peer_key={} reason={r}",
+                                    torrent.0, peer_key.0
+                                )
+                            },
                         );
                     }
                     swarm.on_peer_disconnected(peer_key, reason.is_some());
@@ -2777,6 +2995,7 @@ impl SwarmShard {
             self.next_resume_flush_ms = None;
         }
         self.in_flight_info_writes.remove(&id);
+        self.last_debug_telemetry_ms.remove(&id);
         self.ut_metadata_cache
             .lock()
             .retain(|(cached_id, _)| *cached_id != id);
@@ -2854,13 +3073,34 @@ impl SwarmShard {
         for eff in effects {
             match eff {
                 SwarmEffect::SendPeerCmd(pk, cmd) => {
-                    if let Some(swarm) = self.torrents.get(&id)
+                    if let Some(swarm) = self.torrents.get_mut(&id)
                         && let Some(peer) = swarm.active_peers.get(&pk)
                     {
-                        if matches!(cmd, PeerTxCmd::Close | PeerTxCmd::UpdateMetadata { .. }) {
+                        if matches!(
+                            cmd,
+                            PeerTxCmd::Close
+                                | PeerTxCmd::AbortLocal
+                                | PeerTxCmd::UpdateMetadata { .. }
+                        ) {
                             send_peer_cmd_critical(&peer.tx, cmd);
-                        } else {
-                            let _ = peer.tx.try_send(cmd);
+                        } else if is_state_critical_peer_cmd(&cmd) {
+                            let peer_tx = peer.tx.clone();
+                            let in_flight = Arc::clone(&peer.critical_sends_in_flight);
+                            if !send_peer_cmd_bounded_critical(&peer_tx, &in_flight, cmd) {
+                                self.emit_debug(|| {
+                                    format!(
+                                        "peer tx stalled id={} peer_key={} disconnecting on critical send saturation",
+                                        id.0, pk.0
+                                    )
+                                });
+                                self.env.rate_limiter.remove_peer(id, pk);
+                                send_peer_cmd_critical(&peer_tx, PeerTxCmd::Close);
+                            }
+                        } else if let Err(tokio::sync::mpsc::error::TrySendError::Full(dropped)) =
+                            peer.tx.try_send(cmd)
+                            && let PeerTxCmd::QueueRequest { index, begin, .. } = dropped
+                        {
+                            swarm.rollback_queued_request(pk, index, begin);
                         }
                     }
                 }
@@ -2873,7 +3113,19 @@ impl SwarmShard {
                 SwarmEffect::SyncInboundAccept { id: tid, enabled } => {
                     self.sync_inbound_accept(tid, !enabled);
                 }
-                SwarmEffect::DisconnectPeer { peer_key, .. } => {
+                SwarmEffect::DisconnectPeer {
+                    peer_key,
+                    reason,
+                    ban,
+                } => {
+                    self.emit_debug(|| {
+                        format!(
+                            "peer disconnect id={} peer_key={} ban={ban} reason={}",
+                            id.0,
+                            peer_key.0,
+                            reason.as_deref().unwrap_or("none")
+                        )
+                    });
                     self.env.rate_limiter.remove_peer(id, peer_key);
                     if let Some(swarm) = self.torrents.get(&id)
                         && let Some(peer) = swarm.active_peers.get(&peer_key)
@@ -2909,10 +3161,9 @@ impl SwarmShard {
                         .filter(|s| s.final_save_path.is_some())
                         .map(|s| std::path::PathBuf::from(&s.save_path));
                     if let Err(err) = self.env.disk.register_torrent_layout(layout) {
-                        emit_debug(
-                            self.env.debug_log.as_ref(),
-                            format!("register_torrent_layout failed id={tid:?}: {err}"),
-                        );
+                        self.emit_debug(|| {
+                            format!("register_torrent_layout failed id={tid:?}: {err}")
+                        });
                         if let Some(swarm) = self.torrents.get_mut(&tid) {
                             swarm.disk_registered = false;
                             swarm.paused = true;
@@ -3224,10 +3475,10 @@ impl SwarmShard {
                         let _ = peer_tx.try_send(reject_msg());
                         continue;
                     }
-                    let Some(file_info) = built.v2_files_by_root.get(&pieces_root).cloned() else {
+                    if !supports_v2 {
                         let _ = peer_tx.try_send(reject_msg());
                         continue;
-                    };
+                    }
                     let blk_sz = self.env.default_config.picker_config.block_size.max(1);
                     let query = Bep52HashQuery {
                         base_layer,
@@ -3235,16 +3486,18 @@ impl SwarmShard {
                         length,
                         proof_layers,
                     };
-                    let Some(mut covered) =
-                        bep52_query_covered_pieces(&file_info, piece_length, blk_sz, query)
+                    let Some(file_info) = built
+                        .v2_files_for_root(&pieces_root)
+                        .iter()
+                        .find(|fi| {
+                            bep52_query_covered_pieces(fi, piece_length, blk_sz, query)
+                                .is_some_and(|mut covered| covered.all(|gp| swarm.has_piece(gp)))
+                        })
+                        .cloned()
                     else {
                         let _ = peer_tx.try_send(reject_msg());
                         continue;
                     };
-                    if !supports_v2 || !covered.all(|gp| swarm.has_piece(gp)) {
-                        let _ = peer_tx.try_send(reject_msg());
-                        continue;
-                    }
                     let Some(guard) =
                         HashRequestGuard::try_acquire(&self.hash_request_semaphore, &peer_inflight)
                     else {
@@ -3490,53 +3743,50 @@ impl SwarmShard {
                 SwarmEffect::EmitEvent(ev) => {
                     match &ev {
                         SwarmEvent::MetadataReceived { id: tid, metainfo } => {
-                            emit_debug(
-                                self.env.debug_log.as_ref(),
+                            self.emit_debug(|| {
                                 format!(
                                     "event metadata_received id={} private={} total_size={} piece_len={}",
                                     tid.0,
                                     metainfo.is_private,
                                     metainfo.total_size,
                                     metainfo.piece_length,
-                                ),
-                            );
+                                )
+                            });
                             shed_metadata_id = Some(*tid);
                         }
                         SwarmEvent::PrivateLockdownActivated { id: tid } => {
-                            emit_debug(
-                                self.env.debug_log.as_ref(),
-                                format!("event private_lockdown id={}", tid.0),
-                            );
+                            self.emit_debug(|| format!("event private_lockdown id={}", tid.0));
                             if let Some(swarm) = self.torrents.get(tid) {
                                 self.register_private_lockdown(&swarm.info_hashes);
                             }
                         }
                         SwarmEvent::PieceFailed { id: tid, piece } => {
-                            emit_debug(
-                                self.env.debug_log.as_ref(),
-                                format!("event piece_failed id={} piece={piece}", tid.0),
-                            );
+                            self.emit_debug(|| {
+                                format!("event piece_failed id={} piece={piece}", tid.0)
+                            });
                         }
                         SwarmEvent::PeerBanned {
                             id: tid,
                             peer_key,
                             addr,
                         } => {
-                            emit_debug(
-                                self.env.debug_log.as_ref(),
+                            self.emit_debug(|| {
                                 format!(
                                     "event peer_banned id={} peer_key={} addr={addr}",
                                     tid.0, peer_key.0
-                                ),
-                            );
+                                )
+                            });
                         }
                         SwarmEvent::TorrentCompleted { id: tid } => {
-                            emit_debug(
-                                self.env.debug_log.as_ref(),
-                                format!("event torrent_completed id={}", tid.0),
-                            );
+                            self.emit_debug(|| format!("event torrent_completed id={}", tid.0));
                             flush_completed_now = true;
                             if let Some(swarm) = self.torrents.get_mut(tid) {
+                                let now_ms = self.env.clock.now_ms();
+                                emit_debug_gated(
+                                    self.env.debug_log.as_ref(),
+                                    &self.env.debug_log_enabled,
+                                    || swarm.debug_transfer_summary(now_ms),
+                                );
                                 swarm.post_completion_verify_seq =
                                     swarm.post_completion_verify_seq.saturating_add(1);
                                 let verify_seq = swarm.post_completion_verify_seq;
@@ -3546,6 +3796,7 @@ impl SwarmShard {
                                 let disk = Arc::clone(&self.env.disk);
                                 let shard_tx = self.cmd_tx.clone();
                                 let debug_log = self.env.debug_log.clone();
+                                let debug_log_enabled = Arc::clone(&self.env.debug_log_enabled);
                                 let rel_paths: Vec<String> =
                                     swarm.built_layout.as_ref().map_or_else(Vec::new, |built| {
                                         built
@@ -3573,7 +3824,11 @@ impl SwarmShard {
                                             Err(err) => vec![format!(
                                                 "post-completion missing-files check failed ({err})"
                                             )],
-                                            Ok(false) => tokio::task::spawn_blocking(move || {
+                                            Ok(false) => {
+                                                let debug_log_blocking = debug_log.clone();
+                                                let debug_log_enabled_blocking =
+                                                    Arc::clone(&debug_log_enabled);
+                                                tokio::task::spawn_blocking(move || {
                                                 if !save_root.is_dir() {
                                                     // Virtual SimDisk storage: existence already
                                                     // verified above by `disk.check_missing_files`.
@@ -3606,12 +3861,15 @@ impl SwarmShard {
                                                                     windows,
                                                                     target_os = "macos"
                                                                 ))]
-                                                                emit_debug(
-                                                                    debug_log.as_ref(),
-                                                                    format!(
-                                                                        "motw skipped on unsupported volume id={} rel={rel}",
-                                                                        tid_copy.0
-                                                                    ),
+                                                                emit_debug_gated(
+                                                                    debug_log_blocking.as_ref(),
+                                                                    &debug_log_enabled_blocking,
+                                                                    || {
+                                                                        format!(
+                                                                            "motw skipped on unsupported volume id={} rel={rel}",
+                                                                            tid_copy.0
+                                                                        )
+                                                                    },
                                                                 );
                                                             }
                                                             Err(err) => {
@@ -3632,7 +3890,10 @@ impl SwarmShard {
                                                     }
                                                 }
                                                 #[cfg(not(any(windows, target_os = "macos")))]
-                                                let _ = &debug_log;
+                                                let _ = (
+                                                    &debug_log_blocking,
+                                                    &debug_log_enabled_blocking,
+                                                );
                                                 collected
                                             })
                                             .await
@@ -3643,9 +3904,11 @@ impl SwarmShard {
                                                     "post-completion safety verification did not \
                                                      finish ({err}); files were not verified"
                                                 )]
-                                            }),
+                                            })
+                                            }
                                         },
                                     };
+                                    let warn_count = warnings.len();
                                     let _ = shard_tx
                                         .send(ShardCmd::PostCompletionVerifyFinished {
                                             id: tid_copy,
@@ -3654,16 +3917,20 @@ impl SwarmShard {
                                             warnings,
                                         })
                                         .await;
+                                    emit_debug_gated(
+                                        debug_log.as_ref(),
+                                        &debug_log_enabled,
+                                        || {
+                                            format!(
+                                                "post_completion_verify id={} warnings={warn_count}",
+                                                tid_copy.0
+                                            )
+                                        },
+                                    );
                                 });
                             }
                         }
                         SwarmEvent::PiecePassed { id: tid, piece } => {
-                            if *piece < 5 || piece.is_multiple_of(25) {
-                                emit_debug(
-                                    self.env.debug_log.as_ref(),
-                                    format!("event piece_passed id={} piece={piece}", tid.0),
-                                );
-                            }
                             if let Some(swarm) = self.torrents.get_mut(tid) {
                                 let files = swarm.completed_risky_files_for_piece(*piece);
                                 if !files.is_empty()
@@ -3672,24 +3939,28 @@ impl SwarmShard {
                                     let root = std::path::PathBuf::from(swarm.save_path.clone());
                                     let tid_num = tid.0;
                                     let debug_log = self.env.debug_log.clone();
+                                    let debug_log_enabled = Arc::clone(&self.env.debug_log_enabled);
                                     tokio::task::spawn_blocking(move || {
                                         let outcome = crate::scanner::apply_mark_of_the_web_batch(
                                             &root, &files,
                                         );
                                         #[cfg(any(windows, target_os = "macos"))]
                                         if outcome.unsupported > 0 || outcome.failed > 0 {
-                                            emit_debug(
+                                            emit_debug_gated(
                                                 debug_log.as_ref(),
-                                                format!(
-                                                    "motw piece stamp incomplete id={tid_num} stamped={} unsupported={} failed={}",
-                                                    outcome.stamped,
-                                                    outcome.unsupported,
-                                                    outcome.failed
-                                                ),
+                                                &debug_log_enabled,
+                                                || {
+                                                    format!(
+                                                        "motw piece stamp incomplete id={tid_num} stamped={} unsupported={} failed={}",
+                                                        outcome.stamped,
+                                                        outcome.unsupported,
+                                                        outcome.failed
+                                                    )
+                                                },
                                             );
                                         }
                                         #[cfg(not(any(windows, target_os = "macos")))]
-                                        let _ = (tid_num, &debug_log, outcome);
+                                        let _ = (tid_num, &debug_log, &debug_log_enabled, outcome);
                                     });
                                 }
                             }
@@ -3803,10 +4074,10 @@ impl SwarmShard {
         let is_private = self.torrents.get(&id).is_some_and(|s| s.is_private);
         let public_epoch = self.current_public_epoch;
         for job in jobs {
-            emit_debug(
-                self.env.debug_log.as_ref(),
-                format!("tracker announce start id={} url={}", id.0, job.url),
-            );
+            self.emit_debug(|| {
+                let redacted_url = bt_metainfo::redact_tracker_url_passkey(&job.url);
+                format!("tracker announce start id={} url={redacted_url}", id.0)
+            });
             let cli = Arc::clone(client);
             let shard_tx = self.cmd_tx.clone();
             let mut epoch_rx = self.env.active_public_epoch_rx.clone();
@@ -3894,6 +4165,7 @@ impl SwarmShard {
         let disk = Arc::clone(&self.env.disk);
         let rate_limiter = Arc::clone(&self.env.rate_limiter);
         let debug_log = self.env.debug_log.clone();
+        let debug_log_enabled = Arc::clone(&self.env.debug_log_enabled);
         let clock = Arc::clone(&self.env.clock);
         let peer_supports_utp = swarm
             .peer_table
@@ -3903,13 +4175,12 @@ impl SwarmShard {
             match (forced_transport, self.env.outbound_transport, &utp_handle) {
                 (Some(PeerTransportKind::Utp), _, Some(_)) => (true, false),
                 (Some(PeerTransportKind::Utp), _, None) => {
-                    emit_debug(
-                        self.env.debug_log.as_ref(),
+                    self.emit_debug(|| {
                         format!(
                             "peer dial failed id={} addr={addr} transport=utp forced_unavailable",
                             id.0
-                        ),
-                    );
+                        )
+                    });
                     let shard_tx = self.cmd_tx.clone();
                     tokio::spawn(async move {
                         let _ = shard_tx
@@ -3947,13 +4218,12 @@ impl SwarmShard {
                     Ok(conn_id) => (PeerTransportKind::Utp, PeerStream::from_utp(utp, conn_id)),
                     Err(utp_err) => {
                         if allow_fallback {
-                            emit_debug(
-                                debug_log.as_ref(),
+                            emit_debug_gated(debug_log.as_ref(), &debug_log_enabled, || {
                                 format!(
                                     "peer dial utp failed id={} addr={addr} err={utp_err}; trying tcp",
                                     id.0
-                                ),
-                            );
+                                )
+                            });
                             let Some(tcp_res) = dial_with_epoch_guard(
                                 is_private,
                                 dial_epoch,
@@ -3968,12 +4238,15 @@ impl SwarmShard {
                             match tcp_res {
                                 Ok(tcp) => (PeerTransportKind::Tcp, PeerStream::Tcp(tcp)),
                                 Err(tcp_err) => {
-                                    emit_debug(
+                                    emit_debug_gated(
                                         debug_log.as_ref(),
-                                        format!(
-                                            "peer dial failed id={} addr={addr} utp_err={utp_err} tcp_err={tcp_err}",
-                                            id.0
-                                        ),
+                                        &debug_log_enabled,
+                                        || {
+                                            format!(
+                                                "peer dial failed id={} addr={addr} utp_err={utp_err} tcp_err={tcp_err}",
+                                                id.0
+                                            )
+                                        },
                                     );
                                     let _ = shard_tx
                                         .send(ShardCmd::PeerDialFailed {
@@ -3986,13 +4259,12 @@ impl SwarmShard {
                                 }
                             }
                         } else {
-                            emit_debug(
-                                debug_log.as_ref(),
+                            emit_debug_gated(debug_log.as_ref(), &debug_log_enabled, || {
                                 format!(
                                     "peer dial failed id={} addr={addr} transport=utp err={utp_err}",
                                     id.0
-                                ),
-                            );
+                                )
+                            });
                             let _ = shard_tx
                                 .send(ShardCmd::PeerDialFailed {
                                     id,
@@ -4020,13 +4292,12 @@ impl SwarmShard {
                     Ok(tcp) => (PeerTransportKind::Tcp, PeerStream::Tcp(tcp)),
                     Err(tcp_err) => {
                         if allow_fallback && let Some(utp) = utp_handle {
-                            emit_debug(
-                                debug_log.as_ref(),
+                            emit_debug_gated(debug_log.as_ref(), &debug_log_enabled, || {
                                 format!(
                                     "peer dial tcp failed id={} addr={addr} err={tcp_err}; trying utp",
                                     id.0
-                                ),
-                            );
+                                )
+                            });
                             let Some(utp_res) = dial_with_epoch_guard(
                                 is_private,
                                 dial_epoch,
@@ -4043,12 +4314,15 @@ impl SwarmShard {
                                     (PeerTransportKind::Utp, PeerStream::from_utp(utp, conn_id))
                                 }
                                 Err(utp_err) => {
-                                    emit_debug(
+                                    emit_debug_gated(
                                         debug_log.as_ref(),
-                                        format!(
-                                            "peer dial failed id={} addr={addr} tcp_err={tcp_err} utp_err={utp_err}",
-                                            id.0
-                                        ),
+                                        &debug_log_enabled,
+                                        || {
+                                            format!(
+                                                "peer dial failed id={} addr={addr} tcp_err={tcp_err} utp_err={utp_err}",
+                                                id.0
+                                            )
+                                        },
                                     );
                                     let _ = shard_tx
                                         .send(ShardCmd::PeerDialFailed {
@@ -4061,13 +4335,12 @@ impl SwarmShard {
                                 }
                             }
                         } else {
-                            emit_debug(
-                                debug_log.as_ref(),
+                            emit_debug_gated(debug_log.as_ref(), &debug_log_enabled, || {
                                 format!(
                                     "peer dial failed id={} addr={addr} transport=tcp err={tcp_err}",
                                     id.0
-                                ),
-                            );
+                                )
+                            });
                             let _ = shard_tx
                                 .send(ShardCmd::PeerDialFailed {
                                     id,
@@ -4092,10 +4365,9 @@ impl SwarmShard {
             {
                 Ok(d) => d,
                 Err(err) => {
-                    emit_debug(
-                        debug_log.as_ref(),
-                        format!("peer driver init failed id={} addr={addr} err={err}", id.0),
-                    );
+                    emit_debug_gated(debug_log.as_ref(), &debug_log_enabled, || {
+                        format!("peer driver init failed id={} addr={addr} err={err}", id.0)
+                    });
                     let mut stream = stream;
                     stream.abort_local().await;
                     let _ = shard_tx
@@ -4279,5 +4551,271 @@ async fn wait_until_opt(clock: &Arc<dyn Clock>, deadline_ms: Option<u64>) {
     match deadline_ms {
         Some(ms) => clock.sleep_until_ms(ms).await,
         None => std::future::pending::<()>().await,
+    }
+}
+
+#[cfg(test)]
+mod h4_tests {
+    use super::*;
+    use crate::WebSeedConfig;
+    use bt_bencode::BencodeValue;
+    use bt_disk::{BtDiskEngine, DiskConfig, SimStorageBackend, StorageBackend};
+    use bt_metainfo::parse_torrent;
+    use bt_net::{CompartmentPolicy, DnsPolicy, PrivacyPolicy, SimNetHarness, StrictTlsConfig};
+    use bt_sim::{SimClock, SimDisk, SimDiskConfig};
+    use bt_state::EphemeralStateStore;
+    use bt_wire::PeerHandshake;
+    use sha1::{Digest, Sha1};
+    use std::collections::{BTreeMap, VecDeque};
+    use std::net::{IpAddr, Ipv4Addr};
+
+    fn test_metainfo() -> bt_metainfo::TorrentMetainfo {
+        let piece_len = 16_384_usize;
+        let payload = vec![0xAB_u8; piece_len];
+        let digest = Sha1::digest(&payload);
+        let mut info = BTreeMap::new();
+        info.insert(b"length".to_vec(), BencodeValue::Int(piece_len as i64));
+        info.insert(b"name".to_vec(), BencodeValue::Bytes(b"h4.bin".to_vec()));
+        info.insert(
+            b"piece length".to_vec(),
+            BencodeValue::Int(piece_len as i64),
+        );
+        info.insert(b"pieces".to_vec(), BencodeValue::Bytes(digest.to_vec()));
+        let mut root = BTreeMap::new();
+        root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+        let raw = bt_bencode::encode_value(&BencodeValue::Dict(root));
+        parse_torrent(&raw).unwrap_or_else(|e| panic!("parse_torrent: {e}"))
+    }
+
+    #[tokio::test]
+    async fn full_peer_tx_rolls_back_queued_request_and_delivers_critical_cmds() {
+        let harness = SimNetHarness::new(0x4404);
+        harness.add_interface("eth0", vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))]);
+        let tls = StrictTlsConfig::with_custom_roots(std::iter::empty())
+            .unwrap_or_else(|e| panic!("tls init: {e}"));
+        let transport: Arc<dyn NetTransport> = Arc::new(harness.transport(
+            CompartmentPolicy::Clearnet {
+                dns_policy: DnsPolicy::InterfaceDnsOnly,
+            },
+            "eth0",
+            tls.clone(),
+        ));
+        let clock: Arc<dyn Clock> = Arc::new(SimClock::new());
+        let backend = Arc::new(SimStorageBackend::new(SimDisk::new(
+            SimDiskConfig::default(),
+            44,
+        )));
+        let disk: Arc<dyn SwarmDisk> = Arc::new(BtDiskEngine::with_backend(
+            DiskConfig::default(),
+            backend as Arc<dyn StorageBackend>,
+            Arc::clone(&clock),
+        ));
+        let state: Arc<dyn StateStore> = Arc::new(EphemeralStateStore::new_locked());
+        let (ev_tx, _) = broadcast::channel(16);
+        let (meta_tx, _) = mpsc::channel(16);
+        let (_epoch_tx, epoch_rx) = watch::channel(0_u64);
+        let env = ShardEnv {
+            shard_idx: 0,
+            local_peer_id: PeerId([4_u8; 20]),
+            default_config: SwarmInitConfig::default(),
+            outbound_transport: OutboundTransportPreference::Tcp,
+            clock: Arc::clone(&clock),
+            transport: Arc::clone(&transport),
+            utp_handle: None,
+            disk,
+            state,
+            tracker_client: None,
+            dht_cmd_tx: None,
+            dht_engine: None,
+            private_info_hashes: Arc::new(RwLock::new(HashSet::new())),
+            lsd_cmd_tx: None,
+            webseed_client: WebSeedClient::new(
+                transport,
+                tls,
+                PrivacyPolicy::default(),
+                WebSeedConfig::default(),
+            ),
+            event_tx: ev_tx,
+            metadata_notice_tx: meta_tx,
+            limiter: ConnectionLimiter::new(16, 8),
+            rate_limiter: SessionRateLimiter::new(clock),
+            blocklist: Arc::new(RwLock::new(IpBlocklist::new())),
+            debug_log: None,
+            debug_log_enabled: Arc::new(AtomicBool::new(false)),
+            change_seq: Arc::new(AtomicU64::new(0)),
+            parser_backend: Arc::new(crate::InProcessParser),
+            index: Arc::new(RwLock::new(crate::TorrentIndex::new())),
+            active_public_epoch: Arc::new(AtomicU64::new(0)),
+            active_public_epoch_rx: epoch_rx,
+            initial_public_tracker_key_secret: [0_u8; 32],
+            passive_external_ip: Arc::new(parking_lot::Mutex::new(
+                bt_net::PassiveExternalIpVoter::default(),
+            )),
+        };
+
+        let (cmd_tx, cmd_rx) = mpsc::channel(SHARD_CMD_CHANNEL_CAP);
+        let (inbound_tx, inbound_rx) = mpsc::channel(SHARD_PEER_INBOUND_CAP);
+        let mut shard = SwarmShard {
+            env,
+            torrents: HashMap::new(),
+            wake_heap: BTreeSet::new(),
+            wake_by_torrent: HashMap::new(),
+            dirty_resume: HashMap::new(),
+            next_resume_flush_ms: None,
+            in_flight_info_writes: HashMap::new(),
+            pending_disk_teardowns: HashMap::new(),
+            hash_request_semaphore: Arc::new(Semaphore::new(SHARD_MAX_INFLIGHT_HASH_REQUESTS)),
+            ut_metadata_semaphore: Arc::new(Semaphore::new(SHARD_MAX_INFLIGHT_UT_METADATA)),
+            ut_metadata_cache: Arc::new(parking_lot::Mutex::new(VecDeque::new())),
+            upload_read_semaphore: Arc::new(Semaphore::new(SHARD_MAX_INFLIGHT_UPLOAD_READS)),
+            cmd_tx,
+            cmd_rx,
+            inbound_tx,
+            inbound_rx,
+            state_op_chain: parking_lot::Mutex::new(StateOpChain::default()),
+            last_debug_telemetry_ms: HashMap::new(),
+            upload_deferred_torrents: HashSet::new(),
+            current_public_epoch: 0,
+            public_tracker_key_secret: [0_u8; 32],
+        };
+
+        let tid = TorrentId(440);
+        let meta = test_metainfo();
+        let ih = meta.info_hashes.primary_v1_or_truncated();
+        let (mut swarm, _) = TorrentSwarm::from_metainfo(
+            SwarmIdentity {
+                id: tid,
+                generation: 1,
+                local_peer_id: PeerId([4_u8; 20]),
+                save_path: "/sim/h4".to_owned(),
+            },
+            meta,
+            None,
+            Vec::new(),
+            SwarmInitConfig::default(),
+            &IpBlocklist::new(),
+            1_000,
+        )
+        .unwrap_or_else(|e| panic!("swarm init: {e}"));
+
+        let pk = PeerKey(1);
+        let (tx, mut rx) = mpsc::channel(1);
+        let _ = swarm.on_peer_connected(
+            pk,
+            SocketAddr::from(([198, 51, 100, 9], 51_413)),
+            PeerTransportKind::Tcp,
+            false,
+            tx,
+            1_010,
+        );
+        let effects = swarm.on_peer_events(
+            pk,
+            vec![
+                PeerWireEvent::HandshakeCompleted(PeerHandshake::new(ih, PeerId([5_u8; 20]))),
+                PeerWireEvent::Have(0),
+                PeerWireEvent::Unchoke,
+            ],
+            &clearnet_policy_for_test(),
+            &IpBlocklist::new(),
+            1_020,
+        );
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            SwarmEffect::SendPeerCmd(
+                _,
+                PeerTxCmd::QueueRequest {
+                    index: 0,
+                    begin: 0,
+                    ..
+                }
+            )
+        )));
+        assert_eq!(
+            swarm
+                .active_peers
+                .get(&pk)
+                .map_or(0, |p| p.in_flight_requests),
+            1
+        );
+
+        shard.torrents.insert(tid, swarm);
+
+        // Fill `peer.tx` (capacity = 1) so every `try_send` returns `Full`.
+        let peer_tx = shard
+            .torrents
+            .get(&tid)
+            .and_then(|s| s.active_peers.get(&pk))
+            .map(|p| p.tx.clone())
+            .unwrap_or_else(|| panic!("peer missing"));
+        peer_tx
+            .try_send(PeerTxCmd::SendAllowedFast)
+            .unwrap_or_else(|e| panic!("prefill failed: {e}"));
+
+        // 1) `QueueRequest` on full channel rolls back reservation in swarm + picker.
+        shard.execute_effects(
+            tid,
+            vec![SwarmEffect::SendPeerCmd(
+                pk,
+                PeerTxCmd::QueueRequest {
+                    index: 0,
+                    begin: 0,
+                    length: 16_384,
+                },
+            )],
+        );
+        let swarm_ref = shard.torrents.get(&tid).unwrap_or_else(|| panic!("swarm"));
+        assert_eq!(
+            swarm_ref
+                .active_peers
+                .get(&pk)
+                .map_or(99, |p| p.in_flight_requests),
+            0,
+            "dropped QueueRequest must roll back in_flight_requests"
+        );
+        assert_eq!(
+            swarm_ref.picker.as_ref().map_or(99, |p| p.partial_bytes()),
+            0,
+            "dropped QueueRequest must abort picker reservation"
+        );
+
+        // 2) `SetAmChoking` on full channel uses bounded critical delivery and still arrives.
+        shard.execute_effects(
+            tid,
+            vec![SwarmEffect::SendPeerCmd(pk, PeerTxCmd::SetAmChoking(false))],
+        );
+        assert!(matches!(rx.recv().await, Some(PeerTxCmd::SendAllowedFast)));
+        assert!(matches!(
+            rx.recv().await,
+            Some(PeerTxCmd::SetAmChoking(false))
+        ));
+
+        // 3) Saturating > MAX_CRITICAL_PEER_SENDS_IN_FLIGHT triggers peer Close.
+        peer_tx
+            .try_send(PeerTxCmd::SendAllowedFast)
+            .unwrap_or_else(|e| panic!("prefill2 failed: {e}"));
+        let mut flood = Vec::new();
+        for _ in 0..=MAX_CRITICAL_PEER_SENDS_IN_FLIGHT {
+            flood.push(SwarmEffect::SendPeerCmd(
+                pk,
+                PeerTxCmd::SetAmInterested(true),
+            ));
+        }
+        shard.execute_effects(tid, flood);
+        let mut saw_close = false;
+        while let Ok(Some(cmd)) =
+            tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await
+        {
+            if matches!(cmd, PeerTxCmd::Close) {
+                saw_close = true;
+                break;
+            }
+        }
+        assert!(saw_close, "stalled critical peer channel must emit Close");
+    }
+
+    fn clearnet_policy_for_test() -> CompartmentPolicy {
+        CompartmentPolicy::Clearnet {
+            dns_policy: DnsPolicy::InterfaceDnsOnly,
+        }
     }
 }

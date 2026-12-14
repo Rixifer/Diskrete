@@ -630,6 +630,19 @@ function makeInitialState() {
       candidate: null,
       downloaded: null,
     },
+    debugMode: {
+      enabled: false,
+      maxBytes: 16 * 1024 * 1024,
+      logDir: "C:/Users/Demo/AppData/Local/Diskrete/logs",
+      logPath: "C:/Users/Demo/AppData/Local/Diskrete/logs/diskrete-debug.log",
+      tickSeq: 0,
+      lines: [
+        `${Date.now() - 4000} [daemon] session started policy=vpn_interface bound=wg0`,
+        `${Date.now() - 3200} [core] tracker announce ok id=1 url=https://tracker.opentrackr.org/announce?passkey=[REDACTED] peers=58 interval=1800s`,
+        `${Date.now() - 2500} [core] peer unchoked id=1 peer_key=14 addr=198.51.100.24:51413 encrypted=true`,
+        `${Date.now() - 1200} [core] transfer tick id=1 state=downloading progress=412/1024 left=2491088896B dl=4200000B/s ul=635000B/s peers=14(unchoked=9 interested=12 choking=5 seeds=6 enc=13) table=58 inflight=48/256 partials=3(12582912B/67108864B) write_retry=0 hash_stalled=0 metadata=true`,
+      ],
+    },
   };
 }
 
@@ -1527,11 +1540,76 @@ export async function startDemoServer({
             alt_limits: state.schedule.alt_limits,
             active_minute_count: 2520,
           },
-          recent_log_lines: [
-            "INFO daemon: session healthy; compartment bound",
-            "INFO tracker: passkeys redacted in diagnostic output",
-          ],
+          debug_mode_enabled: state.debugMode.enabled,
+          recent_log_lines: state.debugMode.lines.slice(-200),
           redaction_notice: "Passkeys, tokens, and IP literals redacted.",
+        });
+      }
+
+      if (pathname === "/api/v1/diagnostics/logs" && method === "GET") {
+        const limitRaw = Number(reqUrl.searchParams.get("limit") || "200");
+        const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(500, limitRaw)) : 200;
+        if (state.debugMode.enabled) {
+          state.debugMode.tickSeq += 1;
+          const seq = state.debugMode.tickSeq;
+          const active = state.torrents.find((t) => !t.paused && !t.is_finished) ?? state.torrents[0];
+          if (active) {
+            const now = Date.now();
+            const piece = (active.num_have + seq) % Math.max(1, active.num_pieces);
+            state.debugMode.lines.push(
+              `${now} [core] piece verified id=${active.id} piece=${piece} have=${active.num_have}/${active.num_pieces} left=${active.left_bytes}B`,
+              `${now + 20} [core] transfer tick id=${active.id} state=downloading progress=${active.num_have}/${active.num_pieces} left=${active.left_bytes}B dl=${active.download_rate_bps ?? 0}B/s ul=${active.upload_rate_bps ?? 0}B/s peers=${active.connected_peers}(unchoked=${Math.max(0, active.connected_peers - 2)} interested=${active.connected_peers} choking=2 seeds=4 enc=${active.encrypted_peers ?? 0}) table=${active.known_peers} inflight=32/192 partials=2(8388608B/67108864B) write_retry=0 hash_stalled=0 metadata=${Boolean(active.metadata_known)}`,
+            );
+            if (state.debugMode.lines.length > 400) {
+              state.debugMode.lines.splice(0, state.debugMode.lines.length - 400);
+            }
+          }
+        }
+        const tail = state.debugMode.lines.slice(-limit);
+        return sendJson(res, 200, {
+          enabled: state.debugMode.enabled,
+          log_path: state.debugMode.logPath,
+          log_dir: state.debugMode.logDir,
+          file_size_bytes: Buffer.byteLength(state.debugMode.lines.join("\n"), "utf8"),
+          max_bytes: state.debugMode.maxBytes,
+          lines: tail,
+          redaction_notice:
+            "Passkeys, tokens, URL credentials, cookies, and user home directories are redacted before writing.",
+        });
+      }
+
+      if (pathname === "/api/v1/diagnostics/debug-mode" && method === "PUT") {
+        const body = await readJsonBody(req);
+        const nextEnabled = Boolean(body.enabled);
+        state.debugMode.enabled = nextEnabled;
+        state.debugMode.lines.push(
+          `${Date.now()} [daemon] ${nextEnabled ? "debug mode enabled" : "debug mode disabled"}`,
+        );
+        return sendJson(res, 200, {
+          enabled: state.debugMode.enabled,
+          log_path: state.debugMode.logPath,
+          log_dir: state.debugMode.logDir,
+          file_size_bytes: Buffer.byteLength(state.debugMode.lines.join("\n"), "utf8"),
+          max_bytes: state.debugMode.maxBytes,
+          lines: state.debugMode.lines.slice(-200),
+          redaction_notice:
+            "Passkeys, tokens, URL credentials, cookies, and user home directories are redacted before writing.",
+        });
+      }
+
+      if (pathname === "/api/v1/diagnostics/logs/clear" && method === "POST") {
+        state.debugMode.lines = state.debugMode.enabled
+          ? [`${Date.now()} [daemon] debug log cleared`]
+          : [];
+        return sendJson(res, 200, {
+          enabled: state.debugMode.enabled,
+          log_path: state.debugMode.logPath,
+          log_dir: state.debugMode.logDir,
+          file_size_bytes: Buffer.byteLength(state.debugMode.lines.join("\n"), "utf8"),
+          max_bytes: state.debugMode.maxBytes,
+          lines: state.debugMode.lines.slice(-200),
+          redaction_notice:
+            "Passkeys, tokens, URL credentials, cookies, and user home directories are redacted before writing.",
         });
       }
 

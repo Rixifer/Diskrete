@@ -73,10 +73,18 @@ fn bep44_immutable_and_mutable_ed25519_validation() {
         Err(DhtError::SignatureInvalid)
     );
 
-    // Non-monotonic sequence rejected.
-    let sig_stale = sign_bep44_mutable(&sk, &salt, 1, &val).unwrap_or([0; 64]);
+    // Identical (pk, salt, seq == prev_seq, v, sig) refreshes TTL cleanly per BEP 44.
+    let sig_refresh = sign_bep44_mutable(&sk, &salt, 1, &val).unwrap_or([0; 64]);
     assert_eq!(
-        store.put_mutable(pk, salt.clone(), 1, None, sig_stale, val.clone()),
+        store.put_mutable(pk, salt.clone(), 1, None, sig_refresh, val.clone()),
+        mut_key
+    );
+
+    // Differing payload at seq == prev_seq rejected.
+    let val_diff = bt_bencode::encode_value(&BencodeValue::from_utf8("different-same-seq"));
+    let sig_diff = sign_bep44_mutable(&sk, &salt, 1, &val_diff).unwrap_or([0; 64]);
+    assert_eq!(
+        store.put_mutable(pk, salt.clone(), 1, None, sig_diff, val_diff),
         Err(DhtError::InvalidPacket)
     );
 
@@ -87,7 +95,17 @@ fn bep44_immutable_and_mutable_ed25519_validation() {
         store.put_mutable(pk, salt.clone(), 2, Some(99), sig2, val2.clone()),
         Err(DhtError::InvalidPacket)
     );
-    assert!(store.put_mutable(pk, salt, 2, Some(1), sig2, val2).is_ok());
+    assert!(
+        store
+            .put_mutable(pk, salt.clone(), 2, Some(1), sig2, val2)
+            .is_ok()
+    );
+
+    // Strictly older sequence (seq < prev_seq) rejected.
+    assert_eq!(
+        store.put_mutable(pk, salt, 1, None, sig1, val),
+        Err(DhtError::InvalidPacket)
+    );
 
     // Capacity bound -> evicts oldest item (`imm_key`) and accepts the new item.
     let val3 = bt_bencode::encode_value(&BencodeValue::from_utf8("overflow"));

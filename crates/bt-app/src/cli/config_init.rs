@@ -256,17 +256,10 @@ pub(super) fn parse_init_subcmd(
 
 fn validate_init_secret_key(raw: &str) -> Result<String, AppError> {
     let key = raw.trim();
-    let valid = !key.is_empty()
-        && key.len() <= 128
-        && key
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
-    if !valid {
-        return Err(AppError::InvalidArgs(format!(
-            "invalid secret key '{raw}': expected 1..=128 ASCII [A-Za-z0-9._-]"
-        )));
-    }
-    let reserved = [
+    let reserved_exact = ["remote_password", "qbt_password"]
+        .iter()
+        .any(|r| key.eq_ignore_ascii_case(r));
+    let reserved_prefix = [
         "torrent_trackers:",
         "lan_tls_identity:",
         "vault_canary:",
@@ -277,9 +270,19 @@ fn validate_init_secret_key(raw: &str) -> Result<String, AppError> {
         key.get(..p.len())
             .is_some_and(|h| h.eq_ignore_ascii_case(p))
     });
-    if reserved {
+    if reserved_exact || reserved_prefix {
         return Err(AppError::InvalidArgs(format!(
-            "secret key '{key}' uses a reserved vault namespace prefix"
+            "secret key '{key}' uses a reserved vault namespace or credential key"
+        )));
+    }
+    let valid = !key.is_empty()
+        && key.len() <= 128
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+    if !valid {
+        return Err(AppError::InvalidArgs(format!(
+            "invalid secret key '{raw}': expected 1..=128 ASCII [A-Za-z0-9._-]"
         )));
     }
     Ok(key.to_owned())
@@ -334,16 +337,16 @@ pub async fn execute_init_cli(args: &InitCliArgs) -> Result<CliOutput, AppError>
     // Read all secret files before opening/mutating vault or config.
     let mut staged_secrets: Vec<(String, Zeroizing<String>)> = Vec::new();
     if let Some(ref p) = args.remote_password_file {
-        let s = Zeroizing::new(read_secret_file(p, "--remote-password-file")?);
+        let s = read_secret_file(p, "--remote-password-file")?;
         staged_secrets.push(("user:remote_password".to_owned(), s));
     }
     if let Some(ref p) = args.qbt_password_file {
-        let s = Zeroizing::new(read_secret_file(p, "--qbt-password-file")?);
+        let s = read_secret_file(p, "--qbt-password-file")?;
         staged_secrets.push(("user:qbt_password".to_owned(), s));
     }
     for (key, p) in &args.webhook_secrets {
         let clean_key = validate_init_secret_key(key)?;
-        let s = Zeroizing::new(read_secret_file(p, "--webhook-secret")?);
+        let s = read_secret_file(p, "--webhook-secret")?;
         staged_secrets.push((format!("user:{clean_key}"), s));
     }
 
@@ -393,4 +396,36 @@ pub async fn execute_init_cli(args: &InitCliArgs) -> Result<CliOutput, AppError>
         json: payload,
         human_text: human,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_init_secret_key;
+
+    #[test]
+    fn webhook_secret_key_rejects_reserved_prefixes_and_credential_keys() {
+        assert_eq!(
+            validate_init_secret_key("ntfy_token")
+                .unwrap_or_else(|e| panic!("valid webhook key rejected: {e}")),
+            "ntfy_token"
+        );
+        for bad in [
+            "remote_password",
+            "REMOTE_PASSWORD",
+            "qbt_password",
+            "Qbt_Password",
+            "user:remote_password",
+            "vault_canary:v1",
+            "torrent_trackers:1",
+            "lan_tls_identity:v1",
+        ] {
+            let Err(err) = validate_init_secret_key(bad) else {
+                panic!("reserved webhook secret key '{bad}' must be rejected");
+            };
+            assert!(
+                err.to_string().contains("reserved"),
+                "expected reserved-namespace message for '{bad}', got: {err}"
+            );
+        }
+    }
 }

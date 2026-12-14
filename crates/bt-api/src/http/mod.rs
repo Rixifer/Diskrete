@@ -1,6 +1,6 @@
 //! Shared HTTP/1.1 + RFC 6455 WebSocket + RFC 9110 Range router (`bt-api`).
 
-mod routes_automation;
+pub(crate) mod routes_automation;
 mod routes_clusters;
 mod routes_lifecycle;
 mod routes_system;
@@ -42,18 +42,19 @@ pub use routes_updates::UpdateService;
 pub use types::{
     AddTorrentRequest, AddTorrentResponse, AdminHooksUpdateRequest, AdminNetworkUpdateRequest,
     AdminNetworkUpdateResponse, CreatePairQrRequest, CreateTorrentRequest, CreateTorrentResponse,
-    DEFAULT_RELEASE_MANIFEST_URL, DEFAULT_UPDATE_CHECK_INTERVAL_HOURS, DiagnosticsBundle,
-    DiagnosticsScheduleSummary, FileEntryView, HTTP_BODY_READ_TIMEOUT, HTTP_HEADER_READ_TIMEOUT,
-    HTTP_KEEPALIVE_IDLE_TIMEOUT, ImportTorrentRequest, ImportTorrentResponse, LoginRequest,
-    MAX_HTTP_BODY_BYTES, MAX_HTTP_HEADER_BYTES, MAX_UNAUTH_BODY_BYTES,
-    MAX_UPDATE_CHECK_INTERVAL_HOURS, MIN_UPDATE_CHECK_INTERVAL_HOURS, MintTokenRequest,
-    OrphanScanRequest, OrphanSweepRequest, PairExchangeRequest, ParsedHttpRequestHead,
-    PrivacyHealthView, RoleSandboxStatus, STREAM_WRITE_TIMEOUT, SandboxDiagnosticsView,
-    ScheduleResponse, SelectFilesRequest, StatusResponse, TorrentFilesResponse,
-    TorrentOptionsRequest, TorrentTrackersResponse, TrackerDomainSummaryEntry, TrackerEntryView,
-    TrackerPoliciesPutRequest, TrackerPoliciesResponse, TrackerSummaryResponse, UpdateArtifactView,
-    UpdateCandidateView, UpdateConfig, UpdateConfigPatch, UpdateDownloadReport,
-    UpdateDownloadRequest, UpdateStatusSnapshot, WS_IDLE_TIMEOUT, WS_RESYNC_COOLDOWN_MS,
+    DEFAULT_RELEASE_MANIFEST_URL, DEFAULT_UPDATE_CHECK_INTERVAL_HOURS, DebugLogConfigPatch,
+    DebugLogStatusView, DiagnosticsBundle, DiagnosticsScheduleSummary, FileEntryView,
+    HTTP_BODY_READ_TIMEOUT, HTTP_HEADER_READ_TIMEOUT, HTTP_KEEPALIVE_IDLE_TIMEOUT,
+    ImportTorrentRequest, ImportTorrentResponse, LoginRequest, MAX_HTTP_BODY_BYTES,
+    MAX_HTTP_HEADER_BYTES, MAX_UNAUTH_BODY_BYTES, MAX_UPDATE_CHECK_INTERVAL_HOURS,
+    MIN_UPDATE_CHECK_INTERVAL_HOURS, MintTokenRequest, OrphanScanRequest, OrphanSweepRequest,
+    PairExchangeRequest, ParsedHttpRequestHead, PrivacyHealthView, RoleSandboxStatus,
+    STREAM_WRITE_TIMEOUT, SandboxDiagnosticsView, ScheduleResponse, SelectFilesRequest,
+    StatusResponse, TorrentFilesResponse, TorrentOptionsRequest, TorrentTrackersResponse,
+    TrackerDomainSummaryEntry, TrackerEntryView, TrackerPoliciesPutRequest,
+    TrackerPoliciesResponse, TrackerSummaryResponse, UpdateArtifactView, UpdateCandidateView,
+    UpdateConfig, UpdateConfigPatch, UpdateDownloadReport, UpdateDownloadRequest,
+    UpdateStatusSnapshot, WS_IDLE_TIMEOUT, WS_RESYNC_COOLDOWN_MS,
 };
 pub(crate) use types::{ConnectionAction, ParsedHttpRequest};
 pub use wire::parse_http_request_head;
@@ -89,6 +90,28 @@ impl Default for HttpTimeouts {
 /// Callback returning bounded, redacted recent log lines for diagnostics export.
 pub type DiagnosticsLogTailReader = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 
+/// Application-supplied runtime Debug Mode & log tail controller registered on [`ApiRuntime`].
+pub trait DebugLogService: Send + Sync {
+    /// Returns whether runtime Debug Mode is currently enabled.
+    fn is_enabled(&self) -> bool;
+
+    /// Returns current debug logging status plus up to `max_lines` trailing redacted lines.
+    fn status_and_tail(
+        &self,
+        max_lines: usize,
+    ) -> bt_sim::BoxFuture<'_, Result<DebugLogStatusView, ControlError>>;
+
+    /// Enables or disables runtime Debug Mode, persisting the choice across restarts when backed
+    /// by persistent state.
+    fn set_enabled(
+        &self,
+        enabled: bool,
+    ) -> bt_sim::BoxFuture<'_, Result<DebugLogStatusView, ControlError>>;
+
+    /// Clears the active and rotated debug log files and returns the updated status snapshot.
+    fn clear(&self) -> bt_sim::BoxFuture<'_, Result<DebugLogStatusView, ControlError>>;
+}
+
 /// Shared immutable/thread-safe runtime state injected into every connection handler.
 pub struct ApiRuntime {
     pub session: SessionHandle,
@@ -109,6 +132,7 @@ pub struct ApiRuntime {
     pub(super) approved_save_roots: parking_lot::RwLock<Vec<PathBuf>>,
     sandbox_diagnostics: parking_lot::RwLock<Option<SandboxDiagnosticsView>>,
     diagnostics_log_tail: parking_lot::RwLock<Option<DiagnosticsLogTailReader>>,
+    debug_log_service: parking_lot::RwLock<Option<Arc<dyn DebugLogService>>>,
     pub(super) webhook_dispatcher: parking_lot::RwLock<Option<Arc<WebhookDispatcher>>>,
     update_service: parking_lot::RwLock<Option<Arc<dyn UpdateService>>>,
     interface_cache_tx: watch::Sender<Option<Vec<bt_sys::OsInterfaceInfo>>>,
@@ -161,6 +185,7 @@ impl ApiRuntime {
             approved_save_roots: parking_lot::RwLock::new(approved_roots),
             sandbox_diagnostics: parking_lot::RwLock::new(None),
             diagnostics_log_tail: parking_lot::RwLock::new(None),
+            debug_log_service: parking_lot::RwLock::new(None),
             webhook_dispatcher: parking_lot::RwLock::new(None),
             update_service: parking_lot::RwLock::new(None),
             interface_cache_tx,
@@ -311,6 +336,17 @@ impl ApiRuntime {
     /// Registers a bounded redacted debug log tail callback surfaced by `GET /api/v1/diagnostics`.
     pub fn set_diagnostics_log_tail(&self, reader: Option<DiagnosticsLogTailReader>) {
         *self.diagnostics_log_tail.write() = reader;
+    }
+
+    /// Registers or replaces the runtime [`DebugLogService`] handling `/api/v1/diagnostics/*`.
+    pub fn set_debug_log_service(&self, service: Arc<dyn DebugLogService>) {
+        *self.debug_log_service.write() = Some(service);
+    }
+
+    /// Returns the registered [`DebugLogService`], if configured.
+    #[must_use]
+    pub fn debug_log_service(&self) -> Option<Arc<dyn DebugLogService>> {
+        self.debug_log_service.read().clone()
     }
 
     /// Reads recent redacted diagnostic log lines when a log reader is attached.
@@ -635,6 +671,11 @@ async fn handle_http_request<S: StreamIo>(
         .await;
     }
 
+    let is_health = head.method == "GET" && path == "/api/v1/health";
+    let is_pair = path == "/pair";
+    let is_login = head.method == "POST" && path == "/api/v1/auth/login";
+    let is_public_bootstrap = is_health || is_pair || is_login;
+
     let is_ws_upgrade = head
         .headers
         .get("upgrade")
@@ -644,11 +685,18 @@ async fn handle_http_request<S: StreamIo>(
     let session_cookie =
         wire::extract_session_cookie(head.headers.get("cookie").map(String::as_str));
 
-    let auth_ctx_res = if bearer.is_some() || session_cookie.is_some() {
+    let auth_ctx_res = if bearer.is_some() || (!is_public_bootstrap && session_cookie.is_some()) {
         if !origin.is_local_ipc() {
             runtime.auth.check_failed_secret_rate_limit(effective_ip)?;
         }
-        match runtime.auth.authenticate_secret(bearer, session_cookie) {
+        match runtime.auth.authenticate_secret(
+            bearer,
+            if is_public_bootstrap {
+                None
+            } else {
+                session_cookie
+            },
+        ) {
             Ok(mut ctx) => {
                 ctx.is_local_ipc = origin.is_local_ipc();
                 Ok(ctx)
@@ -672,7 +720,7 @@ async fn handle_http_request<S: StreamIo>(
     };
 
     let via_cookie = auth_ctx_res.as_ref().is_ok_and(|c| c.via_cookie)
-        || (session_cookie.is_some() && bearer.is_none());
+        || (!is_public_bootstrap && session_cookie.is_some() && bearer.is_none());
 
     runtime.security.validate_csrf_and_origin(
         &head.method,
@@ -683,10 +731,6 @@ async fn handle_http_request<S: StreamIo>(
         is_ws_upgrade,
     )?;
 
-    let is_health = head.method == "GET" && path == "/api/v1/health";
-    let is_pair = path == "/pair";
-    let is_login = head.method == "POST" && path == "/api/v1/auth/login";
-    let is_public_bootstrap = is_health || is_pair || is_login;
     let content_len = head.content_length.unwrap_or(0);
 
     // Enforce bounded body cap BEFORE reading body bytes on unauthenticated/public routes.
@@ -776,16 +820,17 @@ async fn handle_qbt_http_request<S: StreamIo>(
     origin: PeerOrigin,
     runtime: &Arc<ApiRuntime>,
 ) -> Result<ConnectionAction, ControlError> {
+    let is_qbt_login = head.method == "POST" && path == "/api/v2/auth/login";
     let bearer = wire::extract_bearer_token(head.headers.get("authorization").map(String::as_str));
     let qbt_sid = wire::extract_qbt_sid_cookie(head.headers.get("cookie").map(String::as_str));
 
-    let auth_ctx_res = if bearer.is_some() || qbt_sid.is_some() {
+    let auth_ctx_res = if bearer.is_some() || (!is_qbt_login && qbt_sid.is_some()) {
         if !origin.is_local_ipc() {
             runtime.auth.check_failed_secret_rate_limit(effective_ip)?;
         }
         match runtime
             .auth
-            .authenticate_qbt_secret(bearer, qbt_sid)
+            .authenticate_qbt_secret(bearer, if is_qbt_login { None } else { qbt_sid })
             .and_then(|mut ctx| {
                 ctx.is_local_ipc = origin.is_local_ipc();
                 let scope_ok = if ctx.via_cookie {
@@ -825,7 +870,6 @@ async fn handle_qbt_http_request<S: StreamIo>(
         origin.is_local_ipc(),
     )?;
 
-    let is_qbt_login = head.method == "POST" && path == "/api/v2/auth/login";
     let content_len = head.content_length.unwrap_or(0);
     if (auth_ctx_res.is_err() || is_qbt_login) && content_len > MAX_UNAUTH_BODY_BYTES {
         return Err(ControlError::PayloadTooLarge);

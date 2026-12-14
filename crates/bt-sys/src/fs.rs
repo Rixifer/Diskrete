@@ -2149,50 +2149,7 @@ pub fn open_owner_only_file_0600(
 
     #[cfg(windows)]
     {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        use windows_sys::Win32::Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-            GetFileInformationByHandle,
-        };
-
-        if write {
-            match create_owner_only_file_0600(path) {
-                Ok(f) => return Ok(f),
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(err) => return Err(err),
-            }
-        }
-        // Deliberately no `.truncate(..)`: validate the existing file before truncating it.
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(write)
-            .custom_flags(WIN_FLAG_OPEN_REPARSE_POINT)
-            .open(path)?;
-
-        // SAFETY: `BY_HANDLE_FILE_INFORMATION` is a plain C struct; zero-init is valid before win32 call.
-        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { core::mem::zeroed() };
-        // SAFETY: `file.as_raw_handle()` is an owned open handle and `info` is valid stack storage.
-        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) } == 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        if (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "opened handle is a reparse point or directory",
-            ));
-        }
-        if info.nNumberOfLinks > 1 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "refusing hardlinked secret/state file (nNumberOfLinks > 1)",
-            ));
-        }
-        restrict_owner_only_file_0600(path)?;
-        if truncate {
-            file.set_len(0)?;
-        }
-        Ok(file)
+        open_owner_only_file_0600_win(path, write, truncate, || {})
     }
 
     #[cfg(not(any(unix, windows)))]
@@ -2204,6 +2161,36 @@ pub fn open_owner_only_file_0600(
         }
         opts.open(path)
     }
+}
+
+#[cfg(windows)]
+fn open_owner_only_file_0600_win(
+    path: &Path,
+    write: bool,
+    truncate: bool,
+    before_restrict: impl FnOnce(),
+) -> std::io::Result<File> {
+    if write {
+        match create_owner_only_file_0600(path) {
+            Ok(f) => return Ok(f),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    }
+    // Deliberately no `.truncate(..)`: open with `WRITE_DAC` (+ `WRITE_OWNER` when permitted)
+    // and validate + restrict the already-open `HANDLE` before truncating so a racing rename or
+    // symlink swap cannot redirect ACL enforcement or truncation.
+    let (file, can_write_owner) = win_owner_acl::open_owner_only_existing_file_win(path, write)?;
+    before_restrict();
+    // SAFETY: `file.as_raw_handle()` is an owned open handle with `FILE_READ_ATTRIBUTES` and
+    // `WRITE_DAC` (plus `WRITE_OWNER` when `can_write_owner` is `true`).
+    unsafe {
+        win_owner_acl::restrict_owner_only_handle_0600(file.as_raw_handle(), can_write_owner)?;
+    }
+    if truncate {
+        file.set_len(0)?;
+    }
+    Ok(file)
 }
 
 /// Verifies that `path` is owned by the current user and grants zero group/other (Unix) or
@@ -2473,45 +2460,63 @@ mod win_owner_acl {
         Ok(file)
     }
 
-    pub(super) fn apply_owner_only_dacl_to_path(path: &Path, is_dir: bool) -> io::Result<()> {
+    pub(super) fn open_owner_only_existing_file_win(
+        path: &Path,
+        write: bool,
+    ) -> io::Result<(File, bool)> {
+        let base_access = if write {
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE
+        } else {
+            FILE_GENERIC_READ
+        };
+        match win_open_raw_handle(
+            path,
+            base_access | READ_CONTROL | WRITE_DAC | WRITE_OWNER | FILE_READ_ATTRIBUTES,
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            core::ptr::null(),
+        ) {
+            Ok(f) => Ok((f, true)),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                let f = win_open_raw_handle(
+                    path,
+                    base_access | READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES,
+                    OPEN_EXISTING,
+                    FILE_FLAG_OPEN_REPARSE_POINT,
+                    core::ptr::null(),
+                )?;
+                Ok((f, false))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Validates an already-open Win32 file/directory `HANDLE` (rejecting reparse points,
+    /// file/directory type mismatches, and hardlinked regular files with `nNumberOfLinks > 1`)
+    /// and applies a protected owner-only NTFS DACL directly on `handle` via `SetSecurityInfo`.
+    ///
+    /// # Safety
+    /// `handle` must be a valid open Win32 handle with `FILE_READ_ATTRIBUTES` and `WRITE_DAC`
+    /// (plus `WRITE_OWNER` when `can_write_owner` is `true`).
+    unsafe fn apply_owner_only_dacl_to_handle(
+        handle: HANDLE,
+        is_dir: bool,
+        can_write_owner: bool,
+    ) -> io::Result<()> {
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+
         let user_buf = current_user_sid_buf()?;
         // SAFETY: `user_buf` holds an initialized `TOKEN_USER`.
         let user_sid: PSID = unsafe { (*user_buf.as_ptr().cast::<TOKEN_USER>()).User.Sid };
         let mut acl_buf = build_owner_acl(user_sid, is_dir)?;
         let acl_ptr = acl_buf.as_mut_ptr().cast::<ACL>();
 
-        let flags = if is_dir {
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
-        } else {
-            FILE_FLAG_OPEN_REPARSE_POINT
-        };
-        let (handle_file, can_write_owner) = match win_open_raw_handle(
-            path,
-            READ_CONTROL | WRITE_DAC | WRITE_OWNER | FILE_READ_ATTRIBUTES,
-            OPEN_EXISTING,
-            flags,
-            core::ptr::null(),
-        ) {
-            Ok(f) => (f, true),
-            Err(_) => (
-                win_open_raw_handle(
-                    path,
-                    READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES,
-                    OPEN_EXISTING,
-                    flags,
-                    core::ptr::null(),
-                )?,
-                false,
-            ),
-        };
-        use std::os::windows::io::AsRawHandle as _;
-        use windows_sys::Win32::Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
-        };
         // SAFETY: `BY_HANDLE_FILE_INFORMATION` is a plain Win32 C struct initialized by `GetFileInformationByHandle`.
         let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { core::mem::zeroed() };
-        // SAFETY: `handle_file.as_raw_handle()` is live and `info` is stack storage.
-        if unsafe { GetFileInformationByHandle(handle_file.as_raw_handle(), &raw mut info) } == 0 {
+        // SAFETY: `handle` is live and `info` is stack storage.
+        if unsafe { GetFileInformationByHandle(handle, &raw mut info) } == 0 {
             return Err(io::Error::last_os_error());
         }
         if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
@@ -2534,11 +2539,11 @@ mod win_owner_acl {
             ));
         }
 
-        // SAFETY: `handle_file.as_raw_handle()` is valid and `acl_ptr` / `user_sid` are initialized.
+        // SAFETY: `handle` is valid and `acl_ptr` / `user_sid` are initialized.
         let rc = unsafe {
             if can_write_owner {
                 SetSecurityInfo(
-                    handle_file.as_raw_handle(),
+                    handle,
                     SE_FILE_OBJECT,
                     OWNER_SECURITY_INFORMATION
                         | DACL_SECURITY_INFORMATION
@@ -2550,7 +2555,7 @@ mod win_owner_acl {
                 )
             } else {
                 SetSecurityInfo(
-                    handle_file.as_raw_handle(),
+                    handle,
                     SE_FILE_OBJECT,
                     DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
                     core::ptr::null_mut(),
@@ -2564,6 +2569,53 @@ mod win_owner_acl {
             return Err(io::Error::from_raw_os_error(i32::try_from(rc).unwrap_or(5)));
         }
         Ok(())
+    }
+
+    /// Handle-pinned equivalent of `restrict_owner_only_file_0600` for an already-open file `HANDLE`.
+    ///
+    /// # Safety
+    /// `handle` must be a valid open Win32 file handle with `FILE_READ_ATTRIBUTES` and `WRITE_DAC`
+    /// (plus `WRITE_OWNER` when `can_write_owner` is `true`).
+    pub(super) unsafe fn restrict_owner_only_handle_0600(
+        handle: HANDLE,
+        can_write_owner: bool,
+    ) -> io::Result<()> {
+        // SAFETY: Caller upholds handle validity and required access rights.
+        unsafe { apply_owner_only_dacl_to_handle(handle, false, can_write_owner) }
+    }
+
+    pub(super) fn apply_owner_only_dacl_to_path(path: &Path, is_dir: bool) -> io::Result<()> {
+        let flags = if is_dir {
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
+        } else {
+            FILE_FLAG_OPEN_REPARSE_POINT
+        };
+        let (handle_file, can_write_owner) = match win_open_raw_handle(
+            path,
+            READ_CONTROL | WRITE_DAC | WRITE_OWNER | FILE_READ_ATTRIBUTES,
+            OPEN_EXISTING,
+            flags,
+            core::ptr::null(),
+        ) {
+            Ok(f) => (f, true),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => (
+                win_open_raw_handle(
+                    path,
+                    READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES,
+                    OPEN_EXISTING,
+                    flags,
+                    core::ptr::null(),
+                )?,
+                false,
+            ),
+            Err(err) => return Err(err),
+        };
+        use std::os::windows::io::AsRawHandle as _;
+        // SAFETY: `handle_file` was opened with `FILE_READ_ATTRIBUTES` and `WRITE_DAC`
+        // (and `WRITE_OWNER` when `can_write_owner` is `true`).
+        unsafe {
+            apply_owner_only_dacl_to_handle(handle_file.as_raw_handle(), is_dir, can_write_owner)
+        }
     }
 
     pub(super) fn verify_owner_only_dacl_on_path(path: &Path, is_dir: bool) -> io::Result<()> {
@@ -4427,6 +4479,56 @@ mod tests {
             std::fs::read(&victim).ok().as_deref(),
             Some(EXTERNAL),
             "refused truncating open destroyed the external file"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Regression test (M14): Windows `open_owner_only_file_0600` must enforce the protected
+    /// owner-only DACL directly on the validated open `HANDLE` via `SetSecurityInfo` rather than
+    /// re-opening `path` after validation (eliminating the path-swap TOCTOU window).
+    #[cfg(all(not(miri), windows))]
+    #[test]
+    fn os_windows_owner_only_open_applies_acl_on_pinned_handle_without_path_toctou() {
+        let base = confined_scratch_dir("owner-only-pin");
+        std::fs::create_dir_all(&base).unwrap_or_else(|e| panic!("mkdir base: {e}"));
+
+        // 1. Existing file with permissive inherited ACL gets restricted and truncated via open_owner_only_file_0600.
+        let state_path = base.join("state.bin");
+        std::fs::write(&state_path, b"old-secret-payload")
+            .unwrap_or_else(|e| panic!("write state: {e}"));
+        let opened = open_owner_only_file_0600(&state_path, true, true)
+            .unwrap_or_else(|e| panic!("open_owner_only_file_0600 failed: {e}"));
+        assert_eq!(opened.metadata().map(|m| m.len()).ok(), Some(0));
+        drop(opened);
+        verify_owner_only_path_acl(&state_path)
+            .unwrap_or_else(|e| panic!("state_path must have owner-only DACL: {e}"));
+
+        // 2. Simulate a racing rename + decoy swap between open and ACL enforcement:
+        //    restrict_owner_only_handle_0600 must restrict the original open handle (now at `moved_path`)
+        //    and never touch the decoy file swapped into `race_path`.
+        let race_path = base.join("race.bin");
+        let moved_path = base.join("moved.bin");
+        std::fs::write(&race_path, b"real-secret").unwrap_or_else(|e| panic!("write race: {e}"));
+
+        let swap_after_open = || {
+            std::fs::rename(&race_path, &moved_path)
+                .unwrap_or_else(|e| panic!("rename race_path -> moved_path: {e}"));
+            std::fs::write(&race_path, b"decoy-intact")
+                .unwrap_or_else(|e| panic!("write decoy race_path: {e}"));
+        };
+
+        let pinned = open_owner_only_file_0600_win(&race_path, true, true, swap_after_open)
+            .unwrap_or_else(|e| panic!("handle-pinned open failed after path swap: {e}"));
+        assert_eq!(pinned.metadata().map(|m| m.len()).ok(), Some(0));
+        drop(pinned);
+
+        verify_owner_only_path_acl(&moved_path)
+            .unwrap_or_else(|e| panic!("original moved handle must have owner-only DACL: {e}"));
+        assert_eq!(
+            std::fs::read(&race_path).ok().as_deref(),
+            Some(b"decoy-intact".as_slice()),
+            "decoy file placed at old path must never be truncated or modified"
         );
 
         let _ = std::fs::remove_dir_all(&base);

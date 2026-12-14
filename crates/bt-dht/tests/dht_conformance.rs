@@ -11,11 +11,15 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use bt_bencode::{BencodeValue, DecodeLimits, DecodeMode, decode, encode_value};
+use bt_dht::bep44::DEFAULT_BEP44_TTL_MS;
 use bt_dht::{
-    DhtAction, DhtConfig, DhtEngine, DhtError, DhtNodeId, ExternalIpVoter, InsertOutcome, KrpcBody,
-    KrpcQuery, KrpcWant, StandardDhtEngine, build_bep42_node_id_with_r, decode_krpc_packet,
-    encode_krpc_query, encode_krpc_response, generate_bep42_node_id, sign_bep44_mutable,
-    verify_bep42_node_id,
+    AnnounceTargetSpec, Bep44Store, DhtAction, DhtConfig, DhtEngine, DhtError, DhtNodeId,
+    ExternalIpVoter, InsertOutcome, KrpcBody, KrpcQuery, KrpcResponse, KrpcWant,
+    MAX_CONSECUTIVE_FAILS, NodeStatus, PerIpDosBlocker, RoutingTable, StandardDhtEngine,
+    StoredBep44Item, bep44_immutable_target, bep44_mutable_target, build_bep42_node_id_with_r,
+    decode_krpc_packet, encode_krpc_error, encode_krpc_query, encode_krpc_response,
+    generate_bep42_node_id, sign_bep44_mutable, validate_bep44_value, verify_bep42_node_id,
+    verify_bep44_mutable, xor_distance,
 };
 use bt_metainfo::InfoHashV1;
 use bt_net::{AddressFamilyPolicy, CompartmentPolicy, DnsPolicy, ProxyKind, ProxyUdpMode};
@@ -969,4 +973,713 @@ fn bep5_get_peers_with_announce_emits_announce_peer_for_public_and_blocks_privat
         ),
         Err(DhtError::DisabledByPrivateFlag)
     );
+}
+
+#[test]
+fn h16_get_peers_krpc_error_and_bep42_rejection_decrement_inflight_and_flush_announce() {
+    // Part A: GetPeers lookup receiving KRPC Error decrements in_flight to 0 and flushes announce_peer.
+    let clock = SimClock::new();
+    let ih = InfoHashV1([0x71_u8; 20]);
+    let node_a_id = DhtNodeId([0x11_u8; 20]);
+    let node_a_addr = SocketAddr::new(make_public_ip(10, 1), 6881);
+    let node_b_id = DhtNodeId([0x22_u8; 20]);
+    let node_b_addr = SocketAddr::new(make_public_ip(11, 1), 6881);
+
+    let mut eng = StandardDhtEngine::with_seed(
+        DhtConfig {
+            enforce_bep42: false,
+            strict_bep42_responses: false,
+            dos_blocker_enabled: false,
+            upload_rate_limit_bytes_per_sec: None,
+            ..DhtConfig::default()
+        },
+        7101,
+        None,
+        clock.now_ms(),
+    );
+    assert!(
+        eng.insert_node(node_a_id, node_a_addr, clock.now_ms())
+            .is_ok()
+    );
+    assert!(
+        eng.insert_node(node_b_id, node_b_addr, clock.now_ms())
+            .is_ok()
+    );
+
+    let query_actions = eng
+        .get_peers_with_announce(
+            ih,
+            false,
+            Some(AnnounceTargetSpec {
+                port: 51_413,
+                implied_port: false,
+                is_seed: true,
+            }),
+            clock.now_ms(),
+        )
+        .unwrap_or_else(|e| panic!("get_peers_with_announce: {e}"));
+
+    let mut tid_a = None;
+    let mut tid_b = None;
+    for act in &query_actions {
+        if let DhtAction::SendPacket { to, payload } = act {
+            let dec = decode_krpc_packet(payload).unwrap_or_else(|e| panic!("decode query: {e}"));
+            if *to == node_a_addr {
+                tid_a = Some(dec.tid);
+            } else if *to == node_b_addr {
+                tid_b = Some(dec.tid);
+            }
+        }
+    }
+    let tid_a = tid_a.unwrap_or_else(|| panic!("expected query to node_a"));
+    let tid_b = tid_b.unwrap_or_else(|| panic!("expected query to node_b"));
+    assert_eq!(eng.active_query_count(), 2);
+
+    // node_a replies with a write token while node_b is still in flight -> no announce_peer yet.
+    let resp_a = encode_krpc_response(
+        &tid_a,
+        &KrpcResponse {
+            token: Some(b"tok-a".to_vec()),
+            ..KrpcResponse::with_sender(node_a_id)
+        },
+        None,
+        false,
+        None,
+    );
+    clock.advance_ms(10);
+    let after_a = eng
+        .on_packet(node_a_addr, &resp_a, clock.now_ms())
+        .unwrap_or_else(|e| panic!("on_packet node_a: {e}"));
+    assert!(after_a.is_empty());
+    assert_eq!(eng.stats().announce_peer_out, 0);
+
+    // node_b replies with a KRPC Error -> in_flight drops to 0 and announce_peer is flushed to node_a.
+    let err_b = encode_krpc_error(&tid_b, 202, "server error", None);
+    clock.advance_ms(10);
+    let after_b = eng
+        .on_packet(node_b_addr, &err_b, clock.now_ms())
+        .unwrap_or_else(|e| panic!("on_packet node_b error: {e}"));
+    assert_eq!(eng.stats().announce_peer_out, 1);
+    assert!(after_b.iter().any(|act| {
+        matches!(
+            act,
+            DhtAction::SendPacket { to, payload }
+                if *to == node_a_addr
+                    && matches!(
+                        decode_krpc_packet(payload).map(|m| m.body),
+                        Ok(KrpcBody::Query(KrpcQuery::AnnouncePeer { info_hash, port: 51_413, .. }))
+                            if info_hash == ih
+                    )
+        )
+    }));
+
+    // Part B: GetPeers lookup receiving strict_bep42_responses rejection decrements in_flight to 0 and flushes announce_peer.
+    let mut rng = SimRng::from_seed(0x4242_0016);
+    let bep_a_addr = SocketAddr::new(make_public_ip(20, 2), 6881);
+    let bep_b_addr = SocketAddr::new(make_public_ip(21, 2), 6881);
+    let bep_a_id = generate_bep42_node_id(bep_a_addr.ip(), &mut rng);
+    let bep_b_id = generate_bep42_node_id(bep_b_addr.ip(), &mut rng);
+
+    let mut strict_eng = StandardDhtEngine::with_seed(
+        DhtConfig {
+            enforce_bep42: true,
+            strict_bep42_responses: true,
+            dos_blocker_enabled: false,
+            upload_rate_limit_bytes_per_sec: None,
+            ..DhtConfig::default()
+        },
+        7102,
+        None,
+        clock.now_ms(),
+    );
+    assert!(
+        strict_eng
+            .insert_node(bep_a_id, bep_a_addr, clock.now_ms())
+            .is_ok()
+    );
+    assert!(
+        strict_eng
+            .insert_node(bep_b_id, bep_b_addr, clock.now_ms())
+            .is_ok()
+    );
+
+    let strict_queries = strict_eng
+        .get_peers_with_announce(
+            ih,
+            false,
+            Some(AnnounceTargetSpec {
+                port: 51_413,
+                implied_port: false,
+                is_seed: false,
+            }),
+            clock.now_ms(),
+        )
+        .unwrap_or_else(|e| panic!("strict get_peers_with_announce: {e}"));
+
+    let mut strict_tid_a = None;
+    let mut strict_tid_b = None;
+    for act in &strict_queries {
+        if let DhtAction::SendPacket { to, payload } = act {
+            let dec = decode_krpc_packet(payload).unwrap_or_else(|e| panic!("decode query: {e}"));
+            if *to == bep_a_addr {
+                strict_tid_a = Some(dec.tid);
+            } else if *to == bep_b_addr {
+                strict_tid_b = Some(dec.tid);
+            }
+        }
+    }
+    let strict_tid_a = strict_tid_a.unwrap_or_else(|| panic!("expected strict query to bep_a"));
+    let strict_tid_b = strict_tid_b.unwrap_or_else(|| panic!("expected strict query to bep_b"));
+
+    let strict_resp_a = encode_krpc_response(
+        &strict_tid_a,
+        &KrpcResponse {
+            token: Some(b"strict-tok".to_vec()),
+            ..KrpcResponse::with_sender(bep_a_id)
+        },
+        None,
+        false,
+        None,
+    );
+    clock.advance_ms(10);
+    let strict_after_a = strict_eng
+        .on_packet(bep_a_addr, &strict_resp_a, clock.now_ms())
+        .unwrap_or_else(|e| panic!("strict on_packet bep_a: {e}"));
+    assert!(strict_after_a.is_empty());
+    assert_eq!(strict_eng.stats().announce_peer_out, 0);
+
+    // Forge bep_b's sender_id so strict_bep42_responses rejects it.
+    let mut forged_b_id = bep_b_id;
+    forged_b_id.0[0] ^= 0x80;
+    let strict_resp_b = encode_krpc_response(
+        &strict_tid_b,
+        &KrpcResponse::with_sender(forged_b_id),
+        None,
+        false,
+        None,
+    );
+    clock.advance_ms(10);
+    let strict_after_b = strict_eng
+        .on_packet(bep_b_addr, &strict_resp_b, clock.now_ms())
+        .unwrap_or_else(|e| panic!("strict on_packet bep_b rejection: {e}"));
+    assert_eq!(strict_eng.stats().bep42_rejections, 1);
+    assert_eq!(strict_eng.stats().announce_peer_out, 1);
+    assert!(strict_after_b.iter().any(|act| {
+        matches!(
+            act,
+            DhtAction::SendPacket { to, payload }
+                if *to == bep_a_addr
+                    && matches!(
+                        decode_krpc_packet(payload).map(|m| m.body),
+                        Ok(KrpcBody::Query(KrpcQuery::AnnouncePeer { info_hash, .. }))
+                            if info_hash == ih
+                    )
+        )
+    }));
+}
+
+#[test]
+fn h16_prune_oldest_pending_query_evicts_earliest_deadline_and_decrements_inflight() {
+    let clock = SimClock::new();
+    clock.advance_to_ms(1_000);
+    let ih = InfoHashV1([0x82_u8; 20]);
+    let node_a_id = DhtNodeId([0x31_u8; 20]);
+    let node_a_addr = SocketAddr::new(make_public_ip(30, 1), 6881);
+    let node_b_id = DhtNodeId([0x32_u8; 20]);
+    let node_b_addr = SocketAddr::new(make_public_ip(31, 1), 6881);
+
+    let mut eng = StandardDhtEngine::with_seed(
+        DhtConfig {
+            enforce_bep42: false,
+            strict_bep42_responses: false,
+            dos_blocker_enabled: false,
+            upload_rate_limit_bytes_per_sec: None,
+            query_timeout_ms: 10_000,
+            ..DhtConfig::default()
+        },
+        8201,
+        None,
+        clock.now_ms(),
+    );
+    assert!(
+        eng.insert_node(node_a_id, node_a_addr, clock.now_ms())
+            .is_ok()
+    );
+    assert!(
+        eng.insert_node(node_b_id, node_b_addr, clock.now_ms())
+            .is_ok()
+    );
+
+    // Start lookup at t = 1_000 ms (deadline_ms = 11_000 ms).
+    let query_actions = eng
+        .get_peers_with_announce(
+            ih,
+            false,
+            Some(AnnounceTargetSpec {
+                port: 51_413,
+                implied_port: false,
+                is_seed: true,
+            }),
+            clock.now_ms(),
+        )
+        .unwrap_or_else(|e| panic!("get_peers_with_announce: {e}"));
+
+    let mut tid_a = None;
+    let mut tid_b = None;
+    for act in &query_actions {
+        if let DhtAction::SendPacket { to, payload } = act {
+            let dec = decode_krpc_packet(payload).unwrap_or_else(|e| panic!("decode query: {e}"));
+            if *to == node_a_addr {
+                tid_a = Some(dec.tid);
+            } else if *to == node_b_addr {
+                tid_b = Some(dec.tid);
+            }
+        }
+    }
+    let tid_a = tid_a.unwrap_or_else(|| panic!("expected query to node_a"));
+    let tid_b = tid_b.unwrap_or_else(|| panic!("expected query to node_b"));
+
+    // node_a replies with token; node_b remains pending with earliest deadline_ms = 11_000 ms.
+    let resp_a = encode_krpc_response(
+        &tid_a,
+        &KrpcResponse {
+            token: Some(b"prune-tok".to_vec()),
+            ..KrpcResponse::with_sender(node_a_id)
+        },
+        None,
+        false,
+        None,
+    );
+    clock.advance_ms(5);
+    let after_a = eng
+        .on_packet(node_a_addr, &resp_a, clock.now_ms())
+        .unwrap_or_else(|e| panic!("on_packet node_a: {e}"));
+    assert!(after_a.is_empty());
+    assert_eq!(eng.active_query_count(), 1);
+    assert_eq!(eng.stats().announce_peer_out, 0);
+
+    // Fill the remaining 1,023 pending query slots at t = 2_000 ms (deadline_ms = 12_000 ms).
+    clock.advance_to_ms(2_000);
+    for idx in 0_u32..1_023 {
+        let oct3 = u8::try_from((idx / 250).saturating_add(40)).unwrap_or(40);
+        let oct4 = u8::try_from((idx % 250).saturating_add(1)).unwrap_or(1);
+        let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(94, oct3, 1, oct4)), 6881);
+        let target = [u8::try_from(idx & 0xFF).unwrap_or(0); 20];
+        let _ = eng
+            .send_find_node(peer, target, clock.now_ms())
+            .unwrap_or_else(|e| panic!("send_find_node {idx}: {e}"));
+    }
+    assert_eq!(eng.active_query_count(), 1_024);
+
+    // Triggering one more outbound query at t = 3_000 ms forces prune_oldest_pending_query,
+    // which must evict node_b (earliest deadline_ms = 11_000), decrement in_flight to 0,
+    // and flush announce_peer to node_a!
+    clock.advance_to_ms(3_000);
+    let overflow_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(94, 99, 1, 1)), 6881);
+    let overflow_acts = eng
+        .send_find_node(overflow_peer, [0xEE_u8; 20], clock.now_ms())
+        .unwrap_or_else(|e| panic!("overflow send_find_node: {e}"));
+
+    assert!(eng.active_query_count() <= 1_024);
+    assert_eq!(eng.stats().announce_peer_out, 1);
+    assert!(overflow_acts.iter().any(|act| {
+        matches!(
+            act,
+            DhtAction::SendPacket { to, payload }
+                if *to == node_a_addr
+                    && matches!(
+                        decode_krpc_packet(payload).map(|m| m.body),
+                        Ok(KrpcBody::Query(KrpcQuery::AnnouncePeer { info_hash, .. }))
+                            if info_hash == ih
+                    )
+        )
+    }));
+
+    // Verify node_b's query was indeed the evicted entry.
+    let late_b = encode_krpc_response(
+        &tid_b,
+        &KrpcResponse::with_sender(node_b_id),
+        None,
+        false,
+        None,
+    );
+    let late_acts = eng
+        .on_packet(node_b_addr, &late_b, clock.now_ms())
+        .unwrap_or_else(|e| panic!("late node_b response: {e}"));
+    assert!(late_acts.is_empty());
+    assert_eq!(eng.stats().unsolicited_responses_dropped, 1);
+}
+
+#[test]
+fn h17_non_canonical_bep44_v_round_trips_verbatim_preserving_sha1_and_ed25519() {
+    // Valid non-canonical bencode dict (`"z"` before `"a"`). Canonical re-encoding would reorder
+    // this to `d1:a1:11:z1:9e`, breaking both SHA-1 immutable target and Ed25519 signature.
+    let non_canonical_v = b"d1:z1:91:a1:1e";
+    assert_eq!(validate_bep44_value(non_canonical_v), Ok(()));
+    let expected_imm_target = bep44_immutable_target(non_canonical_v);
+
+    let sk = SigningKey::from_bytes(&[0x77_u8; 32]);
+    let pk = sk.verifying_key().to_bytes();
+    let salt = b"h17-salt";
+    let seq = 42_i64;
+    let sig = sign_bep44_mutable(&sk, salt, seq, non_canonical_v)
+        .unwrap_or_else(|e| panic!("sign_bep44_mutable: {e}"));
+    assert_eq!(
+        verify_bep44_mutable(&pk, salt, seq, non_canonical_v, &sig),
+        Ok(())
+    );
+
+    // 1. Direct encode_krpc_query -> decode_krpc_packet preserves raw_v byte-for-byte.
+    let sender_id = DhtNodeId([0x42_u8; 20]);
+    let put_wire = encode_krpc_query(
+        b"q1",
+        &KrpcQuery::PutItem {
+            sender_id,
+            token: b"tok".to_vec(),
+            raw_v: non_canonical_v.to_vec(),
+            public_key: Some(pk),
+            salt: salt.to_vec(),
+            seq: Some(seq),
+            cas: None,
+            signature: Some(sig),
+        },
+        false,
+        None,
+    );
+    let decoded_put =
+        decode_krpc_packet(&put_wire).unwrap_or_else(|e| panic!("decode_krpc_packet put: {e}"));
+    let KrpcBody::Query(KrpcQuery::PutItem {
+        raw_v: decoded_put_v,
+        ..
+    }) = decoded_put.body
+    else {
+        panic!("expected PutItem query");
+    };
+    assert_eq!(decoded_put_v.as_slice(), non_canonical_v);
+    assert_eq!(bep44_immutable_target(&decoded_put_v), expected_imm_target);
+    assert_eq!(
+        verify_bep44_mutable(&pk, salt, seq, &decoded_put_v, &sig),
+        Ok(())
+    );
+
+    // 2. Direct encode_krpc_response -> decode_krpc_packet preserves raw_v byte-for-byte.
+    let resp_wire = encode_krpc_response(
+        b"r1",
+        &KrpcResponse {
+            raw_v: Some(non_canonical_v.to_vec()),
+            public_key: Some(pk),
+            seq: Some(seq),
+            signature: Some(sig),
+            ..KrpcResponse::with_sender(sender_id)
+        },
+        None,
+        false,
+        None,
+    );
+    let decoded_resp =
+        decode_krpc_packet(&resp_wire).unwrap_or_else(|e| panic!("decode_krpc_packet resp: {e}"));
+    let KrpcBody::Response(resp_body) = decoded_resp.body else {
+        panic!("expected KRPC Response");
+    };
+    assert_eq!(resp_body.raw_v.as_deref(), Some(non_canonical_v.as_slice()));
+    let resp_raw_v = resp_body.raw_v.unwrap_or_default();
+    assert_eq!(bep44_immutable_target(&resp_raw_v), expected_imm_target);
+    assert_eq!(
+        verify_bep44_mutable(&pk, salt, seq, &resp_raw_v, &sig),
+        Ok(())
+    );
+
+    // 3. End-to-end engine put/get round-trip for both immutable and mutable non-canonical "v".
+    let clock = SimClock::new();
+    let mut eng = StandardDhtEngine::with_seed(
+        DhtConfig {
+            enforce_bep42: false,
+            dos_blocker_enabled: false,
+            upload_rate_limit_bytes_per_sec: None,
+            ..DhtConfig::default()
+        },
+        9001,
+        None,
+        clock.now_ms(),
+    );
+    let peer = SocketAddr::new(make_public_ip(60, 3), 6881);
+    let token = eng.issue_token_for_ip(peer.ip());
+
+    // Immutable put + get.
+    let imm_put = encode_krpc_query(
+        b"ip",
+        &KrpcQuery::PutItem {
+            sender_id,
+            token: token.clone(),
+            raw_v: non_canonical_v.to_vec(),
+            public_key: None,
+            salt: Vec::new(),
+            seq: None,
+            cas: None,
+            signature: None,
+        },
+        false,
+        None,
+    );
+    assert!(eng.on_packet(peer, &imm_put, clock.now_ms()).is_ok());
+    let imm_get = encode_krpc_query(
+        b"ig",
+        &KrpcQuery::GetItem {
+            sender_id,
+            target: expected_imm_target,
+            seq: None,
+        },
+        false,
+        None,
+    );
+    let imm_acts = eng
+        .on_packet(peer, &imm_get, clock.now_ms())
+        .unwrap_or_else(|e| panic!("immutable get: {e}"));
+    let Some(DhtAction::SendPacket {
+        payload: imm_payload,
+        ..
+    }) = imm_acts.first()
+    else {
+        panic!("expected immutable get response");
+    };
+    let imm_dec = decode_krpc_packet(imm_payload).unwrap_or_else(|e| panic!("decode imm get: {e}"));
+    assert!(matches!(
+        imm_dec.body,
+        KrpcBody::Response(ref r)
+            if r.raw_v.as_deref() == Some(non_canonical_v.as_slice())
+                && bep44_immutable_target(r.raw_v.as_deref().unwrap_or(&[])) == expected_imm_target
+    ));
+
+    // Mutable put + get.
+    let mut_put = encode_krpc_query(
+        b"mp",
+        &KrpcQuery::PutItem {
+            sender_id,
+            token,
+            raw_v: non_canonical_v.to_vec(),
+            public_key: Some(pk),
+            salt: salt.to_vec(),
+            seq: Some(seq),
+            cas: None,
+            signature: Some(sig),
+        },
+        false,
+        None,
+    );
+    assert!(eng.on_packet(peer, &mut_put, clock.now_ms()).is_ok());
+    let mut_target = bep44_mutable_target(&pk, salt);
+    let mut_get = encode_krpc_query(
+        b"mg",
+        &KrpcQuery::GetItem {
+            sender_id,
+            target: mut_target,
+            seq: None,
+        },
+        false,
+        None,
+    );
+    let mut_acts = eng
+        .on_packet(peer, &mut_get, clock.now_ms())
+        .unwrap_or_else(|e| panic!("mutable get: {e}"));
+    let Some(DhtAction::SendPacket {
+        payload: mut_payload,
+        ..
+    }) = mut_acts.first()
+    else {
+        panic!("expected mutable get response");
+    };
+    let mut_dec = decode_krpc_packet(mut_payload).unwrap_or_else(|e| panic!("decode mut get: {e}"));
+    let KrpcBody::Response(mut_resp) = mut_dec.body else {
+        panic!("expected mutable get response body");
+    };
+    assert_eq!(mut_resp.raw_v.as_deref(), Some(non_canonical_v.as_slice()));
+    let returned_v = mut_resp.raw_v.unwrap_or_default();
+    let returned_sig = mut_resp.signature.unwrap_or([0; 64]);
+    assert_eq!(
+        verify_bep44_mutable(&pk, salt, seq, &returned_v, &returned_sig),
+        Ok(())
+    );
+}
+
+#[test]
+fn m25_bep44_expired_eviction_local_put_clock_and_same_seq_ttl_refresh() {
+    // 1. Expired mutable entry is evicted before checking existing target between ticks,
+    //    and seq == prev_seq refreshes TTL iff payload/salt/key/sig match identically.
+    let mut store = Bep44Store::with_ttl_ms(8, 1_000);
+    let sk = SigningKey::from_bytes(&[0x41_u8; 32]);
+    let pk = sk.verifying_key().to_bytes();
+    let salt = b"m25-salt".to_vec();
+    let v1 = encode_value(&BencodeValue::from_utf8("v1"));
+    let v2 = encode_value(&BencodeValue::from_utf8("v2"));
+    let sig_s5_v1 = sign_bep44_mutable(&sk, &salt, 5, &v1)
+        .unwrap_or_else(|e| panic!("sign_bep44_mutable: {e}"));
+    let sig_s5_v2 = sign_bep44_mutable(&sk, &salt, 5, &v2)
+        .unwrap_or_else(|e| panic!("sign_bep44_mutable: {e}"));
+    let sig_s1_v2 = sign_bep44_mutable(&sk, &salt, 1, &v2)
+        .unwrap_or_else(|e| panic!("sign_bep44_mutable: {e}"));
+
+    let target = store
+        .put_mutable_at(pk, salt.clone(), 5, None, sig_s5_v1, v1.clone(), 100)
+        .unwrap_or_else(|e| panic!("initial put_mutable_at: {e}"));
+
+    // Identical seq == 5 refreshes updated_ms to 900.
+    assert_eq!(
+        store.put_mutable_at(pk, salt.clone(), 5, None, sig_s5_v1, v1.clone(), 900),
+        Ok(target)
+    );
+    // Differing payload at same seq == 5 is rejected while still live.
+    assert_eq!(
+        store.put_mutable_at(pk, salt.clone(), 5, None, sig_s5_v2, v2.clone(), 950),
+        Err(DhtError::InvalidPacket)
+    );
+
+    // Advance past 1_000 ms TTL from the refreshed timestamp (900 + 1_000 = 1_900) WITHOUT calling evict_expired.
+    // The identical refresh at t=900 kept it alive at t=1_500, and at t=1_900 the expired entry is replaced cleanly
+    // even with a lower seq (seq = 1).
+    let _ = store.evict_expired(1_500);
+    assert!(store.get(&target).is_some());
+    assert_eq!(
+        store.put_mutable_at(pk, salt.clone(), 1, None, sig_s1_v2, v2.clone(), 1_900),
+        Ok(target)
+    );
+    assert!(matches!(
+        store.get(&target),
+        Some(StoredBep44Item::Mutable { seq: 1, raw_v, .. }) if raw_v == &v2
+    ));
+
+    // 2. Local puts on StandardDhtEngine before the first on_tick use engine now_ms (not 0)
+    //    so they are NOT immediately evicted on the first tick!
+    let start_ms: u64 = 50_000_000;
+    let mut eng = StandardDhtEngine::with_seed(
+        DhtConfig {
+            enforce_bep42: false,
+            ..DhtConfig::default()
+        },
+        2501,
+        None,
+        start_ms,
+    );
+    let imm_key = eng
+        .store_local_immutable(v1)
+        .unwrap_or_else(|e| panic!("store_local_immutable: {e}"));
+    let mut_key = eng
+        .store_local_mutable(
+            pk,
+            salt,
+            5,
+            None,
+            sig_s5_v1,
+            encode_value(&BencodeValue::from_utf8("v1")),
+        )
+        .unwrap_or_else(|e| panic!("store_local_mutable: {e}"));
+
+    // First tick 1 second later must retain both local items (well within DEFAULT_BEP44_TTL_MS).
+    let _ = eng.on_tick(start_ms.saturating_add(1_000));
+    assert!(eng.get_local_item(&imm_key).is_some());
+    assert!(eng.get_local_item(&mut_key).is_some());
+
+    // After DEFAULT_BEP44_TTL_MS has elapsed from `start_ms`, tick evicts both.
+    let _ = eng.on_tick(start_ms.saturating_add(DEFAULT_BEP44_TTL_MS));
+    assert!(eng.get_local_item(&imm_key).is_none());
+    assert!(eng.get_local_item(&mut_key).is_none());
+}
+
+#[test]
+fn m25_dos_blocker_preserves_active_bans_under_spoofed_ip_flood() {
+    let mut blocker = PerIpDosBlocker::new(5_000, 3, 60_000, 32);
+    let attacker_a = make_public_ip(1, 10);
+    let attacker_b = make_public_ip(2, 20);
+
+    // Ban both attackers at t = 1_000 ms.
+    for _ in 0..3 {
+        assert!(blocker.check_and_record(attacker_a, 1_000));
+        assert!(blocker.check_and_record(attacker_b, 1_000));
+    }
+    assert!(!blocker.check_and_record(attacker_a, 1_000));
+    assert!(!blocker.check_and_record(attacker_b, 1_000));
+    assert!(blocker.is_banned(attacker_a, 1_000));
+    assert!(blocker.is_banned(attacker_b, 1_000));
+
+    // Flood with 500 distinct spoofed source IPs (>> max_entries = 32) within the same window.
+    for idx in 0_u16..500 {
+        let oct2 = u8::try_from((idx / 200).saturating_add(10)).unwrap_or(10);
+        let oct3 = u8::try_from((idx % 200).saturating_add(1)).unwrap_or(1);
+        let spoof = IpAddr::V4(Ipv4Addr::new(95, oct2, oct3, 7));
+        assert!(blocker.check_and_record(spoof, 1_500));
+        assert!(blocker.tracked_len() <= 32);
+    }
+
+    // Active bans MUST survive the spoofed-IP flood intact!
+    assert!(blocker.is_banned(attacker_a, 2_000));
+    assert!(blocker.is_banned(attacker_b, 2_000));
+    assert!(!blocker.check_and_record(attacker_a, 2_000));
+    assert!(!blocker.check_and_record(attacker_b, 2_000));
+}
+
+#[test]
+fn m25_routing_closest_nodes_matches_bruteforce_xor_order() {
+    let mut rng = SimRng::from_seed(0x25_00_00_25);
+    let mut local_raw = [0_u8; 20];
+    rng.fill_bytes(&mut local_raw);
+    let local_id = DhtNodeId(local_raw);
+    let mut rt = RoutingTable::new(local_id, false, false);
+
+    // Populate contacts across many buckets (both IPv4 and IPv6), and mark a subset Bad.
+    let mut bad_candidates = Vec::new();
+    for i in 0_u32..320 {
+        let mut id_raw = [0_u8; 20];
+        rng.fill_bytes(&mut id_raw);
+        let id = DhtNodeId(id_raw);
+        let addr = if i % 4 == 0 {
+            let seg = u16::try_from(i.saturating_add(1)).unwrap_or(1);
+            SocketAddr::new(
+                IpAddr::V6(Ipv6Addr::new(0x2606, 0x2800, seg, 1, 0, 0, 0, 1)),
+                6881,
+            )
+        } else {
+            let oct2 = u8::try_from((i / 200).saturating_add(1)).unwrap_or(1);
+            let oct3 = u8::try_from((i % 200).saturating_add(1)).unwrap_or(1);
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(96, oct2, oct3, 1)), 6881)
+        };
+        if let Ok(InsertOutcome::Inserted) = rt.insert_contact(id, addr, 1_000, true)
+            && i % 7 == 0
+        {
+            bad_candidates.push((id, addr));
+        }
+    }
+    for (id, addr) in bad_candidates {
+        for fail in 0..MAX_CONSECUTIVE_FAILS {
+            rt.mark_query_failed(id, addr, 2_000_u64.saturating_add(u64::from(fail)));
+        }
+    }
+
+    let all = rt.all_nodes();
+    assert!(all.len() > 32);
+
+    // Compare closest_nodes against brute-force sort over all_nodes across 20 random targets & family masks.
+    for t_idx in 0_u8..20 {
+        let mut target = [0_u8; 20];
+        rng.fill_bytes(&mut target);
+        for (want_v4, want_v6) in [(true, true), (true, false), (false, true)] {
+            for k in [1_usize, 8, 16, 32] {
+                let got = rt.closest_nodes(&target, k, want_v4, want_v6);
+                let mut expected: Vec<_> = all
+                    .iter()
+                    .copied()
+                    .filter(|c| {
+                        c.status != NodeStatus::Bad
+                            && ((c.addr.is_ipv6() && want_v6) || (c.addr.is_ipv4() && want_v4))
+                    })
+                    .map(|c| (c, xor_distance(&c.id.0, &target)))
+                    .collect();
+                expected.sort_by_key(|a| a.1);
+                let expected_contacts: Vec<_> =
+                    expected.into_iter().take(k).map(|(c, _)| c).collect();
+                assert_eq!(
+                    got, expected_contacts,
+                    "mismatch for target #{t_idx}, want_v4={want_v4}, want_v6={want_v6}, k={k}"
+                );
+            }
+        }
+    }
 }

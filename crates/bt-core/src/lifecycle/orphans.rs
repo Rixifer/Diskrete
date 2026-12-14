@@ -65,6 +65,7 @@ pub(crate) fn ownership_record_from_swarm(swarm: &TorrentSwarm) -> TorrentFileOw
 pub struct FileOwnershipIndex {
     entries: BTreeMap<String, Vec<OwnedFileOwner>>,
     internal_files: BTreeSet<String>,
+    root_case_modes: Vec<(PathBuf, bool)>,
 }
 
 impl FileOwnershipIndex {
@@ -80,14 +81,19 @@ impl FileOwnershipIndex {
             }
             for base_raw in roots {
                 let base = resolve_canonical_or_lexical(Path::new(base_raw));
+                let case_insensitive = idx.cached_case_insensitive_for_root(&base);
                 let part = base.join(format!(".bt_{:016x}.parts", rec.torrent_id.0));
-                idx.internal_files.insert(canonical_path_key(&part));
+                idx.internal_files
+                    .insert(canonical_path_key_with_case(&part, case_insensitive));
                 for rel in &rec.rel_paths {
                     let Ok(segs) = validate_relative_path(rel) else {
                         continue;
                     };
                     let full = segs.into_iter().fold(base.clone(), |p, s| p.join(s));
-                    let owners = idx.entries.entry(canonical_path_key(&full)).or_default();
+                    let owners = idx
+                        .entries
+                        .entry(canonical_path_key_with_case(&full, case_insensitive))
+                        .or_default();
                     if !owners
                         .iter()
                         .any(|o| o.torrent_id == rec.torrent_id && o.rel_path == *rel)
@@ -106,19 +112,46 @@ impl FileOwnershipIndex {
         idx
     }
 
+    fn cached_case_insensitive_for_root(&mut self, base: &Path) -> bool {
+        if let Some(&(_, ci)) = self.root_case_modes.iter().find(|(r, _)| r == base) {
+            return ci;
+        }
+        let ci = is_root_case_insensitive(base);
+        self.root_case_modes.push((base.to_path_buf(), ci));
+        ci
+    }
+
+    fn case_insensitive_for_path(&self, canonical_or_lexical: &Path) -> bool {
+        if cfg!(windows) {
+            return true;
+        }
+        if let Some((_, ci)) = self
+            .root_case_modes
+            .iter()
+            .filter(|(root, _)| is_path_within_root(canonical_or_lexical, root))
+            .max_by_key(|(root, _)| root.components().count())
+        {
+            return *ci;
+        }
+        is_root_case_insensitive(canonical_or_lexical)
+    }
+
     #[must_use]
     pub fn is_owned(&self, path: &Path) -> bool {
         self.is_owned_canonical(&resolve_canonical_or_lexical(path))
     }
 
     pub(crate) fn is_owned_canonical(&self, canonical_or_lexical: &Path) -> bool {
-        let key = canonical_path_key(canonical_or_lexical);
+        let ci = self.case_insensitive_for_path(canonical_or_lexical);
+        let key = canonical_path_key_with_case(canonical_or_lexical, ci);
         self.entries.contains_key(&key) || self.internal_files.contains(&key)
     }
 
     #[must_use]
     pub fn owners_of(&self, path: &Path) -> &[OwnedFileOwner] {
-        let key = canonical_path_key(&resolve_canonical_or_lexical(path));
+        let resolved = resolve_canonical_or_lexical(path);
+        let ci = self.case_insensitive_for_path(&resolved);
+        let key = canonical_path_key_with_case(&resolved, ci);
         self.entries.get(&key).map_or(&[], Vec::as_slice)
     }
 
@@ -362,6 +395,7 @@ fn scan_orphans_with_roots(
     let mut refused_symlinks = Vec::new();
 
     for (canon_root, root_disp) in roots {
+        let root_ci = is_root_case_insensitive(&canon_root);
         root_map.insert(root_disp.clone(), canon_root.clone());
         let mut stack: Vec<(PathBuf, Vec<String>, usize)> =
             vec![(canon_root.clone(), Vec::new(), 0)];
@@ -429,7 +463,7 @@ fn scan_orphans_with_roots(
                     }
                     // `dir_path` is already canonical and `child_path` is verified non-symlink.
                     if ownership.is_owned_canonical(&child_path)
-                        || !seen_keys.insert(canonical_path_key(&child_path))
+                        || !seen_keys.insert(canonical_path_key_with_case(&child_path, root_ci))
                     {
                         continue;
                     }
@@ -550,14 +584,94 @@ fn normalize_lexical_path(path: &Path) -> PathBuf {
     out
 }
 
-fn canonical_path_key(path: &Path) -> String {
+fn is_root_case_insensitive(path: &Path) -> bool {
     #[cfg(windows)]
     {
+        let _ = path;
+        true
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        let mut cur_opt = Some(path);
+        while let Some(cur) = cur_opt {
+            if let (Some(parent), Some(name)) = (cur.parent(), cur.file_name())
+                && let Some(name_str) = name.to_str()
+                && let Some(flipped) = toggle_first_ascii_alpha(name_str)
+                && let Ok(m1) = std::fs::symlink_metadata(cur)
+            {
+                let probe = parent.join(flipped);
+                return match std::fs::symlink_metadata(&probe) {
+                    Ok(m2) => m1.dev() == m2.dev() && m1.ino() == m2.ino(),
+                    Err(_) => false,
+                };
+            }
+            cur_opt = cur.parent().filter(|p| !p.as_os_str().is_empty());
+        }
+        false
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn toggle_first_ascii_alpha(name: &str) -> Option<String> {
+    let idx = name.bytes().position(|b| b.is_ascii_alphabetic())?;
+    let mut bytes = name.as_bytes().to_vec();
+    let b = bytes.get_mut(idx)?;
+    *b = if b.is_ascii_lowercase() {
+        b.to_ascii_uppercase()
+    } else {
+        b.to_ascii_lowercase()
+    };
+    String::from_utf8(bytes).ok()
+}
+
+fn canonical_path_key(path: &Path) -> String {
+    canonical_path_key_with_case(path, is_root_case_insensitive(path))
+}
+
+fn canonical_path_key_with_case(path: &Path, case_insensitive: bool) -> String {
+    #[cfg(windows)]
+    {
+        let _ = case_insensitive;
         bt_sys::fs::normalize_win_dos_path(&path.to_string_lossy())
     }
     #[cfg(not(windows))]
     {
-        normalize_lexical_path(path).to_string_lossy().into_owned()
+        let norm = normalize_lexical_path(path);
+        if let Some(utf8) = norm.as_os_str().to_str() {
+            if case_insensitive {
+                format!("u:{}", utf8.to_lowercase())
+            } else {
+                format!("u:{utf8}")
+            }
+        } else {
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                let raw = norm.as_os_str().as_bytes();
+                if case_insensitive {
+                    let folded: Vec<u8> = raw.iter().map(u8::to_ascii_lowercase).collect();
+                    format!("b:{}", hex_lower(&folded))
+                } else {
+                    format!("b:{}", hex_lower(raw))
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let s = norm.to_string_lossy();
+                if case_insensitive {
+                    format!("u:{}", s.to_lowercase())
+                } else {
+                    format!("u:{s}")
+                }
+            }
+        }
     }
 }
 
@@ -617,4 +731,43 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         return false;
     }
     a.iter().zip(b.iter()).fold(0_u8, |d, (x, y)| d | (x ^ y)) == 0
+}
+
+#[cfg(test)]
+mod m9_tests {
+    use super::*;
+
+    #[test]
+    fn canonical_path_key_case_folds_when_case_insensitive() {
+        let a = Path::new("/tmp/root/Movie.2026.MKV");
+        let b = Path::new("/tmp/root/movie.2026.mkv");
+        assert_eq!(
+            canonical_path_key_with_case(a, true),
+            canonical_path_key_with_case(b, true)
+        );
+        #[cfg(not(windows))]
+        assert_ne!(
+            canonical_path_key_with_case(a, false),
+            canonical_path_key_with_case(b, false)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_non_utf8_paths_have_lossless_distinct_keys() {
+        use std::os::unix::ffi::OsStrExt;
+        let base = Path::new("/tmp/non_utf8_root");
+        let p1 = base.join(OsStr::from_bytes(b"file_\xff.bin"));
+        let p2 = base.join(OsStr::from_bytes(b"file_\xfe.bin"));
+        let k1 = canonical_path_key_with_case(&p1, false);
+        let k2 = canonical_path_key_with_case(&p2, false);
+        assert_ne!(
+            k1, k2,
+            "distinct non-UTF-8 bytes must not collide via U+FFFD"
+        );
+        assert_ne!(
+            canonical_path_key_with_case(&p1, true),
+            canonical_path_key_with_case(&p2, true)
+        );
+    }
 }

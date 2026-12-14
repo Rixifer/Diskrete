@@ -118,8 +118,13 @@ impl PrecomputedHashes {
         block_idx: usize,
         combined_epoch: u64,
         blocks_in_piece: usize,
+        needs_v2: bool,
     ) -> u64 {
         self.v1_pieces.remove(&piece);
+        if !needs_v2 {
+            self.v2_blocks.remove(&piece);
+            return 0;
+        }
         let entry = self
             .v2_blocks
             .entry(piece)
@@ -390,6 +395,7 @@ impl BtDiskEngine {
             .ok_or(DiskError::TorrentNotRegistered(torrent))?;
         let _fence = entry.fence.write().await;
         entry.torrent_epoch.fetch_add(1, Ordering::AcqRel);
+        entry.precomputed.lock().reset_all();
         let _ = self.inner.state.cache.discard_torrent(torrent);
         self.inner.state.backend.close_torrent_fds(torrent);
         self.inner.state.torrents.write().remove(&torrent);
@@ -433,17 +439,21 @@ impl BtDiskEngine {
         self.allocate_mut_block().await.map(Arc::new)
     }
 
+    /// Allocates a zero-initialized mutable `PooledBlock` from the write slab pool synchronously
+    /// without waiting, returning `None` if backpressure is active or the slab pool is exhausted.
+    #[must_use]
+    pub fn try_allocate_mut_block(&self) -> Option<PooledBlock> {
+        let st = &self.inner.state;
+        if st.shutdown.load(Ordering::Acquire) || st.cache.backpressure().has_back_pressure() {
+            return None;
+        }
+        st.write_slabs.try_alloc_zeroed()
+    }
+
     /// Allocates a `PooledBlock` from the write slab pool synchronously without waiting.
     #[must_use]
     pub fn try_allocate_write_block(&self) -> Option<Arc<PooledBlock>> {
-        if self.inner.state.cache.backpressure().has_back_pressure() {
-            return None;
-        }
-        self.inner
-            .state
-            .write_slabs
-            .try_alloc_zeroed()
-            .map(Arc::new)
+        self.try_allocate_mut_block().map(Arc::new)
     }
 
     /// Updates a file's priority (`0` = deselected / `.parts`, `>0` = wanted).
@@ -592,12 +602,20 @@ impl BtDiskEngine {
     pub async fn flush_torrent(&self, torrent: TorrentId) -> Result<(), DiskError> {
         let entry = self.get_torrent(torrent)?;
         let _fence = entry.fence.read().await;
+        self.flush_torrent_fenced(&entry, torrent).await
+    }
+
+    async fn flush_torrent_fenced(
+        &self,
+        entry: &Arc<TorrentEntry>,
+        torrent: TorrentId,
+    ) -> Result<(), DiskError> {
         loop {
             let (tasks, inflight_notify) =
                 self.inner.state.cache.collect_torrent_flush_batch(torrent);
             if !tasks.is_empty() {
                 let state = Arc::clone(&self.inner.state);
-                let entry_cl = Arc::clone(&entry);
+                let entry_cl = Arc::clone(entry);
                 self.dispatch_io(move |scratch| {
                     let mut batch = FlushTaskBatchGuard::new(&state.cache, tasks);
                     while let Some(guard) = batch.pop_next() {
@@ -910,6 +928,10 @@ impl DiskEngine for BtDiskEngine {
             let block_idx = block.offset.checked_div(block_u32).unwrap_or(0);
             let block_usize = usize::try_from(block_idx).map_err(|_| DiskError::InvalidOffset)?;
 
+            let needs_v1 = matches!(hash_mode, TorrentHashMode::V1 | TorrentHashMode::Hybrid);
+            let needs_v2 = matches!(hash_mode, TorrentHashMode::V2 | TorrentHashMode::Hybrid);
+            let needs_v2_blocks = needs_v2 && geom.v2_data_len > 0;
+
             let (combined_epoch, block_gen) = {
                 let mut pre = entry.precomputed.lock();
                 let combined_epoch = entry.combined_epoch(pre.epoch_for(block.piece));
@@ -918,6 +940,7 @@ impl DiskEngine for BtDiskEngine {
                     block_usize,
                     combined_epoch,
                     usize::try_from(geom.blocks_in_piece).unwrap_or(0),
+                    needs_v2_blocks,
                 );
                 (combined_epoch, block_gen)
             };
@@ -925,8 +948,8 @@ impl DiskEngine for BtDiskEngine {
             let spec = PieceCacheSpec {
                 epoch: combined_epoch,
                 blocks_in_piece: geom.blocks_in_piece,
-                needs_v1: matches!(hash_mode, TorrentHashMode::V1 | TorrentHashMode::Hybrid),
-                needs_v2: matches!(hash_mode, TorrentHashMode::V2 | TorrentHashMode::Hybrid),
+                needs_v1,
+                needs_v2,
                 v2_data_len: geom.v2_data_len,
             };
 
@@ -1103,22 +1126,16 @@ impl DiskEngine for BtDiskEngine {
             let _active_guard = MoveCounterGuard(&self.inner.state.active_moves);
 
             let _fence = entry.fence.write().await;
+            // Drain all dirty and in-flight flushing pieces BEFORE dispatching `move_torrent_files`
+            // on the I/O pool (awaiting `inflight_notify` outside `io_worker_loop` so `io_threads == 1`
+            // cannot deadlock).
+            self.flush_torrent_fenced(&entry, torrent).await?;
+
             let state = Arc::clone(&self.inner.state);
             let entry_cl = Arc::clone(&entry);
             let new_root_cl = new_root.clone();
 
-            self.dispatch_io(move |scratch| {
-                // Flush all dirty blocks for this torrent to old location before moving.
-                let tasks = state.cache.collect_torrent_flush_tasks(torrent);
-                let mut batch = FlushTaskBatchGuard::new(&state.cache, tasks);
-                while let Some(guard) = batch.pop_next() {
-                    let Some(task) = guard.task() else {
-                        continue;
-                    };
-                    let res = flush_task_to_backend(&state, &entry_cl, task, scratch);
-                    guard.finish(res.clone());
-                    res?;
-                }
+            self.dispatch_io(move |_scratch| {
                 let layout_snapshot = Arc::clone(&*entry_cl.layout.read());
                 state.backend.move_torrent_files(
                     &layout_snapshot,
@@ -2005,6 +2022,11 @@ fn verify_piece_sync(
     }
 
     state.cache.mark_verified_and_evict_clean(key);
+    {
+        let mut pre = entry.precomputed.lock();
+        pre.v1_pieces.remove(&piece);
+        pre.v2_blocks.remove(&piece);
+    }
     request_background_flush(state, state.cache.backpressure().low_watermark_blocks());
 
     if needs_v2 {
@@ -2332,5 +2354,193 @@ mod tests {
         assert!(!Arc::ptr_eq(&snap_before, &snap_after));
         assert_eq!(snap_before.files.first().map(|f| f.priority), Some(1));
         assert_eq!(snap_after.files.first().map(|f| f.priority), Some(0));
+    }
+
+    #[test]
+    fn try_allocate_mut_block_returns_none_when_exhausted_without_blocking() {
+        let dir = test_temp_dir("try_alloc_mut");
+        let cfg = DiskConfig {
+            cache_size_bytes: 2 * BLOCK_SIZE,
+            max_freelist_bytes: 2 * BLOCK_SIZE,
+            io_threads: 1,
+            hash_threads: 1,
+            probe_io_uring: false,
+            ..DiskConfig::default()
+        };
+        let engine = BtDiskEngine::new(cfg);
+
+        let mut b1 = engine
+            .try_allocate_mut_block()
+            .unwrap_or_else(|| panic!("first slab"));
+        if let Some(first) = b1.as_mut_slice().first_mut() {
+            *first = 0xAB;
+        }
+        let b2 = engine
+            .try_allocate_mut_block()
+            .unwrap_or_else(|| panic!("second slab"));
+        assert!(
+            engine.try_allocate_mut_block().is_none(),
+            "exhausted slab pool must return None without blocking"
+        );
+
+        drop(b2);
+        let b3 = engine
+            .try_allocate_mut_block()
+            .unwrap_or_else(|| panic!("recycled slab after drop"));
+        drop((b1, b3));
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn precomputed_v2_blocks_skipped_for_v1_and_pruned_on_verify() {
+        use sha1::{Digest as _, Sha1};
+        use sha2::Sha256;
+
+        let dir = test_temp_dir("c2_prune");
+        let save_path = dir.to_string_lossy().into_owned();
+        let engine = BtDiskEngine::new(DiskConfig {
+            cache_size_bytes: 16 * BLOCK_SIZE,
+            max_freelist_bytes: 8 * BLOCK_SIZE,
+            io_threads: 1,
+            hash_threads: 1,
+            probe_io_uring: false,
+            ..DiskConfig::default()
+        });
+
+        let piece_len_usize = BLOCK_SIZE.saturating_mul(2);
+        let piece_len_u32 = u32::try_from(piece_len_usize).unwrap_or(32_768);
+        let blk_u32 = u32::try_from(BLOCK_SIZE).unwrap_or(16_384);
+        let data = vec![0x5A_u8; piece_len_usize];
+        let v1_sha1: [u8; 20] = Sha1::digest(&data).into();
+
+        // 1. Pure V1 torrent must NEVER allocate `v2_blocks`, and `v1_pieces` drops to 0 on pass.
+        let tid_v1 = TorrentId(801);
+        let layout_v1 = TorrentStorageLayout::new_v1(
+            tid_v1,
+            save_path.clone(),
+            piece_len_u32,
+            vec![FileLayoutEntry {
+                rel_path: "v1_only.bin".to_owned(),
+                len: u64::from(piece_len_u32),
+                is_pad: false,
+                priority: 1,
+            }],
+            vec![v1_sha1],
+        )
+        .unwrap_or_else(|e| panic!("v1 layout: {e}"));
+        engine
+            .register_torrent(layout_v1)
+            .unwrap_or_else(|e| panic!("register v1: {e}"));
+
+        for b in 0..2_u32 {
+            let mut blk = engine
+                .try_allocate_mut_block()
+                .unwrap_or_else(|| panic!("alloc"));
+            blk.as_mut_slice().fill(0x5A);
+            engine
+                .write_block(
+                    BlockRef {
+                        torrent: tid_v1,
+                        piece: 0,
+                        offset: b.saturating_mul(blk_u32),
+                        len: blk_u32,
+                    },
+                    Arc::new(blk),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("write v1: {e}"));
+        }
+
+        let entry_v1 = engine
+            .get_torrent(tid_v1)
+            .unwrap_or_else(|e| panic!("entry v1: {e}"));
+        assert!(
+            entry_v1.precomputed.lock().v2_blocks.is_empty(),
+            "v1 torrent must never allocate PrecomputedHashes::v2_blocks"
+        );
+
+        assert_eq!(
+            engine
+                .verify_piece(tid_v1, 0)
+                .await
+                .unwrap_or_else(|e| panic!("verify v1: {e}")),
+            VerifyResult::V1Passed(0)
+        );
+        {
+            let pre = entry_v1.precomputed.lock();
+            assert_eq!(pre.v1_pieces.len(), 0);
+            assert_eq!(pre.v2_blocks.len(), 0);
+        }
+
+        // 2. V2 torrent allocates `v2_blocks` during write, then prunes to 0 on verification pass.
+        let tid_v2 = TorrentId(802);
+        let b_hashes: Vec<[u8; 32]> = data
+            .chunks(BLOCK_SIZE)
+            .map(|c| Sha256::digest(c).into())
+            .collect();
+        let v2_root = compute_v2_piece_merkle_root(&b_hashes, 2);
+        let layout_v2 = TorrentStorageLayout::new_v2(
+            tid_v2,
+            save_path,
+            piece_len_u32,
+            vec![FileLayoutEntry {
+                rel_path: "v2_only.bin".to_owned(),
+                len: u64::from(piece_len_u32),
+                is_pad: false,
+                priority: 1,
+            }],
+            vec![PieceHashExpectation {
+                v1_sha1: None,
+                v2_piece_root: Some(v2_root),
+                v2_block_hashes: Some(b_hashes),
+                v2_data_len: Some(piece_len_u32),
+                v2_single_piece_file: true,
+            }],
+        )
+        .unwrap_or_else(|e| panic!("v2 layout: {e}"));
+        engine
+            .register_torrent(layout_v2)
+            .unwrap_or_else(|e| panic!("register v2: {e}"));
+
+        for b in 0..2_u32 {
+            let mut blk = engine
+                .try_allocate_mut_block()
+                .unwrap_or_else(|| panic!("alloc v2"));
+            blk.as_mut_slice().fill(0x5A);
+            engine
+                .write_block(
+                    BlockRef {
+                        torrent: tid_v2,
+                        piece: 0,
+                        offset: b.saturating_mul(blk_u32),
+                        len: blk_u32,
+                    },
+                    Arc::new(blk),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("write v2: {e}"));
+        }
+
+        let entry_v2 = engine
+            .get_torrent(tid_v2)
+            .unwrap_or_else(|e| panic!("entry v2: {e}"));
+        assert_eq!(entry_v2.precomputed.lock().v2_blocks.len(), 1);
+
+        assert_eq!(
+            engine
+                .verify_piece(tid_v2, 0)
+                .await
+                .unwrap_or_else(|e| panic!("verify v2: {e}")),
+            VerifyResult::V2Passed(0)
+        );
+        {
+            let pre = entry_v2.precomputed.lock();
+            assert_eq!(pre.v1_pieces.len(), 0);
+            assert_eq!(pre.v2_blocks.len(), 0);
+        }
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

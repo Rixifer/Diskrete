@@ -515,8 +515,29 @@ pub struct DiagnosticsBundle {
     pub stats: ServerStatsView,
     pub bandwidth_schedule: DiagnosticsScheduleSummary,
     #[serde(default)]
+    pub debug_mode_enabled: bool,
+    #[serde(default)]
     pub recent_log_lines: Vec<String>,
     pub redaction_notice: String,
+}
+
+/// Live redacted debug logging status and bounded tail returned by `/api/v1/diagnostics/*`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct DebugLogStatusView {
+    pub enabled: bool,
+    pub log_path: String,
+    pub log_dir: String,
+    pub file_size_bytes: u64,
+    pub max_bytes: u64,
+    #[serde(default)]
+    pub lines: Vec<String>,
+    pub redaction_notice: String,
+}
+
+/// Request body for `PUT /api/v1/diagnostics/debug-mode`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct DebugLogConfigPatch {
+    pub enabled: bool,
 }
 
 /// Live tunnel, DNS, IPv6 leak-risk, encryption & tunnel port-map health returned by `/api/v1/status`.

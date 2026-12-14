@@ -37,8 +37,8 @@ export function isSafeHttpOrRelativeUrl(rawUrl: string | null | undefined): bool
     }
   }
 
-  // Reject protocol-relative //evil.example redirects.
-  if (cleaned.startsWith("//")) {
+  // Reject protocol-relative //evil.example and backslash /\evil.example, \\evil.example, \/evil.example redirects.
+  if (cleaned.startsWith("//") || cleaned.startsWith("/\\") || cleaned.startsWith("\\")) {
     return false;
   }
 
@@ -79,7 +79,7 @@ export function sanitizeStreamUrl(
       return null;
     }
   }
-  if (cleaned.startsWith("//")) {
+  if (cleaned.startsWith("//") || cleaned.startsWith("/\\") || cleaned.startsWith("\\")) {
     return null;
   }
 

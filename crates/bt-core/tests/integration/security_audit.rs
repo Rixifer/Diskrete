@@ -1678,6 +1678,7 @@ async fn shard_upload_concurrency_bound_sheds_above_cap() {
         rate_limiter: bt_core::SessionRateLimiter::new(clock.clone()),
         blocklist: Arc::new(parking_lot::RwLock::new(IpBlocklist::new())),
         debug_log: None,
+        debug_log_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         change_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         parser_backend: Arc::new(bt_core::InProcessParser),
         index: Arc::new(parking_lot::RwLock::new(bt_core::TorrentIndex::new())),
@@ -2116,6 +2117,7 @@ async fn sec14_torrent_completed_flushes_dirty_piece0_before_scan_and_motw() {
         rate_limiter: bt_core::SessionRateLimiter::new(Arc::new(bt_sim::SimClock::new())),
         blocklist: Arc::new(parking_lot::RwLock::new(IpBlocklist::new())),
         debug_log: None,
+        debug_log_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         change_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         parser_backend: Arc::new(bt_core::InProcessParser),
         index: Arc::new(parking_lot::RwLock::new(bt_core::TorrentIndex::new())),
@@ -2308,6 +2310,7 @@ async fn sec19_stale_inflight_dial_rejected_and_metadata_updated_after_private()
         rate_limiter: bt_core::SessionRateLimiter::new(Arc::new(bt_sim::SimClock::new())),
         blocklist: Arc::new(parking_lot::RwLock::new(IpBlocklist::new())),
         debug_log: None,
+        debug_log_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         change_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         parser_backend: Arc::new(bt_core::InProcessParser),
         index: Arc::new(parking_lot::RwLock::new(bt_core::TorrentIndex::new())),
@@ -3267,6 +3270,103 @@ fn pr211_direct_to_slab_piece_and_unsolicited_piece_rejected() {
         .unwrap_or_else(|e| panic!("encode unsolicited piece: {e}"));
     let err = driver.on_bytes_in_place_with_slab(&mut unsolicited_frame, 1_050, &mut None);
     assert!(matches!(err, Err(WireError::ProtocolViolation(_))));
+}
+
+#[test]
+fn c1_direct_slab_cancelled_piece_followed_by_valid_pieces_in_single_batch() {
+    use bt_core::{BlockPayload, PeerDriverConfig, PeerWireDriver};
+    use bt_disk::PooledBlock;
+    use bt_wire::{PeerWireCodec as _, StandardWireCodec};
+
+    let ih = bt_core::InfoHashV1([0x34_u8; 20]);
+    let local_hs = PeerHandshake::new(ih, PeerId([1_u8; 20]));
+    let remote_hs = PeerHandshake::new(ih, PeerId([2_u8; 20]));
+    let cfg = PeerDriverConfig {
+        mse_policy: MsePolicy::Disabled,
+        metadata_known: true,
+        num_pieces: 4,
+        piece_length: 16_384,
+        total_length: 4 * 16_384,
+        ..PeerDriverConfig::default()
+    };
+    let mut driver = PeerWireDriver::new_outbound(
+        IpAddr::V4(Ipv4Addr::new(93, 184, 216, 41)),
+        local_hs,
+        cfg,
+        1_000,
+    )
+    .unwrap_or_else(|e| panic!("driver failed: {e}"));
+    let _ = driver
+        .on_bytes(&remote_hs.to_bytes(), 1_010)
+        .unwrap_or_else(|e| panic!("hs failed: {e}"));
+
+    let mut codec = StandardWireCodec::default();
+    let mut unchoke = Vec::new();
+    codec
+        .encode(&PeerMessage::Unchoke, &mut unchoke)
+        .unwrap_or_else(|e| panic!("encode unchoke: {e}"));
+    let _ = driver
+        .on_bytes(&unchoke, 1_020)
+        .unwrap_or_else(|e| panic!("unchoke failed: {e}"));
+
+    for idx in 0_u32..3 {
+        driver
+            .queue_request(idx, 0, 16_384)
+            .unwrap_or_else(|e| panic!("queue request {idx} failed: {e}"));
+    }
+    driver
+        .send_cancel(0, 0, 16_384)
+        .unwrap_or_else(|e| panic!("cancel request 0 failed: {e}"));
+
+    let payload0 = vec![0x11_u8; 16_384];
+    let payload1 = vec![0x22_u8; 16_384];
+    let payload2 = vec![0x33_u8; 16_384];
+    let mut batch = Vec::new();
+    for (index, data) in [
+        (0_u32, payload0),
+        (1_u32, payload1.clone()),
+        (2_u32, payload2.clone()),
+    ] {
+        codec
+            .encode(
+                &PeerMessage::Piece {
+                    index,
+                    begin: 0,
+                    data,
+                },
+                &mut batch,
+            )
+            .unwrap_or_else(|e| panic!("encode piece {index}: {e}"));
+    }
+
+    let mut slab = Some(PooledBlock::new_zeroed());
+    let (evs, blocks) = driver
+        .on_bytes_in_place_with_slab(&mut batch, 1_030, &mut slab)
+        .unwrap_or_else(|e| panic!("batch decode failed: {e}"));
+    assert!(evs.is_empty());
+    assert!(
+        slab.is_none(),
+        "preallocated slab must be used for the first accepted piece after a cancelled piece"
+    );
+    assert_eq!(
+        blocks.len(),
+        2,
+        "both valid pieces after the cancelled piece in the same TCP read batch must be delivered"
+    );
+    assert_eq!(blocks.first().map(|b| (b.index, b.begin)), Some((1, 0)));
+    assert!(matches!(
+        blocks.first().map(|b| &b.payload),
+        Some(BlockPayload::Slab { len: 16_384, .. })
+    ));
+    assert_eq!(
+        blocks.first().map(|b| b.payload.as_slice()),
+        Some(payload1.as_slice())
+    );
+    assert_eq!(blocks.get(1).map(|b| (b.index, b.begin)), Some((2, 0)));
+    assert_eq!(
+        blocks.get(1).map(|b| b.payload.as_slice()),
+        Some(payload2.as_slice())
+    );
 }
 
 #[test]

@@ -104,6 +104,14 @@ fn stat_field_to_u64<T: TryInto<u64>>(val: T) -> u64 {
     val.try_into().unwrap_or(0)
 }
 
+/// Converts Darwin `libc::dev_t` (`i32`) to `u64` using the same sign-extension as
+/// `std::os::unix::fs::MetadataExt::dev()` (`st.st_dev as u64`), keeping
+/// `query_file_identity_confined` consistent with `meta.dev()` across all `fs_identity` helpers.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn macos_st_dev_to_u64(st_dev: i32) -> u64 {
+    i64::from(st_dev).cast_unsigned()
+}
+
 #[cfg(windows)]
 fn win_handle_volume_and_file_id(
     handle: windows_sys::Win32::Foundation::HANDLE,
@@ -305,7 +313,7 @@ pub fn query_file_identity_confined(
             ));
         }
         #[cfg(target_os = "macos")]
-        let dev = u64::from(st.st_dev.cast_unsigned());
+        let dev = macos_st_dev_to_u64(st.st_dev);
         #[cfg(not(target_os = "macos"))]
         let dev = stat_field_to_u64(st.st_dev);
         let ino = u128::from(stat_field_to_u64(st.st_ino));
@@ -878,5 +886,15 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn miri_macos_st_dev_conversion_matches_metadata_ext_sign_extension() {
+        // Positive `dev_t` values match under both zero- and sign-extension.
+        assert_eq!(macos_st_dev_to_u64(0x0100_0004), 0x0100_0004_u64);
+        // High-bit `dev_t` (negative `i32` on Darwin) must sign-extend to match `MetadataExt::dev()`.
+        let high_bit_dev: i32 = -2_147_483_647; // 0x8000_0001_u32 as i32
+        assert_eq!(macos_st_dev_to_u64(high_bit_dev), 0xFFFF_FFFF_8000_0001_u64);
+        assert_eq!(macos_st_dev_to_u64(-1), u64::MAX);
     }
 }

@@ -571,3 +571,95 @@ async fn start_session(net: &Net, vpn_nat_pmp_enabled: bool) -> bt_core::Session
         .await
         .unwrap_or_else(|e| panic!("supervisor start failed: {e}"))
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vpn_nat_session_resolves_bound_ip_and_infers_gateway_from_default_loopback() {
+    let mut net = build_net(0x5650_4819, mode::PCP_OK).await;
+    let clock_dyn: Arc<dyn Clock> = Arc::new(net.clock.clone());
+    let mut sim_disk = SimDisk::new(SimDiskConfig::default(), 0x5650_D15E);
+    sim_disk.set_mounted("/downloads", true);
+    let backend = Arc::new(SimStorageBackend::new(sim_disk));
+    let disk = Arc::new(BtDiskEngine::with_backend(
+        DiskConfig {
+            probe_io_uring: false,
+            io_threads: 1,
+            hash_threads: 1,
+            ..DiskConfig::default()
+        },
+        backend as Arc<dyn bt_disk::StorageBackend>,
+        Arc::clone(&clock_dyn),
+    ));
+    let mut opts = SessionOptions::new(
+        SessionConfig {
+            swarm_shards: 1,
+            max_connections: 16,
+            max_half_open: 4,
+            mse_policy: MsePolicy::Disabled,
+            stealth_mode: false,
+        },
+        empty_tls(),
+    );
+    opts.listen_port = INTERNAL_PORT;
+    opts.outbound_transport = OutboundTransportPreference::Tcp;
+    opts.enable_utp = false;
+    opts.enable_dht = false;
+    opts.vpn_nat_pmp_enabled = true;
+    opts.gateway_ip = None;
+    // Intentionally keep default `local_client_ip = 127.0.0.1` (`H19`): supervisor/mapper must
+    // resolve `TUN_IP` (`10.2.0.2`) dynamically from the compartment and infer `10.2.0.1`.
+    assert_eq!(opts.local_client_ip, IpAddr::V4(Ipv4Addr::LOCALHOST));
+    opts.rng_seed = Some(0x5650_5EEE);
+
+    let session = SessionSupervisor::start(
+        opts,
+        clock_dyn,
+        Arc::clone(&net.vpn),
+        disk,
+        Arc::new(EphemeralStateStore::new_locked()),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("supervisor start failed: {e}"));
+
+    for _ in 0..80 {
+        net.clock.advance_ms(50);
+        pump(&net.harness).await;
+        if session.mapped_external_port().is_some() {
+            break;
+        }
+    }
+    assert_eq!(session.mapped_external_port(), Some(EXTERNAL_PORT));
+
+    let pkts = net.gateway.drain();
+    assert!(
+        !pkts.is_empty(),
+        "gateway must receive PCP requests on inferred 10.2.0.1"
+    );
+    let tun_v4_bytes = match TUN_IP {
+        IpAddr::V4(v4) => v4.octets(),
+        IpAddr::V6(_) => panic!("expected v4"),
+    };
+    assert!(
+        pkts.iter()
+            .all(|p| is_pcp_request(p) && p.get(20..24) == Some(&tun_v4_bytes)),
+        "PCP requests must encode dynamically resolved TUN_IP (10.2.0.2) instead of 127.0.0.1"
+    );
+
+    let shutdown_fut = session.shutdown();
+    tokio::pin!(shutdown_fut);
+    for _ in 0..40 {
+        tokio::select! {
+            biased;
+            () = &mut shutdown_fut => break,
+            () = pump(&net.harness) => {
+                net.clock.advance_ms(50);
+            }
+        }
+    }
+    let unmap_pkts = net.gateway.drain();
+    assert!(
+        unmap_pkts
+            .iter()
+            .any(|p| is_pcp_request(p) && be32(p, 4) == 0 && p.get(20..24) == Some(&tun_v4_bytes)),
+        "shutdown unmap must also use resolved TUN_IP"
+    );
+}

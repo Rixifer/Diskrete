@@ -35,7 +35,7 @@ const MAX_ACTIVE_SUBSCRIPTIONS: usize = 8;
 #[derive(Clone)]
 enum BackendStatus {
     Starting,
-    Ready(DesktopBridgeHandler),
+    Ready(Box<DesktopBridgeHandler>),
     AlreadyRunning,
     Failed(String),
 }
@@ -64,7 +64,7 @@ impl BackendSlot {
 
     fn try_ready(&self) -> Option<DesktopBridgeHandler> {
         match &*self.status_rx.borrow() {
-            BackendStatus::Ready(h) => Some(h.clone()),
+            BackendStatus::Ready(h) => Some(h.as_ref().clone()),
             _ => None,
         }
     }
@@ -76,7 +76,7 @@ impl BackendSlot {
             .await
             .map_err(|_| "desktop backend channel closed".to_owned())?;
         match &*status {
-            BackendStatus::Ready(h) => Ok(h.clone()),
+            BackendStatus::Ready(h) => Ok(h.as_ref().clone()),
             BackendStatus::AlreadyRunning => {
                 Err("another Diskrete instance is already running".to_owned())
             }
@@ -627,8 +627,7 @@ fn build_shell_config(data_dir: PathBuf) -> Result<DesktopShellConfig, AppError>
     let enable_tcp_listener = parse_bool_env("BT_ENABLE_TCP_LISTENER", true)?;
     let enable_utp = parse_bool_env("BT_ENABLE_UTP", true)?;
     let enable_dht = parse_bool_env("BT_ENABLE_DHT", true)?;
-    let (debug_log_path, debug_log_stderr) =
-        bt_app::resolve_debug_log_from_env(&data_dir, cfg!(debug_assertions));
+    let (debug_log_path, debug_log_stderr) = bt_app::resolve_debug_log_from_env(&data_dir, false);
 
     let daemon_cfg = DaemonConfig {
         data_dir,
@@ -784,7 +783,9 @@ fn main() {
                                 }
                                 return;
                             }
-                            let _ = slot.status_tx.send(BackendStatus::Ready(handler.clone()));
+                            let _ = slot
+                                .status_tx
+                                .send(BackendStatus::Ready(Box::new(handler.clone())));
                             for raw in links {
                                 let h_clone = handler.clone();
                                 tauri::async_runtime::spawn(async move {

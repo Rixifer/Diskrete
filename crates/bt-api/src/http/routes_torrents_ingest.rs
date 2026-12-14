@@ -158,14 +158,18 @@ pub(super) async fn handle_create_torrent<S: StreamIo>(
                 .await
                 .map_err(|e| ControlError::Api(ApiError::Core(e)))?;
 
-            if clean_cat.is_some() || !clean_tags.is_empty() {
-                let _ = runtime.automation.record_added_metadata(
+            if (clean_cat.is_some() || !clean_tags.is_empty())
+                && let Err(err) = runtime.automation.record_added_metadata(
                     tid,
                     clean_cat,
                     clean_tags,
                     false,
                     &seed_save_path,
-                )?;
+                )
+            {
+                let _ = runtime.session.remove_torrent(tid, false).await;
+                runtime.automation.remove_torrent_metadata(tid);
+                return Err(err.into());
             }
             apply_matching_tracker_policy(runtime, tid).await;
             seeded_torrent_id = Some(tid.0);
@@ -208,7 +212,7 @@ pub(super) async fn handle_create_torrent<S: StreamIo>(
         excluded_count: created.excluded_count,
         excluded_sample: created.excluded_sample,
         skipped_symlinks: created.skipped_symlinks,
-        magnet_uri: created.magnet_uri,
+        magnet_uri: sanitize_created_magnet_uri(created.magnet_uri),
         warnings: created.warnings,
         seeded_torrent_id,
         rid,
@@ -273,18 +277,8 @@ pub(super) async fn handle_import_torrent<S: StreamIo>(
         for tier in tiers {
             let mut clean_urls = Vec::with_capacity(tier.len());
             for raw_url in tier {
-                let url = raw_url.trim();
-                if url.starts_with("http://")
-                    || url.starts_with("https://")
-                    || url.starts_with("udp://")
-                {
-                    clean_urls.push(url.to_owned());
-                } else {
-                    return Err(ControlError::BadRequest(
-                        "tracker_tiers_override URL must use http://, https://, or udp://"
-                            .to_owned(),
-                    ));
-                }
+                let url = validate_tracker_override_url(&raw_url)?;
+                clean_urls.push(url);
             }
             if !clean_urls.is_empty() {
                 valid_tiers.push(clean_urls);
@@ -381,14 +375,18 @@ pub(super) async fn handle_import_torrent<S: StreamIo>(
         .map_err(|e| ControlError::Api(ApiError::Core(e)))?;
 
     let auto_tmm = import_req.auto_tmm.unwrap_or(false);
-    if clean_cat.is_some() || !clean_tags.is_empty() || auto_tmm {
-        let _ = runtime.automation.record_added_metadata(
+    if (clean_cat.is_some() || !clean_tags.is_empty() || auto_tmm)
+        && let Err(err) = runtime.automation.record_added_metadata(
             tid,
             clean_cat,
             clean_tags,
             auto_tmm,
             &sanitized_save,
-        )?;
+        )
+    {
+        let _ = runtime.session.remove_torrent(tid, false).await;
+        runtime.automation.remove_torrent_metadata(tid);
+        return Err(err.into());
     }
     apply_matching_tracker_policy(runtime, tid).await;
 
@@ -458,4 +456,90 @@ fn all_have_bitfield_bytes(num_pieces: u32) -> Result<Vec<u8>, ControlError> {
     let bf = bt_state::CompactBitfield::from_bytes(num_pieces, bytes)
         .map_err(|e| ControlError::Internal(format!("all-have bitfield failed: {e}")))?;
     Ok(bf.into_bytes())
+}
+
+fn validate_tracker_override_url(raw: &str) -> Result<String, ControlError> {
+    let url = raw.trim();
+    if url.is_empty() || url.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+        return Err(ControlError::BadRequest(
+            "tracker_tiers_override URL must not contain whitespace or control characters"
+                .to_owned(),
+        ));
+    }
+    let after_scheme = if url
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+    {
+        url.get(7..).unwrap_or("")
+    } else if url
+        .get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+    {
+        url.get(8..).unwrap_or("")
+    } else if url
+        .get(..6)
+        .is_some_and(|s| s.eq_ignore_ascii_case("udp://"))
+    {
+        url.get(6..).unwrap_or("")
+    } else {
+        return Err(ControlError::BadRequest(
+            "tracker_tiers_override URL must use http://, https://, or udp://".to_owned(),
+        ));
+    };
+    let without_frag = after_scheme.split('#').next().unwrap_or(after_scheme);
+    let authority = without_frag.split(['/', '?']).next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    if host_port.is_empty() || bt_core::tracker_domain_from_url(url).is_none() {
+        return Err(ControlError::BadRequest(
+            "tracker_tiers_override URL must include a valid tracker host".to_owned(),
+        ));
+    }
+    Ok(url.to_owned())
+}
+
+fn web_seed_looks_secret_bearing(url: &str) -> bool {
+    if bt_metainfo::tracker_url_looks_passkeyed(url) {
+        return true;
+    }
+    let trimmed = url.trim();
+    let without_frag = trimmed.split('#').next().unwrap_or(trimmed);
+    if let Some((_, query)) = without_frag.split_once('?') {
+        for kv in query.split('&') {
+            if let Some((k, v)) = kv.split_once('=')
+                && !v.is_empty()
+                && matches!(
+                    k.to_ascii_lowercase().as_str(),
+                    "sig"
+                        | "signature"
+                        | "x-amz-signature"
+                        | "x-amz-credential"
+                        | "x-amz-security-token"
+                        | "bearer"
+                        | "jwt"
+                        | "session"
+                        | "sid"
+                )
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn sanitize_created_magnet_uri(raw: Option<String>) -> Option<String> {
+    let uri = raw?;
+    match bt_metainfo::parse_magnet_uri(&uri) {
+        Ok(mut magnet) => {
+            for tier in &mut magnet.tracker_tiers {
+                tier.retain(|tr| !bt_metainfo::tracker_url_looks_passkeyed(tr));
+            }
+            magnet.tracker_tiers.retain(|tier| !tier.is_empty());
+            magnet
+                .web_seeds
+                .retain(|ws| !web_seed_looks_secret_bearing(ws));
+            Some(bt_metainfo::make_magnet_uri_with_options(&magnet, false))
+        }
+        Err(_) => Some(uri),
+    }
 }

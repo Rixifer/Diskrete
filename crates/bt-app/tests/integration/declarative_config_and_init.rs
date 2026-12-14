@@ -289,3 +289,40 @@ async fn diskrete_ctl_init_writes_secret_free_config_and_boots_vault_backed_daem
 
     let _ = daemon.shutdown().await;
 }
+
+#[test]
+fn diskrete_ctl_init_rejects_reserved_webhook_secret_keys_and_trailing_typos() {
+    let dir = TempDir::new("init_l26_reject");
+    let secret_file = dir.0.join("hook.secret");
+    std::fs::write(&secret_file, b"webhook-secret-123\n")
+        .unwrap_or_else(|e| panic!("write secret: {e}"));
+
+    for bad_key in [
+        "remote_password",
+        "qbt_password",
+        "user:remote_password",
+        "vault_canary:v1",
+    ] {
+        let arg = format!("{bad_key}={}", secret_file.display());
+        let res = parse_cli_args([
+            "init",
+            "--data-dir",
+            &dir.0.to_string_lossy(),
+            "--webhook-secret",
+            &arg,
+        ]);
+        assert!(
+            res.is_err(),
+            "expected init --webhook-secret to reject reserved key '{bad_key}'"
+        );
+    }
+
+    assert!(
+        parse_cli_args(["remove", "12", "--delete-file"]).is_err(),
+        "typo --delete-file must be rejected"
+    );
+    assert!(
+        parse_cli_args(["status", "--unexpected"]).is_err(),
+        "unexpected trailing flag on status must be rejected"
+    );
+}

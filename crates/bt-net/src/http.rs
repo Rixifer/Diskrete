@@ -30,6 +30,10 @@ pub const DEFAULT_MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 /// Default HTTP request timeout (`15 s`).
 pub const DEFAULT_HTTP_TIMEOUT_MS: u64 = 15_000;
+/// Maximum per-target dial sub-timeout when multiple resolved targets are available (`5 s`).
+const DEFAULT_PER_TARGET_CONNECT_TIMEOUT_MS: u64 = 5_000;
+/// Maximum entries retained in [`HttpDnsCache`].
+const MAX_HTTP_DNS_CACHE_ENTRIES: usize = 256;
 /// Maximum size of a single chunk-size or trailer line in [`ChunkedDecoder`].
 const MAX_CHUNK_LINE_BYTES: usize = 8 * 1024;
 /// Maximum total trailer bytes after the terminating `0` chunk.
@@ -861,6 +865,86 @@ struct ValidatedHopTarget {
 /// through the compartment's own DNS, the hop is refused if *any* resolved address is
 /// restricted, and the socket is then dialed to the validated address itself, so there is no
 /// second resolution an attacker-controlled DNS server could answer differently.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct HttpDnsCacheKey {
+    compartment_tag: String,
+    host: String,
+    family_code: u8,
+}
+
+struct HttpDnsCacheEntry {
+    ips: Vec<IpAddr>,
+    expires_at: Instant,
+    seq: u64,
+}
+
+#[derive(Default)]
+struct HttpDnsCacheInner {
+    entries: BTreeMap<HttpDnsCacheKey, HttpDnsCacheEntry>,
+    next_seq: u64,
+}
+
+#[derive(Default)]
+struct HttpDnsCache {
+    inner: Mutex<HttpDnsCacheInner>,
+}
+
+impl HttpDnsCache {
+    fn lookup(&self, key: &HttpDnsCacheKey, now: Instant) -> Option<Vec<IpAddr>> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.entries.retain(|_, entry| now < entry.expires_at);
+        guard.entries.get(key).map(|entry| entry.ips.clone())
+    }
+
+    fn insert(&self, key: HttpDnsCacheKey, ips: Vec<IpAddr>, ttl: Duration, now: Instant) {
+        if ttl.is_zero() || ips.is_empty() {
+            return;
+        }
+        let Some(expires_at) = now.checked_add(ttl) else {
+            return;
+        };
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.entries.retain(|_, entry| now < entry.expires_at);
+        if !guard.entries.contains_key(&key) {
+            while guard.entries.len() >= MAX_HTTP_DNS_CACHE_ENTRIES {
+                let oldest_key = guard
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.seq)
+                    .map(|(k, _)| k.clone());
+                let Some(evict_k) = oldest_key else {
+                    break;
+                };
+                guard.entries.remove(&evict_k);
+            }
+        }
+        guard.next_seq = guard.next_seq.saturating_add(1);
+        let seq = guard.next_seq;
+        guard.entries.insert(
+            key,
+            HttpDnsCacheEntry {
+                ips,
+                expires_at,
+                seq,
+            },
+        );
+    }
+
+    fn clear(&self) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.entries.clear();
+    }
+}
+
 pub struct CompartmentHttpClient {
     transport: Arc<dyn NetTransport>,
     tls: StrictTlsConfig,
@@ -871,6 +955,8 @@ pub struct CompartmentHttpClient {
     isolation_scope: String,
     ssrf_policy: HttpSsrfPolicy,
     pool: Arc<HttpConnectionPool>,
+    dns_cache_ttl: Duration,
+    dns_cache: Arc<HttpDnsCache>,
 }
 
 impl CompartmentHttpClient {
@@ -898,6 +984,8 @@ impl CompartmentHttpClient {
             isolation_scope: isolation_scope.into(),
             ssrf_policy: HttpSsrfPolicy::default(),
             pool: Arc::new(HttpConnectionPool::default()),
+            dns_cache_ttl: Duration::ZERO,
+            dns_cache: Arc::new(HttpDnsCache::default()),
         }
     }
 
@@ -946,6 +1034,13 @@ impl CompartmentHttpClient {
         self
     }
 
+    /// Configures an optional bounded client-side DNS TTL cache for repeated HTTP calls.
+    #[must_use]
+    pub const fn with_dns_cache_ttl(mut self, ttl: Duration) -> Self {
+        self.dns_cache_ttl = ttl;
+        self
+    }
+
     /// Returns the number of idle connections currently cached in this client's pool.
     #[must_use]
     pub fn pool_idle_count(&self) -> usize {
@@ -955,6 +1050,7 @@ impl CompartmentHttpClient {
     /// Drops all idle keep-alive connections cached in this client's pool.
     pub fn clear_pool(&self) {
         self.pool.clear();
+        self.dns_cache.clear();
     }
 
     /// Issues an HTTP `GET` request through the compartment.
@@ -1218,7 +1314,38 @@ impl CompartmentHttpClient {
             CompartmentPolicy::VpnInterface { address_family, .. } => *address_family,
             _ => AddressFamilyPolicy::AutoFromInterface,
         };
-        let ips = self.transport.dns().resolve(host, family).await?;
+        let family_code = match family {
+            AddressFamilyPolicy::AutoFromInterface => 0_u8,
+            AddressFamilyPolicy::Ipv4Only => 1_u8,
+            AddressFamilyPolicy::Ipv6Only => 2_u8,
+        };
+        let cache_key = if self.dns_cache_ttl.is_zero() {
+            None
+        } else {
+            Some(HttpDnsCacheKey {
+                compartment_tag: compartment_identity_tag(policy),
+                host: host.to_ascii_lowercase(),
+                family_code,
+            })
+        };
+        let ips = if let Some(ref key) = cache_key
+            && let Some(cached) = self.dns_cache.lookup(key, Instant::now())
+        {
+            cached
+        } else {
+            let resolved = self.transport.dns().resolve(host, family).await?;
+            if resolved.is_empty() {
+                return Err(NetError::Dns(DnsError::NoRecords));
+            }
+            for &ip in &resolved {
+                check_ssrf_ip(ip, self.ssrf_policy)?;
+            }
+            if let Some(key) = cache_key {
+                self.dns_cache
+                    .insert(key, resolved.clone(), self.dns_cache_ttl, Instant::now());
+            }
+            resolved
+        };
         if ips.is_empty() {
             return Err(NetError::Dns(DnsError::NoRecords));
         }
@@ -1243,21 +1370,42 @@ impl CompartmentHttpClient {
         url: &ParsedHttpUrl,
         targets: &[ValidatedHopTarget],
     ) -> Result<(HttpPoolKey, Box<dyn TransportStream>), NetError> {
+        let target_count = u64::try_from(targets.len()).unwrap_or(u64::MAX).max(1);
+        let per_target_ms = if target_count <= 1 {
+            self.timeout_ms
+        } else {
+            let divisor = target_count.saturating_add(1);
+            self.timeout_ms
+                .checked_div(divisor)
+                .unwrap_or(self.timeout_ms)
+                .max(25)
+                .min(self.timeout_ms)
+                .min(DEFAULT_PER_TARGET_CONNECT_TIMEOUT_MS)
+        };
         let mut last_err = None;
         for target in targets {
-            let tcp = match self.transport.connect_tcp(target.endpoint.clone()).await {
-                Ok(tcp) => tcp,
-                Err(err) => {
-                    last_err = Some(err);
-                    continue;
+            let attempt_fut = async {
+                let tcp = self.transport.connect_tcp(target.endpoint.clone()).await?;
+                let stream: Box<dyn TransportStream> = if url.is_https {
+                    Box::new(RustlsTransportStream::connect(tcp, &self.tls, &url.host).await?)
+                } else {
+                    tcp
+                };
+                Ok::<Box<dyn TransportStream>, NetError>(stream)
+            };
+            let res = if targets.len() > 1 {
+                match tokio::time::timeout(Duration::from_millis(per_target_ms), attempt_fut).await
+                {
+                    Ok(r) => r,
+                    Err(_) => Err(NetError::TimedOut),
                 }
-            };
-            let stream: Box<dyn TransportStream> = if url.is_https {
-                Box::new(RustlsTransportStream::connect(tcp, &self.tls, &url.host).await?)
             } else {
-                tcp
+                attempt_fut.await
             };
-            return Ok((self.pool_key_for(url, target.pinned_ip), stream));
+            match res {
+                Ok(stream) => return Ok((self.pool_key_for(url, target.pinned_ip), stream)),
+                Err(err) => last_err = Some(err),
+            }
         }
         Err(last_err.unwrap_or_else(|| {
             NetError::InvalidEndpoint(format!("no dialable address for '{}'", url.host))

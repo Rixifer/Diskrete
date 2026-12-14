@@ -40,7 +40,7 @@ export const SETTING_CATALOG: SettingDescriptor[] = [
     options: [
       { value: "vpn_interface", label: "VPN Adapter (Recommended)" },
       { value: "socks5_proxy", label: "SOCKS5 Proxy" },
-      { value: "i2p_sam", label: "I2P Anonymous Network (Placeholder — Fails Closed)" },
+      { value: "i2p_sam", label: "I2P Anonymous Network (Placeholder: Fails Closed)" },
       { value: "clearnet", label: "Direct Connection (No VPN)" },
     ],
   },
@@ -236,7 +236,7 @@ export const SETTING_CATALOG: SettingDescriptor[] = [
   {
     key: "encryptionPolicy",
     label: "Peer Traffic Obfuscation (MSE/PE)",
-    description: "Obfuscate peer streams against passive traffic-shaping (not cryptographic confidentiality — use a VPN for real encryption).",
+    description: "Obfuscate peer streams against passive traffic-shaping (not cryptographic confidentiality; use a VPN for real encryption).",
     tab: "privacy",
     adminOnly: true,
     kind: "select",
@@ -646,12 +646,17 @@ export function validateSettingsDraft(draft: AppSettings): string[] {
   if (draft.compartmentMode === "vpn_interface" && !draft.vpnInterfaceName.trim()) {
     errors.push("Enter a VPN interface name when VPN Adapter is selected.");
   }
+  if (
+    !Number.isFinite(draft.socks5Port) ||
+    draft.socks5Port < 1 ||
+    draft.socks5Port > 65535 ||
+    !Number.isInteger(draft.socks5Port)
+  ) {
+    errors.push("SOCKS5 Proxy Port must be between 1 and 65535.");
+  }
   if (draft.compartmentMode === "socks5_proxy") {
     if (!draft.socks5Host.trim()) {
       errors.push("SOCKS5 Proxy Host cannot be empty.");
-    }
-    if (draft.socks5Port < 1 || draft.socks5Port > 65535 || !Number.isInteger(draft.socks5Port)) {
-      errors.push("SOCKS5 Proxy Port must be between 1 and 65535.");
     }
   }
   if (draft.compartmentMode === "i2p_sam" && !draft.i2pSamEndpoint.trim()) {
@@ -663,13 +668,18 @@ export function validateSettingsDraft(draft: AppSettings): string[] {
   ) {
     errors.push("Enter at least one encrypted DNS server for DoH or DoT.");
   }
+  if (
+    !Number.isFinite(draft.lanBindPort) ||
+    draft.lanBindPort < 1 ||
+    draft.lanBindPort > 65535 ||
+    !Number.isInteger(draft.lanBindPort)
+  ) {
+    errors.push("Remote Access Port must be between 1 and 65535.");
+  }
   if (draft.lanHttpsEnabled) {
     const ip = draft.lanBindIp.trim();
     if (!ip || ip === "0.0.0.0" || ip === "::" || ip === "[::]") {
-      errors.push("Local Network IP Address cannot be 0.0.0.0 or :: — enter a specific local IP.");
-    }
-    if (draft.lanBindPort < 1 || draft.lanBindPort > 65535 || !Number.isInteger(draft.lanBindPort)) {
-      errors.push("Remote Access Port must be between 1 and 65535.");
+      errors.push("Local Network IP Address cannot be 0.0.0.0 or ::; enter a specific local IP.");
     }
   }
   if (
@@ -679,11 +689,33 @@ export function validateSettingsDraft(draft: AppSettings): string[] {
   ) {
     errors.push("Reverse Proxy Path Prefix must not contain '@', '?', or '#'.");
   }
-  if (draft.minFreeSpaceReserveMiB < 0) {
+  if (!Number.isFinite(draft.minFreeSpaceReserveMiB) || draft.minFreeSpaceReserveMiB < 0) {
     errors.push("Minimum free space buffer cannot be negative.");
   }
-  if (draft.maxDownloadKiBps < 0 || draft.maxUploadKiBps < 0) {
+  if (
+    !Number.isFinite(draft.maxDownloadKiBps) ||
+    draft.maxDownloadKiBps < 0 ||
+    !Number.isFinite(draft.maxUploadKiBps) ||
+    draft.maxUploadKiBps < 0
+  ) {
     errors.push("Speed limits cannot be negative.");
+  }
+  if (
+    !Number.isFinite(draft.maxActiveDownloads) ||
+    draft.maxActiveDownloads < 0 ||
+    !Number.isFinite(draft.maxActiveSeeds) ||
+    draft.maxActiveSeeds < 0 ||
+    !Number.isFinite(draft.maxShareRatio) ||
+    draft.maxShareRatio < 0 ||
+    !Number.isFinite(draft.maxSeedMinutes) ||
+    draft.maxSeedMinutes < 0 ||
+    !Number.isFinite(draft.dormantLightSeedSecs) ||
+    draft.dormantLightSeedSecs < 0
+  ) {
+    errors.push("Queue, ratio, and idle seeding limits must be non-negative numbers.");
+  }
+  if (!Number.isFinite(draft.rssPollIntervalSecs) || draft.rssPollIntervalSecs < 0) {
+    errors.push("RSS check interval must be a non-negative number.");
   }
 
   return errors;
@@ -746,7 +778,13 @@ export async function commitSettingsDraft(
       restartRequired?: boolean;
       respawnRequired?: boolean;
     }
-  | { ok: false; errors: string[] }
+  | {
+      ok: false;
+      errors: string[];
+      nextState?: TransactionalSettingsStore;
+      restartRequired?: boolean;
+      respawnRequired?: boolean;
+    }
 > {
   if (!canManageAdminSettings) {
     return {
@@ -783,30 +821,84 @@ export async function commitSettingsDraft(
     }
   }
 
+  if (!hasNetwork && !hasHooks) {
+    const errMsg = "Approved save folders cannot be modified directly with your current permissions.";
+    return {
+      ok: false,
+      errors: [errMsg],
+      nextState: {
+        committed: cloneSettings(state.committed),
+        draft: cloneSettings(state.draft),
+        dirtyKeys: dirty,
+        validationErrors: [errMsg],
+      },
+    };
+  }
+
+  const committedNext = cloneSettings(state.committed);
+  const applyCommittedPatch = (patch: Partial<AppSettings>) => {
+    for (const [k, v] of Object.entries(patch) as Array<
+      [keyof AppSettings, AppSettings[keyof AppSettings]]
+    >) {
+      if (v !== undefined) {
+        (committedNext as unknown as Record<string, unknown>)[k] = Array.isArray(v) ? [...v] : v;
+      }
+    }
+  };
+
   let restartRequired = false;
   let respawnRequired = false;
   if (hasNetwork) {
-    const resp = await transport.updateAdminNetwork(networkPatch);
-    if (resp.restart_required) {
-      restartRequired = true;
-    }
-    if (resp.respawn_required) {
-      respawnRequired = true;
+    try {
+      const resp = await transport.updateAdminNetwork(networkPatch);
+      if (resp.restart_required) {
+        restartRequired = true;
+      }
+      if (resp.respawn_required) {
+        respawnRequired = true;
+      }
+      applyCommittedPatch(networkPatch);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to save network settings.";
+      return {
+        ok: false,
+        errors: [msg],
+      };
     }
   }
   if (hasHooks) {
-    await transport.updateAdminHooks(hooksPatch);
+    try {
+      await transport.updateAdminHooks(hooksPatch);
+      applyCommittedPatch(hooksPatch);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to save automation settings.";
+      const nextDraft = cloneSettings(state.draft);
+      const remainingDirty = computeDirtyKeys(committedNext, nextDraft);
+      return {
+        ok: false,
+        errors: [msg],
+        restartRequired,
+        respawnRequired,
+        nextState: {
+          committed: committedNext,
+          draft: nextDraft,
+          dirtyKeys: remainingDirty,
+          validationErrors: [msg],
+        },
+      };
+    }
   }
 
-  const committedNext = cloneSettings(state.draft);
+  const nextDraft = cloneSettings(state.draft);
+  const remainingDirty = computeDirtyKeys(committedNext, nextDraft);
   return {
     ok: true,
     restartRequired,
     respawnRequired,
     nextState: {
       committed: committedNext,
-      draft: cloneSettings(committedNext),
-      dirtyKeys: [],
+      draft: nextDraft,
+      dirtyKeys: remainingDirty,
       validationErrors: [],
     },
   };

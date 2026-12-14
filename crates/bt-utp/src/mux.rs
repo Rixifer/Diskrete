@@ -448,6 +448,10 @@ impl StandardUtpMux {
         };
         if now_us >= last.saturating_add(SYN_SECRET_ROTATE_US) {
             let next = try_random_secret_32()?;
+            if let Some(mut old_prev) = self.syn_secret_prev.take() {
+                old_prev.fill(0);
+                std::hint::black_box(&old_prev);
+            }
             self.syn_secret_prev = Some(self.syn_secret_cur);
             self.syn_secret_cur = next;
             self.syn_secret_rotated_us = Some(now_us);
@@ -832,6 +836,21 @@ impl StandardUtpMux {
         self.reschedule_conn_timer(id_num);
         true
     }
+
+    fn wipe_syn_secrets(&mut self) {
+        self.syn_secret_cur.fill(0);
+        std::hint::black_box(&self.syn_secret_cur);
+        if let Some(prev) = &mut self.syn_secret_prev {
+            prev.fill(0);
+            std::hint::black_box(prev);
+        }
+    }
+}
+
+impl Drop for StandardUtpMux {
+    fn drop(&mut self) {
+        self.wipe_syn_secrets();
+    }
 }
 
 impl UtpMux for StandardUtpMux {
@@ -908,14 +927,21 @@ impl UtpMux for StandardUtpMux {
             return Ok(events);
         }
 
-        if let Some(&id_num) = self.demux.get(&(canon, pkt.header.connection_id)) {
+        let hdr_id = pkt.header.connection_id;
+        let matched_id = if pkt.header.packet_type == PacketType::Reset {
+            [hdr_id, hdr_id.wrapping_sub(1), hdr_id.wrapping_add(1)]
+                .into_iter()
+                .find_map(|probe_id| {
+                    let id_num = *self.demux.get(&(canon, probe_id))?;
+                    let conn = self.connections.get(&id_num)?;
+                    conn.is_valid_reset_conn_id(hdr_id).then_some(id_num)
+                })
+        } else {
+            self.demux.get(&(canon, hdr_id)).copied()
+        };
+
+        if let Some(id_num) = matched_id {
             if let Some(conn) = self.connections.get_mut(&id_num) {
-                if pkt.header.packet_type == PacketType::Reset
-                    && !conn.is_valid_reset_conn_id(pkt.header.connection_id)
-                {
-                    self.spoofed_resets_dropped = self.spoofed_resets_dropped.saturating_add(1);
-                    return Ok(events);
-                }
                 let was_unconfirmed = Self::is_counted_unconfirmed(conn);
                 conn.on_packet(
                     &pkt,
@@ -1486,5 +1512,18 @@ mod sec_tests {
                 "forgotten connection must emit zero packets (no ST_FIN / ST_RESET)"
             );
         }
+    }
+
+    #[test]
+    fn mux_wipes_syn_secrets_on_wipe_and_rotation() {
+        let mut mux = StandardUtpMux::new(UtpConfig {
+            rng_seed: Some(15),
+            ..UtpConfig::default()
+        });
+        mux.syn_secret_cur = [0xA5_u8; 32];
+        mux.syn_secret_prev = Some([0x5A_u8; 32]);
+        mux.wipe_syn_secrets();
+        assert_eq!(mux.syn_secret_cur, [0_u8; 32]);
+        assert_eq!(mux.syn_secret_prev, Some([0_u8; 32]));
     }
 }

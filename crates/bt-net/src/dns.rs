@@ -94,9 +94,16 @@ pub fn random_dns_tx_id() -> Result<u16, DnsError> {
     Ok(u16::from_be_bytes(buf))
 }
 
+/// Parsed DNS answer records together with the minimum answer RR TTL in seconds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DecodedDnsResponse {
+    pub addrs: Vec<IpAddr>,
+    pub min_ttl_secs: Option<u32>,
+}
+
 /// Parses an RFC 1035 DNS wire-format response message matching `expected_id`.
 pub fn decode_dns_response(expected_id: u16, msg: &[u8]) -> Result<Vec<IpAddr>, DnsError> {
-    parse_dns_response_inner(expected_id, None, None, msg)
+    parse_dns_response_inner(expected_id, None, None, msg).map(|r| r.addrs)
 }
 
 /// Strictly parses an RFC 1035 DNS wire-format response matching `expected_id`,
@@ -108,6 +115,17 @@ pub fn decode_dns_response_for_query(
     msg: &[u8],
 ) -> Result<Vec<IpAddr>, DnsError> {
     parse_dns_response_inner(expected_id, Some(expected_host), Some(expected_qtype), msg)
+        .map(|r| r.addrs)
+}
+
+/// Same as [`decode_dns_response_for_query`], also returning the minimum answer RR TTL.
+pub(crate) fn decode_dns_response_for_query_with_ttl(
+    expected_id: u16,
+    expected_host: &str,
+    expected_qtype: u16,
+    msg: &[u8],
+) -> Result<DecodedDnsResponse, DnsError> {
+    parse_dns_response_inner(expected_id, Some(expected_host), Some(expected_qtype), msg)
 }
 
 fn parse_dns_response_inner(
@@ -115,7 +133,7 @@ fn parse_dns_response_inner(
     expected_host: Option<&str>,
     expected_qtype: Option<u16>,
     msg: &[u8],
-) -> Result<Vec<IpAddr>, DnsError> {
+) -> Result<DecodedDnsResponse, DnsError> {
     if msg.len() < 12 || msg.len() > MAX_DNS_MESSAGE_BYTES {
         return Err(DnsError::UpstreamError(format!(
             "invalid DNS response length {}",
@@ -177,7 +195,10 @@ fn parse_dns_response_inner(
 
     let rcode = flags & 0x000F;
     if rcode == 3 {
-        return Ok(Vec::new());
+        return Ok(DecodedDnsResponse {
+            addrs: Vec::new(),
+            min_ttl_secs: None,
+        });
     }
     if rcode != 0 {
         return Err(DnsError::UpstreamError(format!(
@@ -186,10 +207,20 @@ fn parse_dns_response_inner(
     }
 
     let mut addrs = Vec::new();
+    let mut min_ttl_secs: Option<u32> = None;
     for _ in 0..ancount {
         pos = skip_dns_name(msg, pos)?;
         let rtype = read_u16_be(msg, pos)?;
         let rclass = read_u16_be(msg, pos.saturating_add(2))?;
+        let ttl_hi = read_u16_be(msg, pos.saturating_add(4))?;
+        let ttl_lo = read_u16_be(msg, pos.saturating_add(6))?;
+        let raw_ttl = (u32::from(ttl_hi) << 16) | u32::from(ttl_lo);
+        // RFC 2181 Section 8: treat TTLs with the high-order bit set as zero.
+        let ttl = if (raw_ttl & 0x8000_0000) != 0 {
+            0
+        } else {
+            raw_ttl
+        };
         let rdlength = usize::from(read_u16_be(msg, pos.saturating_add(8))?);
         let rdata_start = pos
             .checked_add(10)
@@ -212,6 +243,7 @@ fn parse_dns_response_inner(
                 if !addrs.contains(&ip) {
                     addrs.push(ip);
                 }
+                min_ttl_secs = Some(min_ttl_secs.map_or(ttl, |cur| cur.min(ttl)));
             } else if allow_type && rtype == DNS_TYPE_AAAA && rdlength == 16 {
                 let raw = msg
                     .get(rdata_start..rdata_end)
@@ -223,12 +255,16 @@ fn parse_dns_response_inner(
                 if !addrs.contains(&ip) {
                     addrs.push(ip);
                 }
+                min_ttl_secs = Some(min_ttl_secs.map_or(ttl, |cur| cur.min(ttl)));
             }
         }
         pos = rdata_end;
     }
 
-    Ok(addrs)
+    Ok(DecodedDnsResponse {
+        addrs,
+        min_ttl_secs,
+    })
 }
 
 fn read_u16_be(buf: &[u8], offset: usize) -> Result<u16, DnsError> {
@@ -590,6 +626,12 @@ struct PooledDnsEntry {
     inserted_at: Instant,
 }
 
+/// Idle streams removed from a [`PersistentDnsPool`] by
+/// [`PersistentDnsPool::take_idle_for_teardown`]; dropping it closes them.
+pub(crate) struct DrainedDnsPool {
+    _idle: BTreeMap<DnsPoolKey, VecDeque<PooledDnsEntry>>,
+}
+
 /// Bounded persistent TLS session cache for DoT (RFC 7858) and DoH (RFC 8484)
 /// connections, isolated by [`DnsPoolKey`] (`compartment_tag`, endpoint, SNI).
 pub struct PersistentDnsPool {
@@ -712,6 +754,25 @@ impl PersistentDnsPool {
         guard.clear();
     }
 
+    /// Empties the pool and advances the clear generation, handing the pooled streams back to
+    /// the caller instead of dropping them here.
+    ///
+    /// Kill-switch teardown calls this inside its reconcile critical section, before the socket
+    /// epoch advances, so nobody can observe `KillSwitchEngaged` while idle DoT/DoH sessions are
+    /// still pooled. Dropping a pooled stream re-enters the kill-switch socket registry, so the
+    /// caller must drop the returned batch only after releasing its own locks.
+    #[must_use = "drop the batch after releasing locks; dropping it closes the pooled streams"]
+    pub(crate) fn take_idle_for_teardown(&self) -> DrainedDnsPool {
+        let mut guard = self
+            .idle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        DrainedDnsPool {
+            _idle: std::mem::take(&mut *guard),
+        }
+    }
+
     fn evict_expired_locked(
         guard: &mut BTreeMap<DnsPoolKey, VecDeque<PooledDnsEntry>>,
         ttl: Duration,
@@ -731,6 +792,17 @@ pub async fn exchange_dot_query_on_stream(
     host: &str,
     qtype: u16,
 ) -> Result<Vec<IpAddr>, DnsError> {
+    exchange_dot_query_on_stream_with_ttl(tls_stream, tx_id, host, qtype)
+        .await
+        .map(|r| r.addrs)
+}
+
+pub(crate) async fn exchange_dot_query_on_stream_with_ttl(
+    tls_stream: &mut RustlsTransportStream,
+    tx_id: u16,
+    host: &str,
+    qtype: u16,
+) -> Result<DecodedDnsResponse, DnsError> {
     let query = encode_dns_query(tx_id, host, qtype)?;
     let query_len = u16::try_from(query.len())
         .map_err(|_| DnsError::UpstreamError("DNS query exceeds 64 KiB".to_owned()))?;
@@ -757,7 +829,7 @@ pub async fn exchange_dot_query_on_stream(
     read_exact_stream(tls_stream, &mut resp)
         .await
         .map_err(map_net_to_dns_err)?;
-    decode_dns_response_for_query(tx_id, host, qtype, &resp)
+    decode_dns_response_for_query_with_ttl(tx_id, host, qtype, &resp)
 }
 
 /// Executes a single DNS-over-TLS (RFC 7858) query over a compartment-bound stream.
@@ -769,9 +841,11 @@ pub async fn exchange_dot_query(
     host: &str,
     qtype: u16,
 ) -> Result<Vec<IpAddr>, DnsError> {
-    let mut tls_stream = RustlsTransportStream::connect(stream, tls, &endpoint.tls_server_name)
-        .await
-        .map_err(map_net_to_dns_err)?;
+    let dot_tls = tls.for_dot();
+    let mut tls_stream =
+        RustlsTransportStream::connect(stream, &dot_tls, &endpoint.tls_server_name)
+            .await
+            .map_err(map_net_to_dns_err)?;
     let res = exchange_dot_query_on_stream(&mut tls_stream, tx_id, host, qtype).await;
     let _ = tls_stream.shutdown().await;
     res
@@ -787,6 +861,26 @@ pub async fn exchange_doh_query_on_stream(
     qtype: u16,
     request_keep_alive: bool,
 ) -> Result<(Vec<IpAddr>, bool), DnsError> {
+    let (decoded, keep_alive) = exchange_doh_query_on_stream_with_ttl(
+        tls_stream,
+        endpoint,
+        tx_id,
+        host,
+        qtype,
+        request_keep_alive,
+    )
+    .await?;
+    Ok((decoded.addrs, keep_alive))
+}
+
+pub(crate) async fn exchange_doh_query_on_stream_with_ttl(
+    tls_stream: &mut RustlsTransportStream,
+    endpoint: &DohEndpoint,
+    tx_id: u16,
+    host: &str,
+    qtype: u16,
+    request_keep_alive: bool,
+) -> Result<(DecodedDnsResponse, bool), DnsError> {
     let query = encode_dns_query(tx_id, host, qtype)?;
     let path = validate_http_request_target(&endpoint.path).map_err(map_net_to_dns_err)?;
     if endpoint.host_header.bytes().any(|b| b <= 0x20 || b == 0x7f) {
@@ -826,8 +920,8 @@ pub async fn exchange_doh_query_on_stream(
             resp.status
         )));
     }
-    let ips = decode_dns_response_for_query(tx_id, host, qtype, &resp.body)?;
-    Ok((ips, resp.keep_alive))
+    let decoded = decode_dns_response_for_query_with_ttl(tx_id, host, qtype, &resp.body)?;
+    Ok((decoded, resp.keep_alive))
 }
 
 /// Executes a single DNS-over-HTTPS (RFC 8484 POST `application/dns-message`) query
@@ -1309,5 +1403,249 @@ mod dns_hardening_tests {
         // Stale generation checkin must be rejected.
         pool_arc.checkin_for_generation(key.clone(), tls4, gen_before);
         assert_eq!(pool_arc.idle_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn exchange_dot_query_negotiates_dot_alpn_and_parses_ttl() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use rcgen::{CertificateParams, KeyPair};
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use tokio::sync::Notify;
+
+        use crate::tls::{RustlsServerStream, StrictTlsConfig, extract_cert_spki_sha256};
+
+        let mut params = CertificateParams::new(vec!["dot.example".to_owned()])
+            .unwrap_or_else(|e| panic!("cert params: {e}"));
+        params.not_before = rcgen::date_time_ymd(2020, 1, 1);
+        params.not_after = rcgen::date_time_ymd(2035, 1, 1);
+        let kp = KeyPair::generate().unwrap_or_else(|e| panic!("keypair: {e}"));
+        let cert = params
+            .self_signed(&kp)
+            .unwrap_or_else(|e| panic!("self-signed: {e}"));
+        let cert_der = CertificateDer::from(cert.der().to_vec());
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(kp.serialize_der()));
+        let spki = extract_cert_spki_sha256(cert_der.as_ref()).unwrap_or_else(|| panic!("spki"));
+
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut srv_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap_or_else(|e| panic!("srv versions: {e}"))
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .unwrap_or_else(|e| panic!("srv cert: {e}"));
+        // Server accepts both `dot` and `http/1.1`, preferring `dot` if offered;
+        // if DoT mistakenly advertised `http/1.1`, `alpn_protocol()` would be `http/1.1`!
+        srv_cfg.alpn_protocols = vec![b"http/1.1".to_vec(), b"dot".to_vec()];
+        let srv_cfg = Arc::new(srv_cfg);
+        let cli_cfg = StrictTlsConfig::with_pinned_spki_sha256(spki)
+            .unwrap_or_else(|e| panic!("cli cfg: {e}"));
+
+        struct MemDotPipe {
+            rx: Arc<Mutex<VecDeque<u8>>>,
+            rx_closed: Arc<AtomicBool>,
+            rx_notify: Arc<Notify>,
+            tx: Arc<Mutex<VecDeque<u8>>>,
+            tx_closed: Arc<AtomicBool>,
+            tx_notify: Arc<Notify>,
+        }
+        impl TransportStream for MemDotPipe {
+            fn read<'a>(
+                &'a mut self,
+                buf: &'a mut [u8],
+            ) -> bt_sim::BoxFuture<'a, Result<usize, NetError>> {
+                Box::pin(async move {
+                    loop {
+                        let n = self.rx_notify.notified();
+                        tokio::pin!(n);
+                        n.as_mut().enable();
+                        {
+                            let mut q = self
+                                .rx
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if !q.is_empty() {
+                                let take = q.len().min(buf.len());
+                                for d in buf.iter_mut().take(take) {
+                                    if let Some(b) = q.pop_front() {
+                                        *d = b;
+                                    }
+                                }
+                                return Ok(take);
+                            }
+                            if self.rx_closed.load(Ordering::Acquire) {
+                                return Ok(0);
+                            }
+                        }
+                        n.await;
+                    }
+                })
+            }
+            fn write<'a>(
+                &'a mut self,
+                buf: &'a [u8],
+            ) -> bt_sim::BoxFuture<'a, Result<usize, NetError>> {
+                Box::pin(async move {
+                    self.tx
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .extend(buf);
+                    self.tx_notify.notify_waiters();
+                    Ok(buf.len())
+                })
+            }
+            fn flush(&mut self) -> bt_sim::BoxFuture<'_, Result<(), NetError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn shutdown(&mut self) -> bt_sim::BoxFuture<'_, Result<(), NetError>> {
+                Box::pin(async {
+                    self.tx_closed.store(true, Ordering::Release);
+                    self.tx_notify.notify_waiters();
+                    Ok(())
+                })
+            }
+            fn local_addr(&self) -> Result<SocketAddr, NetError> {
+                Ok(SocketAddr::from(([127, 0, 0, 1], 10853)))
+            }
+            fn peer_addr(&self) -> Result<SocketAddr, NetError> {
+                Ok(SocketAddr::from(([127, 0, 0, 1], 853)))
+            }
+        }
+
+        let a_to_b = Arc::new(Mutex::new(VecDeque::new()));
+        let b_to_a = Arc::new(Mutex::new(VecDeque::new()));
+        let a_closed = Arc::new(AtomicBool::new(false));
+        let b_closed = Arc::new(AtomicBool::new(false));
+        let a_notify = Arc::new(Notify::new());
+        let b_notify = Arc::new(Notify::new());
+        let cli_pipe: Box<dyn TransportStream> = Box::new(MemDotPipe {
+            rx: Arc::clone(&b_to_a),
+            rx_closed: Arc::clone(&b_closed),
+            rx_notify: Arc::clone(&b_notify),
+            tx: Arc::clone(&a_to_b),
+            tx_closed: Arc::clone(&a_closed),
+            tx_notify: Arc::clone(&a_notify),
+        });
+        let srv_pipe: Box<dyn TransportStream> = Box::new(MemDotPipe {
+            rx: a_to_b,
+            rx_closed: a_closed,
+            rx_notify: a_notify,
+            tx: b_to_a,
+            tx_closed: b_closed,
+            tx_notify: b_notify,
+        });
+
+        let srv_task = tokio::spawn(async move {
+            let Ok(mut tls) = RustlsServerStream::accept(srv_pipe, srv_cfg).await else {
+                panic!("server accept");
+            };
+            let negotiated = tls.alpn_protocol().map(<[u8]>::to_vec);
+            let mut len_buf = [0_u8; 2];
+            read_exact_stream(&mut tls, &mut len_buf)
+                .await
+                .unwrap_or_else(|e| panic!("read len: {e}"));
+            let qlen = usize::from(u16::from_be_bytes(len_buf));
+            let mut q = vec![0_u8; qlen];
+            read_exact_stream(&mut tls, &mut q)
+                .await
+                .unwrap_or_else(|e| panic!("read query: {e}"));
+
+            let mut resp = Vec::new();
+            resp.extend_from_slice(&[
+                *q.first().unwrap_or(&0),
+                *q.get(1).unwrap_or(&0),
+                0x81,
+                0x80,
+                0,
+                1,
+                0,
+                1,
+                0,
+                0,
+                0,
+                0,
+            ]);
+            if let Some(qsec) = q.get(12..) {
+                resp.extend_from_slice(qsec);
+            }
+            resp.extend_from_slice(&[0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01]);
+            resp.extend_from_slice(&42_u32.to_be_bytes()); // TTL = 42s
+            resp.extend_from_slice(&[0, 4, 93, 184, 216, 34]);
+            let rlen = u16::try_from(resp.len()).unwrap_or(0);
+            let mut framed = Vec::with_capacity(resp.len().saturating_add(2));
+            framed.extend_from_slice(&rlen.to_be_bytes());
+            framed.extend_from_slice(&resp);
+            write_all_stream(&mut tls, &framed)
+                .await
+                .unwrap_or_else(|e| panic!("write resp: {e}"));
+            let _ = tls.flush().await;
+            negotiated
+        });
+
+        let ep = DotEndpoint {
+            connect_addr: SocketAddr::from(([127, 0, 0, 1], 853)),
+            tls_server_name: "dot.example".to_owned(),
+        };
+        let ips = exchange_dot_query(cli_pipe, &cli_cfg, &ep, 0xCAFE, "example.org", DNS_TYPE_A)
+            .await
+            .unwrap_or_else(|e| panic!("dot query: {e}"));
+        assert_eq!(ips, vec![IpAddr::from([93, 184, 216, 34])]);
+
+        let negotiated_alpn = srv_task.await.unwrap_or(None);
+        assert_eq!(negotiated_alpn.as_deref(), Some(b"dot".as_slice()));
+    }
+
+    #[test]
+    fn decode_dns_response_with_ttl_extracts_min_ttl_and_treats_msb_as_zero() {
+        let q = encode_dns_query(0x1357, "ttl.example", DNS_TYPE_A)
+            .unwrap_or_else(|e| panic!("encode: {e}"));
+        let qsec = q.get(12..).unwrap_or(&[]);
+
+        let mut resp = Vec::new();
+        resp.extend_from_slice(&0x1357_u16.to_be_bytes());
+        resp.extend_from_slice(&0x8180_u16.to_be_bytes());
+        resp.extend_from_slice(&1_u16.to_be_bytes());
+        resp.extend_from_slice(&2_u16.to_be_bytes());
+        resp.extend_from_slice(&0_u16.to_be_bytes());
+        resp.extend_from_slice(&0_u16.to_be_bytes());
+        resp.extend_from_slice(qsec);
+        // Answer 1: TTL = 120s
+        resp.extend_from_slice(&[0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01]);
+        resp.extend_from_slice(&120_u32.to_be_bytes());
+        resp.extend_from_slice(&[0, 4, 203, 0, 113, 1]);
+        // Answer 2: TTL = 15s
+        resp.extend_from_slice(&[0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01]);
+        resp.extend_from_slice(&15_u32.to_be_bytes());
+        resp.extend_from_slice(&[0, 4, 203, 0, 113, 2]);
+
+        let decoded =
+            decode_dns_response_for_query_with_ttl(0x1357, "ttl.example", DNS_TYPE_A, &resp)
+                .unwrap_or_else(|e| panic!("decode: {e}"));
+        assert_eq!(
+            decoded.addrs,
+            vec![
+                IpAddr::from([203, 0, 113, 1]),
+                IpAddr::from([203, 0, 113, 2])
+            ]
+        );
+        assert_eq!(decoded.min_ttl_secs, Some(15));
+
+        // RFC 2181: MSB set in TTL must be treated as 0.
+        let mut resp_msb = Vec::new();
+        resp_msb.extend_from_slice(&0x1357_u16.to_be_bytes());
+        resp_msb.extend_from_slice(&0x8180_u16.to_be_bytes());
+        resp_msb.extend_from_slice(&1_u16.to_be_bytes());
+        resp_msb.extend_from_slice(&1_u16.to_be_bytes());
+        resp_msb.extend_from_slice(&0_u16.to_be_bytes());
+        resp_msb.extend_from_slice(&0_u16.to_be_bytes());
+        resp_msb.extend_from_slice(qsec);
+        resp_msb.extend_from_slice(&[0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01]);
+        resp_msb.extend_from_slice(&0x8000_003C_u32.to_be_bytes());
+        resp_msb.extend_from_slice(&[0, 4, 203, 0, 113, 3]);
+        let decoded_msb =
+            decode_dns_response_for_query_with_ttl(0x1357, "ttl.example", DNS_TYPE_A, &resp_msb)
+                .unwrap_or_else(|e| panic!("decode msb: {e}"));
+        assert_eq!(decoded_msb.min_ttl_secs, Some(0));
     }
 }

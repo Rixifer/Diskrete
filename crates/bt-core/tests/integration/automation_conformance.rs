@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bt_bencode::BencodeValue;
 use bt_core::{
     AltSpeedScheduler, AutomationError, AutomationManager, BandwidthLimits, CategoryConfig,
-    DiskSpacePolicy, OsDiskSpaceProbe, RssAutoDownloader, RssConfig, RssEpisodeFilter,
+    DiskSpacePolicy, OsDiskSpaceProbe, QueueConfig, RssAutoDownloader, RssConfig, RssEpisodeFilter,
     RssFeedConfig, RssRule, SessionConfig, SessionHandle, SessionOptions, SessionSupervisor,
     SimDiskSpaceProbe, SwarmDisk, TorrentMetadataUpdate, WatchFolderOutcomeKind, WatchFolderRule,
     WatchFolderScanner, extract_season_episode, parse_rss_or_atom, verify_pre_start_disk_space,
@@ -1110,5 +1110,402 @@ async fn rss_pool_isolates_feeds_unpools_torrent_items_and_clears() {
     assert_eq!(downloader.pool_idle_count(), 0);
 
     srv_task.abort();
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn m27_rss_poller_precompiles_rules_and_bounds_failed_guid_counts() {
+    let harness = SimNetHarness::new(0x8550_4D27);
+    let clock = SimClock::new();
+    let client_ip = IpAddr::V4(Ipv4Addr::new(10, 92, 0, 2));
+    let feed_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 92));
+    harness.add_interface("eth0", vec![client_ip]);
+    harness.add_interface("rss_srv", vec![feed_ip]);
+    harness.add_dns_record("m27.example.org", vec![feed_ip]);
+
+    let rss_tr = harness.transport(
+        CompartmentPolicy::Clearnet {
+            dns_policy: DnsPolicy::InterfaceDnsOnly,
+        },
+        "rss_srv",
+        empty_tls(),
+    );
+    let mut listener = must(rss_tr.listen_tcp(8082).await, "listen");
+    let srv_task = tokio::spawn(async move {
+        let feed_xml = br#"<rss version="2.0"><channel>
+<item><title>Debian 12.1 x64</title><guid>g-match-1</guid><link>http://m27.example.org:8082/ok.torrent</link></item>
+<item><title>Debian 12.1 beta</title><guid>g-neg-2</guid><link>http://m27.example.org:8082/neg.torrent</link></item>
+<item><title>Ubuntu 24.04 x64</title><guid>g-nomatch-3</guid><link>http://m27.example.org:8082/other.torrent</link></item>
+</channel></rss>"#;
+        let torrent_bytes = build_v1_torrent_bytes("m27.bin", 0x77, 16_384);
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let t_bytes = torrent_bytes.clone();
+            tokio::spawn(async move {
+                let mut buf = [0_u8; 4096];
+                if let Ok(n) = stream.read(&mut buf).await
+                    && n > 0
+                {
+                    let req = String::from_utf8_lossy(buf.get(..n).unwrap_or(&[]));
+                    let path = req
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("");
+                    let body: &[u8] = if path.contains("ok.torrent") {
+                        &t_bytes
+                    } else {
+                        feed_xml
+                    };
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    write_all_stream(&mut *stream, hdr.as_bytes()).await;
+                    write_all_stream(&mut *stream, body).await;
+                    let _ = stream.flush().await;
+                }
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    let (session, _disk, _backend) = spawn_sim_session(
+        &harness,
+        &clock,
+        "eth0",
+        client_ip,
+        &["/downloads"],
+        &[],
+        0x8550_4D28,
+    )
+    .await;
+    let mgr = AutomationManager::new(Arc::new(SimDiskSpaceProbe::new(Some(100_000_000))));
+    must(
+        mgr.set_rss_config(
+            vec![RssFeedConfig {
+                url: "http://m27.example.org:8082/feed.xml".to_owned(),
+                name: Some("M27".to_owned()),
+                enabled: true,
+                refresh_interval_secs: 60,
+            }],
+            vec![
+                RssRule {
+                    id: "match-disabled".to_owned(),
+                    name: "DisabledRule".to_owned(),
+                    enabled: false,
+                    feed_urls: Vec::new(),
+                    must_contain: "Debian".to_owned(),
+                    must_not_contain: String::new(),
+                    use_regex: true,
+                    ignore_case: false,
+                    episode_filter: None,
+                    category: None,
+                    tags: Default::default(),
+                    save_path: Some("/downloads".to_owned()),
+                    auto_tmm: false,
+                    add_paused: true,
+                },
+                RssRule {
+                    id: "debian-release".to_owned(),
+                    name: "DebianRelease".to_owned(),
+                    enabled: true,
+                    feed_urls: Vec::new(),
+                    must_contain: r"^Debian\s+\d+\.\d+".to_owned(),
+                    must_not_contain: "beta".to_owned(),
+                    use_regex: true,
+                    ignore_case: true,
+                    episode_filter: None,
+                    category: None,
+                    tags: Default::default(),
+                    save_path: Some("/downloads".to_owned()),
+                    auto_tmm: false,
+                    add_paused: true,
+                },
+            ],
+        ),
+        "set rss",
+    );
+
+    let client_tr = Arc::new(harness.transport(
+        CompartmentPolicy::Clearnet {
+            dns_policy: DnsPolicy::InterfaceDnsOnly,
+        },
+        "eth0",
+        empty_tls(),
+    ));
+    let cfg = RssConfig {
+        max_seen_guids: 3,
+        ..RssConfig::default()
+    };
+    let mut downloader = RssAutoDownloader::new(client_tr, cfg);
+
+    // Bounded failed_guid_counts: inserting 10 distinct failing GUIDs caps map length at max_seen_guids (3).
+    for idx in 0..10 {
+        let _ = downloader.record_failed_guid(format!("fail-{idx}"));
+    }
+    assert_eq!(downloader.failed_guid_len(), 3);
+    assert_eq!(downloader.failure_count_for_guid("fail-0"), 0);
+    assert_eq!(downloader.failure_count_for_guid("fail-9"), 1);
+
+    let rep = downloader.poll_once(&session, &mgr).await;
+    assert_eq!(rep.items_seen, 3);
+    assert_eq!(rep.matched, 1, "only non-beta Debian item should match");
+    assert_eq!(rep.added_torrents.len(), 1);
+
+    srv_task.abort();
+    session.shutdown().await;
+}
+
+fn build_v1_torrent_with_tracker(
+    name: &str,
+    seed_byte: u8,
+    payload_len: usize,
+    announce: &str,
+) -> TorrentMetainfo {
+    let data = vec![seed_byte; payload_len];
+    let piece_len = 16_384_usize;
+    let mut pieces = Vec::new();
+    for ch in data.chunks(piece_len) {
+        let digest: [u8; 20] = Sha1::digest(ch).into();
+        pieces.extend_from_slice(&digest);
+    }
+
+    let mut info = BTreeMap::new();
+    info.insert(
+        b"length".to_vec(),
+        BencodeValue::Int(i64::try_from(payload_len).unwrap_or(0)),
+    );
+    info.insert(
+        b"name".to_vec(),
+        BencodeValue::Bytes(name.as_bytes().to_vec()),
+    );
+    info.insert(
+        b"piece length".to_vec(),
+        BencodeValue::Int(i64::try_from(piece_len).unwrap_or(16_384)),
+    );
+    info.insert(b"pieces".to_vec(), BencodeValue::Bytes(pieces));
+
+    let mut root = BTreeMap::new();
+    root.insert(
+        b"announce".to_vec(),
+        BencodeValue::Bytes(announce.as_bytes().to_vec()),
+    );
+    root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+    let raw = bt_bencode::encode_value(&BencodeValue::Dict(root));
+    parse_v1(&raw)
+}
+
+#[tokio::test]
+async fn m26_and_l8_queue_enforcement_slot_promotion_and_bulk_trackers() {
+    let harness = SimNetHarness::new(0x0026_0008);
+    let clock = SimClock::new();
+    let if_name = "eth0";
+    let bind_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 1, 20));
+    harness.add_interface(if_name, vec![bind_ip]);
+    let transport = Arc::new(harness.transport(
+        CompartmentPolicy::Clearnet {
+            dns_policy: DnsPolicy::InterfaceDnsOnly,
+        },
+        if_name,
+        empty_tls(),
+    ));
+
+    let seed1_bytes = vec![0x31_u8; 16_384];
+    let seed2_bytes = vec![0x32_u8; 16_384];
+    let mut sim_disk = SimDisk::new(SimDiskConfig::default(), 0x26_0001);
+    sim_disk.set_mounted("/dl", true);
+    let _ = sim_disk.write_at("/dl", "seed1.bin", 0, &seed1_bytes);
+    let _ = sim_disk.write_at("/dl", "seed2.bin", 0, &seed2_bytes);
+    let _ = sim_disk.fsync_all("/dl");
+
+    let backend = Arc::new(SimStorageBackend::new(sim_disk));
+    let clock_dyn: Arc<dyn Clock> = Arc::new(clock.clone());
+    let disk = Arc::new(BtDiskEngine::with_backend(
+        DiskConfig {
+            probe_io_uring: false,
+            io_threads: 1,
+            hash_threads: 1,
+            ..DiskConfig::default()
+        },
+        Arc::clone(&backend) as Arc<dyn bt_disk::StorageBackend>,
+        Arc::clone(&clock_dyn),
+    ));
+    let state = Arc::new(EphemeralStateStore::new_locked());
+    let mut opts = SessionOptions::new(
+        SessionConfig {
+            swarm_shards: 4,
+            max_connections: 32,
+            max_half_open: 16,
+            ..SessionConfig::default()
+        },
+        empty_tls(),
+    );
+    opts.listen_port = 0;
+    opts.enable_dht = false;
+    opts.rng_seed = Some(0x26_0002);
+    opts.queue_config = QueueConfig {
+        max_active_downloads: 1,
+        max_active_seeds: 1,
+        max_active_checking: 1,
+        slow_download_threshold_bps: 2_048,
+        slow_upload_threshold_bps: 1_024,
+        slow_grace_ms: 60_000,
+        low_seed_priority_boost: false,
+    };
+
+    let session = must(
+        SessionSupervisor::start(
+            opts,
+            clock_dyn,
+            transport,
+            Arc::clone(&disk) as Arc<dyn SwarmDisk>,
+            state,
+        )
+        .await,
+        "SessionSupervisor::start",
+    );
+
+    let meta_dl1 =
+        build_v1_torrent_with_tracker("dl1.bin", 0x11, 16_384, "http://tr1.example.org/announce");
+    let meta_dl2 =
+        build_v1_torrent_with_tracker("dl2.bin", 0x22, 16_384, "http://tr2.example.org/announce");
+    let meta_s1 =
+        build_v1_torrent_with_tracker("seed1.bin", 0x31, 16_384, "http://tr3.example.org/announce");
+    let meta_s2 =
+        build_v1_torrent_with_tracker("seed2.bin", 0x32, 16_384, "http://tr4.example.org/announce");
+
+    let dl1 = TorrentId(101);
+    let dl2 = TorrentId(102);
+    must(
+        session
+            .add_torrent(dl1, "/dl".to_owned(), meta_dl1, Vec::new(), None)
+            .await,
+        "add dl1",
+    );
+    must(
+        session
+            .add_torrent(dl2, "/dl".to_owned(), meta_dl2, Vec::new(), None)
+            .await,
+        "add dl2",
+    );
+
+    // 1. Download active-slot enforcement: max_active_downloads = 1 -> dl1 active, dl2 queue_paused.
+    let sched0 = session.evaluate_queue_and_share_limits().await;
+    assert_eq!(sched0.active_downloads.len(), 1);
+    assert!(sched0.active_downloads.contains(&dl1));
+    assert!(!sched0.active_downloads.contains(&dl2));
+
+    let dl1_idx = session.lookup_by_id(dl1);
+    let dl2_idx = session.lookup_by_id(dl2);
+    assert!(dl1_idx.is_some_and(|e| e.inbound_accept_enabled));
+    assert!(
+        dl2_idx.is_some_and(|e| !e.inbound_accept_enabled),
+        "queued torrent must block inbound peers while queue_paused"
+    );
+    let dl2_status = session.torrent_status(dl2).await;
+    assert!(
+        dl2_status.is_some_and(|s| !s.paused),
+        "queue_paused must NOT overwrite user paused=false"
+    );
+
+    // 2. Slow-inactive grace (60s): dl1 becomes slow_inactive and yields slot, promoting dl2!
+    clock.advance_ms(65_000);
+    let sched1 = session.evaluate_queue_and_share_limits().await;
+    assert!(sched1.slow_inactive.contains(&dl1));
+    assert!(
+        sched1.active_downloads.contains(&dl2),
+        "dl2 must be promoted when dl1 enters slow_inactive"
+    );
+    assert!(
+        session
+            .lookup_by_id(dl2)
+            .is_some_and(|e| e.inbound_accept_enabled),
+        "promoted torrent dl2 must re-enable inbound accept"
+    );
+
+    // 3. Seed active-slot cap (max_active_seeds = 1): recheck seed1 & seed2 to finish, then evaluate.
+    let s1 = TorrentId(103);
+    let s2 = TorrentId(104);
+    must(
+        session
+            .add_torrent(s1, "/dl".to_owned(), meta_s1, Vec::new(), None)
+            .await,
+        "add s1",
+    );
+    must(
+        session
+            .add_torrent(s2, "/dl".to_owned(), meta_s2, Vec::new(), None)
+            .await,
+        "add s2",
+    );
+    let _ = session.recheck_torrent(s1).await;
+    let _ = session.recheck_torrent(s2).await;
+    for _ in 0..50 {
+        let st1 = session.torrent_status(s1).await;
+        let st2 = session.torrent_status(s2).await;
+        if st1.is_some_and(|s| s.is_finished) && st2.is_some_and(|s| s.is_finished) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let sched_seed = session.evaluate_queue_and_share_limits().await;
+    assert_eq!(sched_seed.active_seeds.len(), 1);
+    assert!(
+        (sched_seed.active_seeds.contains(&s1) ^ sched_seed.active_seeds.contains(&s2)),
+        "exactly one seed may hold the 1 active seed slot"
+    );
+    let (active_seed, queued_seed) = if sched_seed.active_seeds.contains(&s1) {
+        (s1, s2)
+    } else {
+        (s2, s1)
+    };
+    assert!(
+        session
+            .lookup_by_id(active_seed)
+            .is_some_and(|e| e.inbound_accept_enabled)
+    );
+    assert!(
+        session
+            .lookup_by_id(queued_seed)
+            .is_some_and(|e| !e.inbound_accept_enabled)
+    );
+
+    // Pausing active_seed promotes queued_seed on next queue evaluation.
+    must(
+        session.pause_torrent(active_seed).await,
+        "pause active seed",
+    );
+    let sched_after_pause = session.evaluate_queue_and_share_limits().await;
+    assert!(sched_after_pause.active_seeds.contains(&queued_seed));
+    assert!(
+        session
+            .lookup_by_id(queued_seed)
+            .is_some_and(|e| e.inbound_accept_enabled)
+    );
+
+    // 4. L8 bulk tracker collection matches per-torrent tracker queries across shards.
+    let all_trackers = session.list_all_torrent_trackers().await;
+    assert_eq!(all_trackers.len(), 4);
+    for (tid, expected_host) in [
+        (dl1, "tr1.example.org"),
+        (dl2, "tr2.example.org"),
+        (s1, "tr3.example.org"),
+        (s2, "tr4.example.org"),
+    ] {
+        let single = session.torrent_trackers(tid).await;
+        let bulk = all_trackers.get(&tid);
+        assert!(bulk.is_some(), "missing torrent {tid:?} in bulk trackers");
+        assert_eq!(
+            bulk.map(|v| v.iter().map(|t| t.url.clone()).collect::<Vec<_>>()),
+            single.map(|v| v.iter().map(|t| t.url.clone()).collect::<Vec<_>>())
+        );
+        assert!(
+            bulk.is_some_and(|v| v.iter().any(|t| t.url.contains(expected_host))),
+            "expected {expected_host} in bulk trackers for {tid:?}"
+        );
+    }
+
     session.shutdown().await;
 }

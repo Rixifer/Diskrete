@@ -119,6 +119,16 @@ export const TrackerManagerModal: React.FC<TrackerManagerModalProps> = ({
   const newPasskeyRef = useRef<HTMLInputElement | null>(null);
   const removeDomainRef = useRef<HTMLInputElement | null>(null);
   const policyDomainRef = useRef<HTMLInputElement | null>(null);
+  const modalSessionRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      modalSessionRef.current += 1;
+    };
+  }, []);
 
   const [tab, setTab] = useState<TrackerModalTab>("summary");
   const [summaryLoading, setSummaryLoading] = useState(false);
@@ -154,8 +164,9 @@ export const TrackerManagerModal: React.FC<TrackerManagerModalProps> = ({
   const [policyDomainError, setPolicyDomainError] = useState<string | null>(null);
   const [policySaving, setPolicySaving] = useState(false);
 
-  const refreshData = async () => {
+  const refreshData = async (syncInitialPolicy = false) => {
     if (!transport.getTrackerSummary && !transport.getTrackerPolicies) return;
+    const sessionId = modalSessionRef.current;
     setSummaryLoading(true);
     setSummaryError(null);
     try {
@@ -165,34 +176,55 @@ export const TrackerManagerModal: React.FC<TrackerManagerModalProps> = ({
           ? transport.getTrackerPolicies()
           : Promise.resolve({ policies: [], applied_torrents: 0 }),
       ]);
+      if (!mountedRef.current || modalSessionRef.current !== sessionId) return;
       setDomains(sumResp.domains);
       setPolicies(polResp.policies);
+      if (syncInitialPolicy) {
+        const cleanInitial = initialDomainFilter.trim().toLowerCase();
+        const matchingPolicy = cleanInitial
+          ? polResp.policies.find((p) => p.domain.toLowerCase() === cleanInitial) ?? null
+          : null;
+        populatePolicyEditor(initialDomainFilter, matchingPolicy);
+      }
     } catch (err: unknown) {
+      if (!mountedRef.current || modalSessionRef.current !== sessionId) return;
       setSummaryError(err instanceof Error ? err.message : "Failed to load tracker summary");
     } finally {
-      setSummaryLoading(false);
+      if (mountedRef.current && modalSessionRef.current === sessionId) {
+        setSummaryLoading(false);
+      }
     }
   };
 
   useEffect(() => {
+    modalSessionRef.current += 1;
     if (!open) {
       // Clear any typed tracker passkey from React state as soon as the modal closes.
       setNewPasskey("");
       setShowPasskey(false);
       return;
     }
+    setFromDomain(initialDomainFilter);
+    setToDomain("");
+    setPasskeyDomain(initialDomainFilter);
+    setRemoveDomain(initialDomainFilter);
+    setBatchSubmitting(false);
+    setPolicySaving(false);
     setPreviewReport(null);
     setBatchError(null);
     setBatchFieldErrors({});
     setNewPasskey("");
     setShowPasskey(false);
-    setPolicyError(null);
-    setPolicyDomainError(null);
     setDomainQuery("");
     setHealthFilter("all");
-    void refreshData();
+    const cleanInitial = initialDomainFilter.trim().toLowerCase();
+    const existingPolicy = cleanInitial
+      ? policies.find((p) => p.domain.toLowerCase() === cleanInitial) ?? null
+      : null;
+    populatePolicyEditor(initialDomainFilter, existingPolicy);
+    void refreshData(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open]);
+  }, [open, initialDomainFilter]);
 
   const filterCounts = useMemo(() => {
     let unregistered = 0;
@@ -250,6 +282,13 @@ export const TrackerManagerModal: React.FC<TrackerManagerModalProps> = ({
       );
       setPolicyMode(existing.share_limit?.mode ?? "match_any");
       setPolicyAction(existing.share_limit?.action ?? "pause");
+    } else {
+      setPolicyRatio("");
+      setPolicySeedMins("");
+      setPolicyDlKib("");
+      setPolicyUlKib("");
+      setPolicyMode("match_any");
+      setPolicyAction("pause");
     }
   };
 
@@ -361,6 +400,7 @@ export const TrackerManagerModal: React.FC<TrackerManagerModalProps> = ({
     const built = validateAndBuildBatchOperation();
     if (!built) return;
 
+    const session = modalSessionRef.current;
     setBatchSubmitting(true);
     try {
       const report = await transport.batchEditTrackers({
@@ -369,6 +409,7 @@ export const TrackerManagerModal: React.FC<TrackerManagerModalProps> = ({
         dry_run: dryRun,
         operation: built.op,
       });
+      if (!mountedRef.current || modalSessionRef.current !== session) return;
       setPreviewReport(report);
       if (!dryRun) {
         setNewPasskey("");
@@ -380,9 +421,12 @@ export const TrackerManagerModal: React.FC<TrackerManagerModalProps> = ({
         void refreshData();
       }
     } catch (err: unknown) {
+      if (!mountedRef.current || modalSessionRef.current !== session) return;
       setBatchError(err instanceof Error ? err.message : "Batch tracker operation failed");
     } finally {
-      setBatchSubmitting(false);
+      if (mountedRef.current && modalSessionRef.current === session) {
+        setBatchSubmitting(false);
+      }
     }
   };
 
@@ -443,6 +487,7 @@ export const TrackerManagerModal: React.FC<TrackerManagerModalProps> = ({
       upload_limit_bps: ulKibNum !== null ? Math.round(ulKibNum * 1024) : null,
     };
 
+    const session = modalSessionRef.current;
     const merged = [...policies.filter((p) => p.domain !== cleanDom), nextPolicy];
     setPolicySaving(true);
     try {
@@ -450,6 +495,7 @@ export const TrackerManagerModal: React.FC<TrackerManagerModalProps> = ({
         policies: merged,
         apply_existing: applyExisting,
       });
+      if (!mountedRef.current || modalSessionRef.current !== session) return;
       setPolicies(resp.policies);
       onNotify?.(
         `Saved policy for ${cleanDom} (applied to ${resp.applied_torrents} existing)`,
@@ -457,14 +503,18 @@ export const TrackerManagerModal: React.FC<TrackerManagerModalProps> = ({
       );
       void refreshData();
     } catch (err: unknown) {
+      if (!mountedRef.current || modalSessionRef.current !== session) return;
       setPolicyError(err instanceof Error ? err.message : "Failed to save domain policy");
     } finally {
-      setPolicySaving(false);
+      if (mountedRef.current && modalSessionRef.current === session) {
+        setPolicySaving(false);
+      }
     }
   };
 
   const handleRemovePolicy = async (domain: string) => {
     if (!capabilities.canManageTrackers || !transport.setTrackerPolicies) return;
+    const session = modalSessionRef.current;
     setPolicySaving(true);
     setPolicyError(null);
     try {
@@ -472,13 +522,17 @@ export const TrackerManagerModal: React.FC<TrackerManagerModalProps> = ({
         policies: policies.filter((p) => p.domain !== domain),
         apply_existing: false,
       });
+      if (!mountedRef.current || modalSessionRef.current !== session) return;
       setPolicies(resp.policies);
       onNotify?.(`Removed policy for ${domain}`, "info");
       void refreshData();
     } catch (err: unknown) {
+      if (!mountedRef.current || modalSessionRef.current !== session) return;
       setPolicyError(err instanceof Error ? err.message : "Failed to remove domain policy");
     } finally {
-      setPolicySaving(false);
+      if (mountedRef.current && modalSessionRef.current === session) {
+        setPolicySaving(false);
+      }
     }
   };
 
@@ -750,8 +804,12 @@ export const TrackerManagerModal: React.FC<TrackerManagerModalProps> = ({
                                   className="btn-xs"
                                   onClick={() => {
                                     setFromDomain(entry.domain);
+                                    setToDomain("");
                                     setPasskeyDomain(entry.domain);
                                     setRemoveDomain(entry.domain);
+                                    setBatchFieldErrors({});
+                                    setBatchError(null);
+                                    setPreviewReport(null);
                                     setTab("batch");
                                   }}
                                 >

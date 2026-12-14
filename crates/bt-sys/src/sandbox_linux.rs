@@ -72,6 +72,84 @@ pub const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
 /// Seccomp action: fail the syscall immediately with `errno = EPERM (1)`.
 pub const SECCOMP_RET_ERRNO_EPERM: u32 = 0x0005_0001;
 
+#[cfg_attr(not(all(target_os = "linux", not(miri))), allow(dead_code))]
+const LANDLOCK_ACCESS_FS_EXECUTE: u64 = 1 << 0;
+#[cfg_attr(not(all(target_os = "linux", not(miri))), allow(dead_code))]
+const LANDLOCK_ACCESS_FS_WRITE_FILE: u64 = 1 << 1;
+#[cfg_attr(not(all(target_os = "linux", not(miri))), allow(dead_code))]
+const LANDLOCK_ACCESS_FS_READ_FILE: u64 = 1 << 2;
+#[cfg_attr(not(all(target_os = "linux", not(miri))), allow(dead_code))]
+const LANDLOCK_ACCESS_FS_READ_DIR: u64 = 1 << 3;
+#[cfg_attr(not(all(target_os = "linux", not(miri))), allow(dead_code))]
+const LANDLOCK_ACCESS_FS_REMOVE_DIR: u64 = 1 << 4;
+#[cfg_attr(not(all(target_os = "linux", not(miri))), allow(dead_code))]
+const LANDLOCK_ACCESS_FS_REMOVE_FILE: u64 = 1 << 5;
+#[cfg_attr(not(all(target_os = "linux", not(miri))), allow(dead_code))]
+const LANDLOCK_ACCESS_FS_MAKE_CHAR: u64 = 1 << 6;
+#[cfg_attr(not(all(target_os = "linux", not(miri))), allow(dead_code))]
+const LANDLOCK_ACCESS_FS_MAKE_DIR: u64 = 1 << 7;
+#[cfg_attr(not(all(target_os = "linux", not(miri))), allow(dead_code))]
+const LANDLOCK_ACCESS_FS_MAKE_REG: u64 = 1 << 8;
+#[cfg_attr(not(all(target_os = "linux", not(miri))), allow(dead_code))]
+const LANDLOCK_ACCESS_FS_MAKE_SOCK: u64 = 1 << 9;
+#[cfg_attr(not(all(target_os = "linux", not(miri))), allow(dead_code))]
+const LANDLOCK_ACCESS_FS_MAKE_FIFO: u64 = 1 << 10;
+#[cfg_attr(not(all(target_os = "linux", not(miri))), allow(dead_code))]
+const LANDLOCK_ACCESS_FS_MAKE_BLOCK: u64 = 1 << 11;
+#[cfg_attr(not(all(target_os = "linux", not(miri))), allow(dead_code))]
+const LANDLOCK_ACCESS_FS_MAKE_SYM: u64 = 1 << 12;
+#[cfg_attr(not(all(target_os = "linux", not(miri))), allow(dead_code))]
+const LANDLOCK_ACCESS_FS_REFER: u64 = 1 << 13; // ABI >= 2
+#[cfg_attr(not(all(target_os = "linux", not(miri))), allow(dead_code))]
+const LANDLOCK_ACCESS_FS_TRUNCATE: u64 = 1 << 14; // ABI >= 3
+
+#[cfg_attr(not(all(target_os = "linux", not(miri))), allow(dead_code))]
+const fn handled_fs_mask_for_abi(abi: u32) -> u64 {
+    let mut mask = LANDLOCK_ACCESS_FS_EXECUTE
+        | LANDLOCK_ACCESS_FS_WRITE_FILE
+        | LANDLOCK_ACCESS_FS_READ_FILE
+        | LANDLOCK_ACCESS_FS_READ_DIR
+        | LANDLOCK_ACCESS_FS_REMOVE_DIR
+        | LANDLOCK_ACCESS_FS_REMOVE_FILE
+        | LANDLOCK_ACCESS_FS_MAKE_CHAR
+        | LANDLOCK_ACCESS_FS_MAKE_DIR
+        | LANDLOCK_ACCESS_FS_MAKE_REG
+        | LANDLOCK_ACCESS_FS_MAKE_SOCK
+        | LANDLOCK_ACCESS_FS_MAKE_FIFO
+        | LANDLOCK_ACCESS_FS_MAKE_BLOCK
+        | LANDLOCK_ACCESS_FS_MAKE_SYM;
+    if abi >= 2 {
+        mask |= LANDLOCK_ACCESS_FS_REFER;
+    }
+    if abi >= 3 {
+        mask |= LANDLOCK_ACCESS_FS_TRUNCATE;
+    }
+    mask
+}
+
+#[cfg_attr(not(all(target_os = "linux", not(miri))), allow(dead_code))]
+const fn landlock_ro_rights(abi: u32) -> u64 {
+    (LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR | LANDLOCK_ACCESS_FS_EXECUTE)
+        & handled_fs_mask_for_abi(abi)
+}
+
+/// Landlock rights granted on read-write download/state roots: excludes `EXECUTE`,
+/// `MAKE_FIFO`, `MAKE_SYM`, `MAKE_SOCK` (and device nodes) so untrusted download trees cannot
+/// be used to execute binaries or create special files.
+#[cfg_attr(not(all(target_os = "linux", not(miri))), allow(dead_code))]
+const fn landlock_rw_rights(abi: u32) -> u64 {
+    (LANDLOCK_ACCESS_FS_READ_FILE
+        | LANDLOCK_ACCESS_FS_WRITE_FILE
+        | LANDLOCK_ACCESS_FS_READ_DIR
+        | LANDLOCK_ACCESS_FS_REMOVE_DIR
+        | LANDLOCK_ACCESS_FS_REMOVE_FILE
+        | LANDLOCK_ACCESS_FS_MAKE_DIR
+        | LANDLOCK_ACCESS_FS_MAKE_REG
+        | LANDLOCK_ACCESS_FS_REFER
+        | LANDLOCK_ACCESS_FS_TRUNCATE)
+        & handled_fs_mask_for_abi(abi)
+}
+
 const fn bpf_stmt(code: u16, k: u32) -> SockFilter {
     SockFilter {
         code,
@@ -338,7 +416,10 @@ mod platform {
     use std::path::Path;
 
     use super::{
-        SockFilter, build_engine_denylist_bpf, build_parser_allowlist_bpf, classify_linux_tier,
+        LANDLOCK_ACCESS_FS_EXECUTE, LANDLOCK_ACCESS_FS_READ_FILE, LANDLOCK_ACCESS_FS_TRUNCATE,
+        LANDLOCK_ACCESS_FS_WRITE_FILE, SockFilter, build_engine_denylist_bpf,
+        build_parser_allowlist_bpf, classify_linux_tier, handled_fs_mask_for_abi,
+        landlock_ro_rights, landlock_rw_rights,
     };
     #[cfg(all(target_os = "linux", not(miri)))]
     use crate::sandbox::{SandboxPolicy, SandboxReport};
@@ -351,22 +432,6 @@ mod platform {
 
     const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1 << 0;
     const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
-
-    const LANDLOCK_ACCESS_FS_EXECUTE: u64 = 1 << 0;
-    const LANDLOCK_ACCESS_FS_WRITE_FILE: u64 = 1 << 1;
-    const LANDLOCK_ACCESS_FS_READ_FILE: u64 = 1 << 2;
-    const LANDLOCK_ACCESS_FS_READ_DIR: u64 = 1 << 3;
-    const LANDLOCK_ACCESS_FS_REMOVE_DIR: u64 = 1 << 4;
-    const LANDLOCK_ACCESS_FS_REMOVE_FILE: u64 = 1 << 5;
-    const LANDLOCK_ACCESS_FS_MAKE_CHAR: u64 = 1 << 6;
-    const LANDLOCK_ACCESS_FS_MAKE_DIR: u64 = 1 << 7;
-    const LANDLOCK_ACCESS_FS_MAKE_REG: u64 = 1 << 8;
-    const LANDLOCK_ACCESS_FS_MAKE_SOCK: u64 = 1 << 9;
-    const LANDLOCK_ACCESS_FS_MAKE_FIFO: u64 = 1 << 10;
-    const LANDLOCK_ACCESS_FS_MAKE_BLOCK: u64 = 1 << 11;
-    const LANDLOCK_ACCESS_FS_MAKE_SYM: u64 = 1 << 12;
-    const LANDLOCK_ACCESS_FS_REFER: u64 = 1 << 13; // ABI >= 2
-    const LANDLOCK_ACCESS_FS_TRUNCATE: u64 = 1 << 14; // ABI >= 3
 
     #[repr(C)]
     struct LandlockRulesetAttr {
@@ -414,29 +479,6 @@ mod platform {
         } else {
             None
         }
-    }
-
-    const fn handled_fs_mask_for_abi(abi: u32) -> u64 {
-        let mut mask = LANDLOCK_ACCESS_FS_EXECUTE
-            | LANDLOCK_ACCESS_FS_WRITE_FILE
-            | LANDLOCK_ACCESS_FS_READ_FILE
-            | LANDLOCK_ACCESS_FS_READ_DIR
-            | LANDLOCK_ACCESS_FS_REMOVE_DIR
-            | LANDLOCK_ACCESS_FS_REMOVE_FILE
-            | LANDLOCK_ACCESS_FS_MAKE_CHAR
-            | LANDLOCK_ACCESS_FS_MAKE_DIR
-            | LANDLOCK_ACCESS_FS_MAKE_REG
-            | LANDLOCK_ACCESS_FS_MAKE_SOCK
-            | LANDLOCK_ACCESS_FS_MAKE_FIFO
-            | LANDLOCK_ACCESS_FS_MAKE_BLOCK
-            | LANDLOCK_ACCESS_FS_MAKE_SYM;
-        if abi >= 2 {
-            mask |= LANDLOCK_ACCESS_FS_REFER;
-        }
-        if abi >= 3 {
-            mask |= LANDLOCK_ACCESS_FS_TRUNCATE;
-        }
-        mask
     }
 
     const FILE_ONLY_RIGHTS: u64 = LANDLOCK_ACCESS_FS_EXECUTE
@@ -506,24 +548,8 @@ mod platform {
             return Ok(None);
         };
         let handled = handled_fs_mask_for_abi(abi);
-        let ro_rights = (LANDLOCK_ACCESS_FS_READ_FILE
-            | LANDLOCK_ACCESS_FS_READ_DIR
-            | LANDLOCK_ACCESS_FS_EXECUTE)
-            & handled;
-        let rw_rights = (LANDLOCK_ACCESS_FS_READ_FILE
-            | LANDLOCK_ACCESS_FS_WRITE_FILE
-            | LANDLOCK_ACCESS_FS_READ_DIR
-            | LANDLOCK_ACCESS_FS_REMOVE_DIR
-            | LANDLOCK_ACCESS_FS_REMOVE_FILE
-            | LANDLOCK_ACCESS_FS_MAKE_DIR
-            | LANDLOCK_ACCESS_FS_MAKE_REG
-            | LANDLOCK_ACCESS_FS_MAKE_SOCK
-            | LANDLOCK_ACCESS_FS_MAKE_FIFO
-            | LANDLOCK_ACCESS_FS_MAKE_SYM
-            | LANDLOCK_ACCESS_FS_REFER
-            | LANDLOCK_ACCESS_FS_TRUNCATE
-            | LANDLOCK_ACCESS_FS_EXECUTE)
-            & handled;
+        let ro_rights = landlock_ro_rights(abi);
+        let rw_rights = landlock_rw_rights(abi);
 
         let attr = LandlockRulesetAttr {
             handled_access_fs: handled,
@@ -797,5 +823,51 @@ mod tests {
             classify_linux_tier(SandboxRole::Engine, None, None),
             SandboxTier::Degraded
         );
+    }
+
+    #[test]
+    fn miri_landlock_rw_rights_exclude_exec_fifo_sym_and_sock() {
+        for abi in 1..=5 {
+            let handled = handled_fs_mask_for_abi(abi);
+            let rw = landlock_rw_rights(abi);
+            let ro = landlock_ro_rights(abi);
+
+            // All dangerous creation/exec bits remain in `handled` so Landlock enforces denial,
+            // and none of them are granted on untrusted read-write download roots.
+            for forbidden in [
+                LANDLOCK_ACCESS_FS_EXECUTE,
+                LANDLOCK_ACCESS_FS_MAKE_FIFO,
+                LANDLOCK_ACCESS_FS_MAKE_SYM,
+                LANDLOCK_ACCESS_FS_MAKE_SOCK,
+                LANDLOCK_ACCESS_FS_MAKE_CHAR,
+                LANDLOCK_ACCESS_FS_MAKE_BLOCK,
+            ] {
+                assert_ne!(
+                    handled & forbidden,
+                    0,
+                    "abi {abi} must handle {forbidden:#x}"
+                );
+                assert_eq!(
+                    rw & forbidden,
+                    0,
+                    "abi {abi} rw_rights must exclude {forbidden:#x}"
+                );
+            }
+
+            // Expected RW operations stay intact per ABI.
+            assert_ne!(rw & LANDLOCK_ACCESS_FS_READ_FILE, 0);
+            assert_ne!(rw & LANDLOCK_ACCESS_FS_WRITE_FILE, 0);
+            assert_ne!(rw & LANDLOCK_ACCESS_FS_MAKE_REG, 0);
+            assert_ne!(rw & LANDLOCK_ACCESS_FS_MAKE_DIR, 0);
+            assert_ne!(rw & LANDLOCK_ACCESS_FS_REMOVE_FILE, 0);
+            assert_ne!(rw & LANDLOCK_ACCESS_FS_REMOVE_DIR, 0);
+            assert_eq!(rw & LANDLOCK_ACCESS_FS_REFER != 0, abi >= 2);
+            assert_eq!(rw & LANDLOCK_ACCESS_FS_TRUNCATE != 0, abi >= 3);
+
+            // RO roots keep read + execute for system lib/bin paths.
+            assert_ne!(ro & LANDLOCK_ACCESS_FS_READ_FILE, 0);
+            assert_ne!(ro & LANDLOCK_ACCESS_FS_READ_DIR, 0);
+            assert_ne!(ro & LANDLOCK_ACCESS_FS_EXECUTE, 0);
+        }
     }
 }
