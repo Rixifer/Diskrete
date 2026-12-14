@@ -21,7 +21,7 @@ bt-state.workspace = true
 bt-sys.workspace = true
 bytes = "1.12"
 getrandom.workspace = true
-parking_lot = "0.12"
+parking_lot = "0.13"
 rcgen = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
 rustls-pki-types = "1"
