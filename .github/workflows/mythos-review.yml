@@ -167,6 +167,7 @@ jobs:
           ]
           sensitive_touched = len(sensitive_files) > 0
           force_mythos = "review:mythos" in label_names
+          self_modified = ".github/workflows/mythos-review.yml" in file_paths
 
           if sensitive_touched or force_mythos:
               review_tier = "mythos"
@@ -202,6 +203,7 @@ jobs:
               out.write(f"prev_verdict={prev_verdict}\n")
               out.write(f"sticky_comment_id={sticky_comment_id}\n")
               out.write(f"sensitive_touched={'true' if sensitive_touched else 'false'}\n")
+              out.write(f"self_modified={'true' if self_modified else 'false'}\n")
               out.write(
                   f"sensitive_files={json.dumps(sensitive_files, separators=(',', ':'))}\n"
               )
@@ -267,6 +269,7 @@ jobs:
         uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ steps.gate.outputs.self_modified == 'true' && secrets.GITHUB_TOKEN || '' }}
           allow_fork_prs: false
           classify_inline_comments: false
           track_progress: false
@@ -451,7 +454,7 @@ jobs:
                   f"{marker}\n"
                   f"### AI Review Error (Round {review_round}/{effective_max} · `{head_sha[:7]}` · `{review_tier}`)\n\n"
                   f"Review did not produce a valid structured verdict and failed closed: {reason}\n\n"
-                  "**`mythos:needs-human`** has been applied. Inspect the [workflow run]({run_url}), then add "
+                  f"**`mythos:needs-human`** has been applied. Inspect the [workflow run]({run_url}), then add "
                   "`mythos:re-review` if you want to trigger a fresh pass."
               )
               upsert_sticky_comment(body)
