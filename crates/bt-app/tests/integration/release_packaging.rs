@@ -174,6 +174,30 @@ fn dockerfile_and_dockerignore_enforce_minimal_distroless_and_zero_tcp_exposure(
     let di = read_repo_file("packaging/docker/.dockerignore");
 
     assert!(df.contains("FROM "));
+    let from_lines: Vec<&str> = df
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter(|l| l.to_ascii_uppercase().starts_with("FROM "))
+        .collect();
+    assert!(
+        !from_lines.is_empty(),
+        "Dockerfile.diskreted must contain at least one FROM instruction"
+    );
+    for from_line in from_lines {
+        let rest = from_line[5..].trim();
+        let image_ref = rest
+            .split_whitespace()
+            .find(|tok| !tok.starts_with("--"))
+            .unwrap_or_else(|| panic!("missing image reference in '{from_line}'"));
+        let (_, sha) = image_ref.split_once("@sha256:").unwrap_or_else(|| {
+            panic!("Dockerfile FROM image '{image_ref}' must be @sha256-pinned")
+        });
+        assert!(
+            sha.len() == 64 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "Dockerfile FROM digest '{sha}' in '{image_ref}' must be 64 lowercase hex chars"
+        );
+    }
     assert!(df.contains("cargo build --locked --release"));
     assert!(df.contains("gcr.io/distroless/static-debian12:nonroot"));
     assert!(df.contains("65532:65532"));
@@ -1018,4 +1042,36 @@ fn windows_inno_setup_script_and_branding_pngs_are_valid() {
     check_rgba_png("packaging/windows/wizard-sidebar-light.png", 328, 628);
     check_rgba_png("packaging/windows/wizard-sidebar-dark.png", 328, 628);
     check_rgba_png("packaging/windows/wizard-small.png", 110, 110);
+}
+
+#[test]
+fn dependabot_config_covers_all_ecosystems_with_seven_day_cooldown() {
+    let cfg = read_repo_file(".github/dependabot.yml");
+    assert!(
+        cfg.contains("version: 2"),
+        "dependabot.yml missing version: 2"
+    );
+    for needle in [
+        "package-ecosystem: \"cargo\"",
+        "package-ecosystem: \"npm\"",
+        "package-ecosystem: \"docker\"",
+        "package-ecosystem: \"github-actions\"",
+        "directory: \"/\"",
+        "directory: \"/src-tauri\"",
+        "directory: \"/tools/diskrete-wfp-helper\"",
+        "directory: \"/fuzz\"",
+        "directory: \"/ui\"",
+        "directory: \"/packaging/docker\"",
+        "\"mythos:skip\"",
+    ] {
+        assert!(
+            cfg.contains(needle),
+            ".github/dependabot.yml missing '{needle}'"
+        );
+    }
+    let cooldown_count = cfg.matches("default-days: 7").count();
+    assert!(
+        cooldown_count >= 7,
+        "expected at least 7 'default-days: 7' cooldown entries in .github/dependabot.yml, found {cooldown_count}"
+    );
 }
