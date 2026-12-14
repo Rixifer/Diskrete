@@ -41,7 +41,7 @@ pub use args::{
 };
 pub use config_types::{
     AppError, BootstrapTokens, DaemonConfig, DiskretedRole, compartment_policy_from_persisted,
-    network_settings_snapshot_from_daemon_config,
+    compartment_policy_snapshot_overlay,
 };
 pub(crate) use config_types::{format_lifecycle_toml_section, format_updates_toml_section};
 pub use sandbox::{
@@ -551,7 +551,8 @@ impl DaemonInstance {
         };
 
         let launch_network_snapshot = (!cfg.prefer_persisted_network)
-            .then(|| network_settings_snapshot_from_daemon_config(&cfg));
+            .then(|| compartment_policy_snapshot_overlay(&cfg.compartment_policy))
+            .flatten();
 
         let local_ipc = cfg
             .local_ipc
