@@ -22,7 +22,7 @@ bt-utp.workspace = true
 bt-wire.workspace = true
 bytes = "1.12"
 getrandom.workspace = true
-parking_lot = "0.12"
+parking_lot = "0.13"
 regex.workspace = true
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
