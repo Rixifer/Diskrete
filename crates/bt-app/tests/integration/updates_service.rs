@@ -469,7 +469,7 @@ async fn updates_service_compartment_check_verified_download_and_sqlite_persiste
 
     daemon.updater().set_pinned_pubkey_hex(Some(pubkey_hex));
     daemon.updater().set_tls_config(client_tls);
-    daemon.updater().set_current_version("0.4.0");
+    daemon.updater().set_current_version("0.4.1");
     daemon.updater().set_target_triple("x86_64-pc-windows-msvc");
 
     let admin_cli = ControlClient::for_local_ipc(daemon.local_ipc_endpoint().clone())
@@ -813,7 +813,7 @@ async fn updates_service_rejects_tampered_hash_size_rollback_and_cleans_part_fil
         None,
         shutdown_rx.clone(),
     );
-    updater.set_current_version("0.4.0");
+    updater.set_current_version("0.4.1");
     updater.set_target_triple("x86_64-unknown-linux-gnu");
 
     // Unconfigured pinned key fails closed before making any network request.
@@ -911,7 +911,7 @@ async fn updates_service_rejects_tampered_hash_size_rollback_and_cleans_part_fil
         shutdown_rx,
     );
     reloaded.set_pinned_pubkey_hex(Some(pubkey_hex));
-    reloaded.set_current_version("0.4.0");
+    reloaded.set_current_version("0.4.1");
     assert!(bt_api::UpdateService::check_now(&*reloaded).await.is_err());
 
     let _ = must(
@@ -1180,7 +1180,7 @@ async fn updates_service_background_stages_standalone_and_detects_prestaged_arti
         shutdown_rx.clone(),
     );
     pkg_updater.set_pinned_pubkey_hex(Some(pubkey_hex.clone()));
-    pkg_updater.set_current_version("0.4.0");
+    pkg_updater.set_current_version("0.4.1");
     pkg_updater.set_target_triple("x86_64-pc-windows-msvc");
     pkg_updater.set_install_environment(bt_app::InstallEnvironment {
         install_method: "package_manager",
@@ -1225,7 +1225,7 @@ async fn updates_service_background_stages_standalone_and_detects_prestaged_arti
         shutdown_rx.clone(),
     );
     standalone_updater.set_pinned_pubkey_hex(Some(pubkey_hex.clone()));
-    standalone_updater.set_current_version("0.4.0");
+    standalone_updater.set_current_version("0.4.1");
     standalone_updater.set_target_triple("x86_64-pc-windows-msvc");
     standalone_updater.set_install_environment(bt_app::InstallEnvironment {
         install_method: "standalone",
@@ -1285,7 +1285,7 @@ async fn updates_service_background_stages_standalone_and_detects_prestaged_arti
         shutdown_rx,
     );
     fresh_updater.set_pinned_pubkey_hex(Some(pubkey_hex));
-    fresh_updater.set_current_version("0.4.0");
+    fresh_updater.set_current_version("0.4.1");
     fresh_updater.set_target_triple("x86_64-pc-windows-msvc");
     fresh_updater.set_install_environment(bt_app::InstallEnvironment {
         install_method: "standalone",

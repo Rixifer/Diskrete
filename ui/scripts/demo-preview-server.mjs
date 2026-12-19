@@ -617,7 +617,7 @@ function makeInitialState() {
       },
     ],
     updates: {
-      current_version: "0.4.0",
+      current_version: "0.4.1",
       target_triple: "x86_64-pc-windows-msvc",
       install_method: "standalone",
       package_manager_hint: null,
@@ -1531,7 +1531,7 @@ export async function startDemoServer({
       if (pathname === "/api/v1/diagnostics" && method === "GET") {
         return sendJson(res, 200, {
           schema_version: 1,
-          client_version: "0.4.0",
+          client_version: "0.4.1",
           target_os: "windows",
           target_arch: "x86_64",
           generated_unix_secs: Math.floor(Date.now() / 1000),

@@ -46,6 +46,17 @@
   </categories>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.4.1" date="2026-12-19">
+      <description>
+        <p>
+          Security hardening and usability release adding inline folder picking
+          and removal for approved download folders with persisted default save
+          paths, portaled floating menus that never clip behind the Inspector,
+          single-Escape overlay dismissal, compact and Comfortable row action
+          parity, a redacted Debug Logs viewer, and Windows CLI fixes.
+        </p>
+      </description>
+    </release>
     <release version="0.4.0" date="2026-12-12">
       <description>
         <p>

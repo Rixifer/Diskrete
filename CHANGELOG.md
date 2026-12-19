@@ -4,6 +4,27 @@ Notable changes to Diskrete are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-19
+
+- Improved download folder management on desktop: pick and approve any folder directly when adding a torrent, add or remove approved download folders cleanly in Settings (with native confirmation and automatic default-folder fallback), and persist your chosen default save folder across restarts.
+- Fixed menus and popovers getting cut off behind the torrent list or Inspector panel: row overflow (`...`), Sort, and Tools menus now float cleanly above the layout, pressing `Escape` once closes only the active menu without closing the Inspector, and compact/mobile and Comfortable layouts now expose the same row actions and filters.
+- Strengthened security boundaries across sandboxing, local IPC, VPN/proxy compartment locking, in-place updater verification, and web UI redirect/CSP handling, and added a built-in Debug Logs viewer in Settings for redacted local troubleshooting.
+- Fixed a Windows debug crash in `diskrete-ctl` and added `--help` / `-h` usage output to both `diskrete-ctl` and `diskreted`.
+
+### Technical Details
+
+- Security & boundary hardening (`crates/bt-sys`, `crates/bt-net`, `crates/bt-core`, `crates/bt-api`, `crates/bt-app`, `tools/diskrete-wfp-helper`, `src-tauri`, `ui`):
+  - Hardened `bt-api` auth/token scoping, `save_path` confinement, and IPv6/announce/passkey redaction across logs and error paths, and preserved persisted non-policy network settings across supervisor restarts when launch policy is unconfigured.
+  - Added compartment reconciliation locking, SOCKS5 relay termination propagation, swarm/BEP 9 bounds, and bogon/cross-family filtering on external-IP hints in `bt-net` and `bt-core`.
+  - Wired Windows AppContainer/Low-Integrity parser worker confinement, Linux x32 seccomp syscall blocking, WFP Named Pipe ACL/impersonation/elevation checks, handle-pinned updater staging, SQLite/vault atomicity fixes, strict UI meta CSP, stream URL pinning, modal secret clearing, and backslash/protocol-relative redirect rejection in `ui/src/security/urlSafety.ts`.
+- Desktop UI, approved folders & CLI ergonomics (`crates/bt-app`, `src-tauri`, `ui`):
+  - Portaled row overflow, Sort, and Tools/Columns popovers via `FloatingPopover` (`ui/src/components/FloatingPopover.tsx`), fixed single-`Escape` overlay layering, restored row overflow and toolbar parity across compact/mobile and Comfortable layouts, skipped collapsed groups during keyboard arrow navigation, reset `TrackerManagerModal` tab and passkey state on close, removed a stray em-dash from `LeakSelfTestModal`, and added the redacted Debug Logs modal.
+  - Persisted `default_save_path` in `bt-api`/`bt-app`, added the trusted desktop `desktop_remove_approved_save_root` IPC command and Tauri capability permission with native confirmation and automatic default fallback, and updated `AddTorrentSheet`, `FirstRunWizard`, and `SettingsView`.
+  - Fixed Windows debug stack overflow in `diskrete-ctl` via boxed async dispatch on an 8 MiB worker thread and added `--help` / `-h` usage output to `diskrete-ctl` and `diskreted`.
+- Supply-chain, CI & protocol identity (`.github/workflows`, `packaging`, `README.md`, `crates/bt-net`):
+  - Added automated OSS security auditing (`security-audit.yml` with Gitleaks, Trivy, OSV-Scanner, `pnpm audit`, Zizmor, Actionlint, ShellCheck, and OpenSSF Scorecard), pinned Docker base image digests, added Dependabot configuration with 7-day cooldowns, and documented planned Windows Authenticode signing via Microsoft Azure Artifact Signing.
+  - Updated `0.4.1` protocol identity strings (`-DK0401-`, `Diskrete/0.4.1`, `"Diskrete 0.4.1"`; DHT `DK04` unchanged).
+
 ## [0.4.0] - 2026-12-12
 
 - Redesigned the desktop and web interface around an Obsidian and Antique Gold theme (keeping Graphite, Midnight, Daylight, and alternate accent options), with a floating top capsule bar, a left instrument rail with live Swarm Telemetry orbital gauge and 60-second throughput graph, and refreshed dialogs, inspector console, and settings screens.

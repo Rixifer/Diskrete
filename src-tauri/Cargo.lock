@@ -265,7 +265,7 @@ dependencies = [
 
 [[package]]
 name = "bt-api"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "argon2",
  "base64 0.23.1",
@@ -295,7 +295,7 @@ dependencies = [
 
 [[package]]
 name = "bt-app"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "argon2",
  "base64 0.23.1",
@@ -321,14 +321,14 @@ dependencies = [
 
 [[package]]
 name = "bt-bencode"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "bt-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bt-bencode",
  "bt-dht",
@@ -356,7 +356,7 @@ dependencies = [
 
 [[package]]
 name = "bt-dht"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bt-bencode",
  "bt-metainfo",
@@ -371,7 +371,7 @@ dependencies = [
 
 [[package]]
 name = "bt-disk"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bt-metainfo",
  "bt-sim",
@@ -385,7 +385,7 @@ dependencies = [
 
 [[package]]
 name = "bt-metainfo"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bt-bencode",
  "sha1",
@@ -396,7 +396,7 @@ dependencies = [
 
 [[package]]
 name = "bt-net"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bt-sim",
  "bt-sys",
@@ -413,7 +413,7 @@ dependencies = [
 
 [[package]]
 name = "bt-sim"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "thiserror 2.0.21",
  "tokio",
@@ -421,7 +421,7 @@ dependencies = [
 
 [[package]]
 name = "bt-state"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bt-metainfo",
  "bt-sim",
@@ -438,7 +438,7 @@ dependencies = [
 
 [[package]]
 name = "bt-sys"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "chacha20poly1305",
  "getrandom 0.4.3",
@@ -450,7 +450,7 @@ dependencies = [
 
 [[package]]
 name = "bt-tracker"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bt-bencode",
  "bt-metainfo",
@@ -465,7 +465,7 @@ dependencies = [
 
 [[package]]
 name = "bt-utp"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bt-net",
  "bt-sim",
@@ -477,7 +477,7 @@ dependencies = [
 
 [[package]]
 name = "bt-wire"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bt-bencode",
  "bt-metainfo",
@@ -1016,7 +1016,7 @@ dependencies = [
 
 [[package]]
 name = "diskrete-desktop"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bt-api",
  "bt-app",

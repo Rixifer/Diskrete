@@ -2344,7 +2344,7 @@ async fn prepare_verified_update_install_rehashes_staged_artifact_and_fails_clos
     let updater = Arc::clone(daemon.updater());
     updater.set_pinned_pubkey_hex(Some(pubkey_hex));
     updater.set_tls_config(client_tls.clone());
-    updater.set_current_version("0.4.0");
+    updater.set_current_version("0.4.1");
     updater.set_target_triple(target_triple);
     updater.set_install_environment(InstallEnvironment {
         install_method: "standalone",

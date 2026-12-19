@@ -239,7 +239,7 @@ describe("W4-E Secondary UI Polish (L28, L29, L30)", () => {
     );
 
     await waitFor(() => {
-      expect(screen.getByTestId("updates-current-version")).toHaveTextContent("0.4.0");
+      expect(screen.getByTestId("updates-current-version")).toHaveTextContent("0.4.1");
     });
 
     await user.click(screen.getByTestId("updates-check-now-btn"));
