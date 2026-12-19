@@ -152,7 +152,7 @@ try {
   // 4. Settings tabs render cleanly without horizontal overflow
   const settingsTabChecks = [];
   for (const tabName of [
-    "Downloads & Save Roots",
+    "Downloads & Folders",
     "Automation",
     "Updates",
     "Appearance",
@@ -313,7 +313,7 @@ try {
     await wizard.waitFor({ state: "detached" });
   }
   await desktopPage.getByRole("button", { name: "Settings" }).click();
-  await desktopPage.getByRole("tab", { name: "Downloads & Save Roots" }).click();
+  await desktopPage.getByRole("tab", { name: "Downloads & Folders" }).click();
   const dlOverflow = await desktopPage.evaluate(
     () => document.documentElement.scrollWidth - window.innerWidth,
   );

@@ -98,7 +98,7 @@ describe("Desktop Migration Wizard UI", () => {
 
     render(<App transport={transport} initialWizardOpen={false} initialView="settings" />);
 
-    await user.click(screen.getByRole("tab", { name: "Downloads & Save Roots" }));
+    await user.click(screen.getByRole("tab", { name: "Downloads & Folders" }));
     await user.click(screen.getByTestId("open-migration-wizard-btn"));
 
     await waitFor(() => {
@@ -187,7 +187,7 @@ describe("Desktop Migration Wizard UI", () => {
       enableDesktopMigration: false,
     });
     render(<App transport={remoteTransport} initialWizardOpen={false} initialView="settings" />);
-    const dlTabs = screen.getAllByRole("tab", { name: "Downloads & Save Roots" });
+    const dlTabs = screen.getAllByRole("tab", { name: "Downloads & Folders" });
     await user.click(dlTabs[dlTabs.length - 1]!);
     expect(screen.getByTestId("migration-cli-hint")).toBeInTheDocument();
     expect(screen.queryByTestId("open-migration-wizard-btn")).not.toBeInTheDocument();

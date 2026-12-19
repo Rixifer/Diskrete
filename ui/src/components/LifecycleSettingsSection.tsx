@@ -898,7 +898,7 @@ export const LifecycleSettingsSection: React.FC<LifecycleSettingsSectionProps> =
               Reclaim Orphaned Disk Space
             </h4>
             <p className="lifecycle-subtitle">
-              Quarantine-first policy: scans approved save roots for untracked files, isolates
+              Quarantine-first policy: scans approved download folders for untracked files, isolates
               candidates into .diskrete-quarantine before deletion, and requires a scan token.
             </p>
           </div>

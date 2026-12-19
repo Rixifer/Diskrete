@@ -142,6 +142,7 @@ export interface InspectorPanelProps {
   localScannerName?: string | null;
   stagingDir?: string;
   approvedSaveRoots?: string[];
+  onApprovedRootAuthorized?: (root: string) => void;
   heightPx?: number;
   onResizeHeight?: (nextHeightPx: number) => void;
   onClusterRelocated?: () => void;
@@ -164,6 +165,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   localScannerName,
   stagingDir,
   approvedSaveRoots,
+  onApprovedRootAuthorized,
   heightPx = DEFAULT_INSPECTOR_HEIGHT_PX,
   onResizeHeight,
   onClusterRelocated,
@@ -1286,6 +1288,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               transport={transport}
               capabilities={capabilities}
               approvedSaveRoots={approvedSaveRoots}
+              onApprovedRootAuthorized={onApprovedRootAuthorized}
               onRelocated={onClusterRelocated}
               onNotify={onNotify}
             />

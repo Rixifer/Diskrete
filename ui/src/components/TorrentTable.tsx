@@ -9,6 +9,7 @@ import {
 } from "../state/uiPreferences";
 import type { TorrentFilter, TorrentSortField, TorrentView } from "../types/api";
 import { formatSpeed, formatTorrentEta } from "../utils/format";
+import { FloatingPopover } from "./FloatingPopover";
 import { TorrentRow } from "./TorrentRow";
 
 export const CARD_ROW_GAP = 8;
@@ -21,7 +22,7 @@ export const DEFAULT_VIEWPORT_HEIGHT = 560;
 export const VIRTUAL_OVERSCAN = 4;
 export const MAX_RENDERED_ROWS = 40;
 
-type QueueGroupId = "active" | "attention" | "completed";
+export type QueueGroupId = "active" | "attention" | "completed";
 
 const GROUP_ORDER: QueueGroupId[] = ["active", "attention", "completed"];
 
@@ -44,6 +45,7 @@ function classifyTorrentGroup(t: TorrentView): QueueGroupId {
 export function orderTorrentsForDisplay(
   torrents: TorrentView[],
   grouped: boolean,
+  collapsedGroups?: ReadonlySet<QueueGroupId>,
 ): TorrentView[] {
   if (!grouped || torrents.length === 0) {
     return torrents;
@@ -54,7 +56,11 @@ export function orderTorrentsForDisplay(
     completed: [],
   };
   for (const t of torrents) {
-    buckets[classifyTorrentGroup(t)].push(t);
+    const groupId = classifyTorrentGroup(t);
+    if (collapsedGroups?.has(groupId)) {
+      continue;
+    }
+    buckets[groupId].push(t);
   }
   return [...buckets.active, ...buckets.attention, ...buckets.completed];
 }
@@ -142,6 +148,9 @@ export interface TorrentTableProps {
   onOpenTrackerManager?: () => void;
   altSpeedActive?: boolean;
   onToggleAltSpeed?: () => void;
+  unregisteredCount?: number;
+  collapsedGroups?: ReadonlySet<QueueGroupId>;
+  onToggleGroup?: (groupId: QueueGroupId) => void;
   ledgerTitle?: string;
   footerSummary?: string;
 }
@@ -208,6 +217,9 @@ export const TorrentTable: React.FC<TorrentTableProps> = ({
   onOpenTrackerManager,
   altSpeedActive = false,
   onToggleAltSpeed,
+  unregisteredCount = 0,
+  collapsedGroups: controlledCollapsedGroups,
+  onToggleGroup: controlledOnToggleGroup,
   ledgerTitle,
   footerSummary,
 }) => {
@@ -216,7 +228,6 @@ export const TorrentTable: React.FC<TorrentTableProps> = ({
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const sortMenuRef = useRef<HTMLDivElement | null>(null);
   const sortPickerBtnRef = useRef<HTMLButtonElement | null>(null);
-  const sortPopoverRef = useRef<HTMLDivElement | null>(null);
   const columnsMenuRef = useRef<HTMLDivElement | null>(null);
   const columnsPickerBtnRef = useRef<HTMLButtonElement | null>(null);
   const [scrollTop, setScrollTop] = useState(0);
@@ -225,8 +236,12 @@ export const TorrentTable: React.FC<TorrentTableProps> = ({
   const [sortMenuOpen, setSortMenuOpen] = useState(false);
   const [columnsMenuOpen, setColumnsMenuOpen] = useState(false);
   const [openMenuTorrentId, setOpenMenuTorrentId] = useState<number | null>(null);
-  const [collapsedGroups, setCollapsedGroups] = useState<ReadonlySet<QueueGroupId>>(() => new Set());
+  const [internalCollapsedGroups, setInternalCollapsedGroups] = useState<ReadonlySet<QueueGroupId>>(
+    () => new Set(),
+  );
+  const collapsedGroups = controlledCollapsedGroups ?? internalCollapsedGroups;
   const scrolledForIdRef = useRef<number | null>(null);
+  const menuOpenedScrollTopRef = useRef<number | null>(null);
   const colResizeCleanupRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
@@ -236,17 +251,24 @@ export const TorrentTable: React.FC<TorrentTableProps> = ({
     };
   }, []);
 
-  const toggleGroup = useCallback((groupId: QueueGroupId) => {
-    setCollapsedGroups((prev) => {
-      const next = new Set(prev);
-      if (next.has(groupId)) {
-        next.delete(groupId);
-      } else {
-        next.add(groupId);
+  const toggleGroup = useCallback(
+    (groupId: QueueGroupId) => {
+      if (controlledOnToggleGroup) {
+        controlledOnToggleGroup(groupId);
+        return;
       }
-      return next;
-    });
-  }, []);
+      setInternalCollapsedGroups((prev) => {
+        const next = new Set(prev);
+        if (next.has(groupId)) {
+          next.delete(groupId);
+        } else {
+          next.add(groupId);
+        }
+        return next;
+      });
+    },
+    [controlledOnToggleGroup],
+  );
 
   const rowHeight = isMobileLayout
     ? MOBILE_ROW_HEIGHT
@@ -286,61 +308,30 @@ export const TorrentTable: React.FC<TorrentTableProps> = ({
   }, [density, isMobileLayout]);
 
   useEffect(() => {
-    if (!columnsMenuOpen && !sortMenuOpen) return;
-    const onPointerDown = (e: PointerEvent) => {
-      const target = e.target as Node;
-      if (columnsMenuOpen && columnsMenuRef.current && !columnsMenuRef.current.contains(target)) {
-        setColumnsMenuOpen(false);
-      }
-      if (sortMenuOpen && sortMenuRef.current && !sortMenuRef.current.contains(target)) {
-        setSortMenuOpen(false);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        const wasColumns = columnsMenuOpen;
-        const wasSort = sortMenuOpen;
-        setColumnsMenuOpen(false);
-        setSortMenuOpen(false);
-        if (wasSort) {
-          sortPickerBtnRef.current?.focus();
-        } else if (wasColumns) {
-          columnsPickerBtnRef.current?.focus();
-        }
-      }
-    };
-    document.addEventListener("pointerdown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
-    };
-  }, [columnsMenuOpen, sortMenuOpen]);
-
-  useEffect(() => {
-    if (openMenuTorrentId === null) return;
-    const onPointerDown = (e: PointerEvent) => {
-      const target = e.target instanceof Element ? e.target : null;
-      if (target?.closest(".row-actions-menu-wrap")) {
-        return;
-      }
-      setOpenMenuTorrentId(null);
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpenMenuTorrentId(null);
-    };
-    document.addEventListener("pointerdown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
-    };
+    if (openMenuTorrentId === null) {
+      menuOpenedScrollTopRef.current = null;
+      return;
+    }
+    menuOpenedScrollTopRef.current = viewportRef.current?.scrollTop ?? scrollTop;
+    // Intentionally snapshot scrollTop only when the menu opens/closes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [openMenuTorrentId]);
+
+  const handleToggleRowActionMenu = useCallback((nextId: number | null) => {
+    if (nextId !== null) {
+      setSortMenuOpen(false);
+      setColumnsMenuOpen(false);
+    }
+    setOpenMenuTorrentId(nextId);
+  }, []);
 
   const handleScroll = useCallback((e: React.UIEvent<HTMLDivElement>) => {
     const nextTop = e.currentTarget.scrollTop;
     setScrollTop(nextTop);
-    setOpenMenuTorrentId((cur) => (cur !== null ? null : cur));
+    const openedTop = menuOpenedScrollTopRef.current;
+    if (openedTop !== null && Math.abs(nextTop - openedTop) >= 24) {
+      setOpenMenuTorrentId(null);
+    }
   }, []);
 
   const isGroupedCompact =
@@ -734,7 +725,7 @@ export const TorrentTable: React.FC<TorrentTableProps> = ({
                 isSelected={torrent.id === selectedTorrentId}
                 isActionMenuOpen={openMenuTorrentId === torrent.id}
                 openMenuUpward={openMenuUpward}
-                onToggleActionMenu={setOpenMenuTorrentId}
+                onToggleActionMenu={handleToggleRowActionMenu}
                 isMobileLayout={isMobileLayout}
                 density={density}
                 progressDisplay={progressDisplay}
@@ -760,7 +751,10 @@ export const TorrentTable: React.FC<TorrentTableProps> = ({
         <search aria-label="Filter and search downloads">
           <div className="toolbar-primary-row">
             <div className="filter-pills" role="group" aria-label="Torrent state filter">
-              {FILTERS.map((item) => (
+              {(unregisteredCount > 0 || filter === "unregistered"
+                ? [...FILTERS, { value: "unregistered" as TorrentFilter, label: "Unregistered" }]
+                : FILTERS
+              ).map((item) => (
                 <button
                   key={item.value}
                   type="button"
@@ -830,64 +824,50 @@ export const TorrentTable: React.FC<TorrentTableProps> = ({
               aria-haspopup="menu"
               aria-expanded={sortMenuOpen}
               aria-label="Sort torrents by"
-              onClick={() => setSortMenuOpen((o) => !o)}
+              onClick={() => {
+                setColumnsMenuOpen(false);
+                setOpenMenuTorrentId(null);
+                setSortMenuOpen((o) => !o);
+              }}
             >
               <span>
                 Sort: {SORT_FIELDS.find((f) => f.value === sort)?.label ?? "Added"} ▾
               </span>
             </button>
-            {sortMenuOpen && (
-              <div
-                ref={sortPopoverRef}
-                className="sort-menu-popover"
-                role="menu"
-                aria-label="Sort torrents by"
-                data-testid="sort-menu-popover"
-                onKeyDown={(e) => {
-                  const items = Array.from(
-                    sortPopoverRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]') ?? [],
-                  );
-                  if (items.length === 0) return;
-                  const idx = items.indexOf(document.activeElement as HTMLButtonElement);
-                  if (e.key === "ArrowDown") {
-                    e.preventDefault();
-                    items[(idx + 1) % items.length]?.focus();
-                  } else if (e.key === "ArrowUp") {
-                    e.preventDefault();
-                    items[(idx - 1 + items.length) % items.length]?.focus();
-                  } else if (e.key === "Home") {
-                    e.preventDefault();
-                    items[0]?.focus();
-                  } else if (e.key === "End") {
-                    e.preventDefault();
-                    items[items.length - 1]?.focus();
-                  }
-                }}
-              >
-                {SORT_FIELDS.map((f) => {
-                  const selected = sort === f.value;
-                  return (
-                    <button
-                      key={f.value}
-                      type="button"
-                      role="menuitemradio"
-                      aria-checked={selected}
-                      className={`sort-menu-item ${selected ? "is-active" : ""}`}
-                      onClick={() => {
-                        onSortChange(f.value);
-                        setSortMenuOpen(false);
-                        sortPickerBtnRef.current?.focus();
-                      }}
-                    >
-                      <span className="sort-check" aria-hidden="true">
-                        {selected ? "✓" : ""}
-                      </span>
-                      <span>{f.label}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
+            <FloatingPopover
+              open={sortMenuOpen}
+              anchorRef={sortPickerBtnRef}
+              onClose={() => setSortMenuOpen(false)}
+              align="end"
+              role="menu"
+              ariaLabel="Sort torrents by"
+              className="sort-menu-popover is-portaled"
+              testId="sort-menu-popover"
+              enableMenuKeyboardNav
+            >
+              {SORT_FIELDS.map((f) => {
+                const selected = sort === f.value;
+                return (
+                  <button
+                    key={f.value}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={selected}
+                    className={`sort-menu-item ${selected ? "is-active" : ""}`}
+                    onClick={() => {
+                      onSortChange(f.value);
+                      setSortMenuOpen(false);
+                      sortPickerBtnRef.current?.focus();
+                    }}
+                  >
+                    <span className="sort-check" aria-hidden="true">
+                      {selected ? "✓" : ""}
+                    </span>
+                    <span>{f.label}</span>
+                  </button>
+                );
+              })}
+            </FloatingPopover>
           </div>
           <button
             type="button"
@@ -910,94 +890,104 @@ export const TorrentTable: React.FC<TorrentTableProps> = ({
                 aria-label="Tools and columns"
                 aria-haspopup="true"
                 aria-expanded={columnsMenuOpen}
-                onClick={() => setColumnsMenuOpen((o) => !o)}
+                onClick={() => {
+                  setSortMenuOpen(false);
+                  setOpenMenuTorrentId(null);
+                  setColumnsMenuOpen((o) => !o);
+                }}
               >
                 Tools ▾
               </button>
-              {columnsMenuOpen && (
-                <div className="columns-menu-popover ledger-tools-popover" role="group" aria-label="Tools and columns">
-                  {(onOpenCreateTorrent || onOpenTrackerManager || onToggleAltSpeed) && (
-                    <div className="tools-menu-section">
-                      <div className="columns-menu-head">
-                        <span>Tools</span>
-                      </div>
-                      {onOpenCreateTorrent && (
-                        <button
-                          type="button"
-                          className="tools-menu-action"
-                          data-testid="open-create-torrent-btn"
-                          onClick={() => {
-                            setColumnsMenuOpen(false);
-                            onOpenCreateTorrent();
-                          }}
-                        >
-                          <span>Create Torrent</span>
-                        </button>
-                      )}
-                      {onOpenTrackerManager && (
-                        <button
-                          type="button"
-                          className="tools-menu-action"
-                          data-testid="open-tracker-manager-btn"
-                          onClick={() => {
-                            setColumnsMenuOpen(false);
-                            onOpenTrackerManager();
-                          }}
-                        >
-                          <span>Manage Trackers</span>
-                        </button>
-                      )}
-                      {onToggleAltSpeed && (
-                        <button
-                          type="button"
-                          className={`tools-menu-action ${altSpeedActive ? "is-active" : ""}`}
-                          data-testid="tools-alt-speed-btn"
-                          onClick={() => {
-                            setColumnsMenuOpen(false);
-                            onToggleAltSpeed();
-                          }}
-                        >
-                          <span>{altSpeedActive ? "Alt-Speed: On" : "Alt-Speed Limits"}</span>
-                        </button>
-                      )}
+              <FloatingPopover
+                open={columnsMenuOpen}
+                anchorRef={columnsPickerBtnRef}
+                onClose={() => setColumnsMenuOpen(false)}
+                align="end"
+                role="group"
+                ariaLabel="Tools and columns"
+                className="columns-menu-popover ledger-tools-popover is-portaled"
+              >
+                {(onOpenCreateTorrent || onOpenTrackerManager || onToggleAltSpeed) && (
+                  <div className="tools-menu-section">
+                    <div className="columns-menu-head">
+                      <span>Tools</span>
                     </div>
-                  )}
+                    {onOpenCreateTorrent && (
+                      <button
+                        type="button"
+                        className="tools-menu-action"
+                        data-testid="open-create-torrent-btn"
+                        onClick={() => {
+                          setColumnsMenuOpen(false);
+                          onOpenCreateTorrent();
+                        }}
+                      >
+                        <span>Create Torrent</span>
+                      </button>
+                    )}
+                    {onOpenTrackerManager && (
+                      <button
+                        type="button"
+                        className="tools-menu-action"
+                        data-testid="open-tracker-manager-btn"
+                        onClick={() => {
+                          setColumnsMenuOpen(false);
+                          onOpenTrackerManager();
+                        }}
+                      >
+                        <span>Manage Trackers</span>
+                      </button>
+                    )}
+                    {onToggleAltSpeed && (
+                      <button
+                        type="button"
+                        className={`tools-menu-action ${altSpeedActive ? "is-active" : ""}`}
+                        data-testid="tools-alt-speed-btn"
+                        onClick={() => {
+                          setColumnsMenuOpen(false);
+                          onToggleAltSpeed();
+                        }}
+                      >
+                        <span>{altSpeedActive ? "Alt-Speed: On" : "Alt-Speed Limits"}</span>
+                      </button>
+                    )}
+                  </div>
+                )}
 
-                  {!isMobileLayout && density === "compact" && onToggleColumnVisibility && (
-                    <div className="tools-menu-section">
-                      <div className="columns-menu-head">
-                        <span>Visible columns</span>
-                        {onResetColumns && (
-                          <button
-                            type="button"
-                            className="btn-xs btn-ghost"
-                            onClick={() => {
-                              onResetColumns();
-                              setColumnsMenuOpen(false);
-                            }}
-                          >
-                            Reset
-                          </button>
-                        )}
-                      </div>
-                      {COMPACT_COLUMNS.filter((c) => c.id !== "name").map((col) => {
-                        const checked = !userHiddenColumns.has(col.id);
-                        return (
-                          <label key={col.id} className="inline-check columns-menu-item">
-                            <input
-                              type="checkbox"
-                              checked={checked}
-                              data-testid={`column-toggle-${col.id}`}
-                              onChange={() => onToggleColumnVisibility(col.id)}
-                            />
-                            <span>{col.label}</span>
-                          </label>
-                        );
-                      })}
+                {!isMobileLayout && density === "compact" && onToggleColumnVisibility && (
+                  <div className="tools-menu-section">
+                    <div className="columns-menu-head">
+                      <span>Visible columns</span>
+                      {onResetColumns && (
+                        <button
+                          type="button"
+                          className="btn-xs btn-ghost"
+                          onClick={() => {
+                            onResetColumns();
+                            setColumnsMenuOpen(false);
+                          }}
+                        >
+                          Reset
+                        </button>
+                      )}
                     </div>
-                  )}
-                </div>
-              )}
+                    {COMPACT_COLUMNS.filter((c) => c.id !== "name").map((col) => {
+                      const checked = !userHiddenColumns.has(col.id);
+                      return (
+                        <label key={col.id} className="inline-check columns-menu-item">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            data-testid={`column-toggle-${col.id}`}
+                            onChange={() => onToggleColumnVisibility(col.id)}
+                          />
+                          <span>{col.label}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                )}
+              </FloatingPopover>
             </div>
           )}
           {(totalCount > limit || serverPaged) && (

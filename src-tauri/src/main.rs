@@ -214,6 +214,39 @@ async fn desktop_pick_directory(
 }
 
 #[tauri::command]
+async fn desktop_remove_approved_save_root(
+    app: tauri::AppHandle,
+    state: State<'_, DesktopAppState>,
+    path: String,
+) -> Result<Option<Vec<String>>, String> {
+    let handler = state.backend.wait_ready().await?;
+    let sanitized = bt_app::sanitize_approved_save_root(&path).map_err(|e| e.to_string())?;
+    let prompt = format!(
+        "Remove this folder from Diskrete's approved download folders?\n\n{sanitized}\n\nExisting files on disk will not be deleted."
+    );
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .message(prompt)
+        .title("Remove Approved Download Folder")
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            "Remove".to_owned(),
+            "Cancel".to_owned(),
+        ))
+        .show(move |confirmed| {
+            let _ = tx.send(confirmed);
+        });
+    if !rx.await.unwrap_or(false) {
+        return Ok(None);
+    }
+    handler
+        .remove_approved_save_root(Path::new(&sanitized))
+        .await
+        .map(Some)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn desktop_reveal_path(
     state: State<'_, DesktopAppState>,
     path: String,
@@ -882,6 +915,7 @@ fn main() {
             desktop_unsubscribe_delta_sync,
             desktop_resolve_stream_url,
             desktop_pick_directory,
+            desktop_remove_approved_save_root,
             desktop_reveal_path,
             desktop_run_leak_self_test,
             desktop_set_close_to_tray,

@@ -34,10 +34,25 @@ const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const CHILD_SHUTDOWN_BUDGET: Duration = Duration::from_millis(2_500);
 const MAX_SUPERVISOR_CMD_BYTES: usize = 16 * 1024;
 
+fn same_save_root_path(a: &str, b: &str) -> bool {
+    if a == b || Path::new(a) == Path::new(b) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        a.eq_ignore_ascii_case(b)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 enum SupervisorControlCmd {
     ApproveSaveRoot { path: String },
+    RemoveSaveRoot { path: String },
 }
 
 /// Returns `<data_dir>/desktop-ui.token`.
@@ -421,6 +436,90 @@ async fn apply_supervisor_control_cmd(
             }
 
             let body = serde_json::json!({ "approved_save_roots": roots });
+            if let Err(err) = admin_client
+                .request_json("PUT", "/api/v1/admin/network", &body)
+                .await
+            {
+                eprintln!("diskreted supervisor: failed persisting approved_save_roots: {err}");
+            }
+        }
+        SupervisorControlCmd::RemoveSaveRoot { path } => {
+            let sanitized = match bt_state::sanitize_resume_save_path(&path) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("diskreted supervisor: rejected invalid save root '{path}': {err}");
+                    return;
+                }
+            };
+            let path_buf = PathBuf::from(&sanitized);
+            if !path_buf.is_absolute() {
+                eprintln!(
+                    "diskreted supervisor: rejected non-absolute save root '{}'",
+                    path_buf.display()
+                );
+                return;
+            }
+
+            let (mut roots, default_save_path): (Vec<String>, Option<String>) = match admin_client
+                .raw_request("GET", "/api/v1/admin/network", &[], None)
+                .await
+            {
+                Ok(resp) if resp.status == 200 => {
+                    let parsed = serde_json::from_slice::<serde_json::Value>(&resp.body).ok();
+                    let loaded_roots = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("approved_save_roots").cloned())
+                        .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok())
+                        .unwrap_or_else(|| {
+                            cfg.daemon_config
+                                .approved_save_roots
+                                .iter()
+                                .map(|p| p.display().to_string())
+                                .collect()
+                        });
+                    let loaded_default = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("default_save_path"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned);
+                    (loaded_roots, loaded_default)
+                }
+                _ => (
+                    cfg.daemon_config
+                        .approved_save_roots
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect(),
+                    None,
+                ),
+            };
+
+            roots.retain(|existing| !same_save_root_path(existing, &sanitized));
+            if roots.is_empty() {
+                eprintln!(
+                    "diskreted supervisor: refused removing last approved save root '{sanitized}'"
+                );
+                return;
+            }
+
+            cfg.daemon_config.approved_save_roots = roots.iter().map(PathBuf::from).collect();
+            let mut body = serde_json::json!({ "approved_save_roots": roots });
+            if let Some(cur_default) = default_save_path
+                && bt_api::validate_save_path_against(
+                    &cur_default,
+                    bt_api::RbacScope::DesktopUi,
+                    &cfg.daemon_config.approved_save_roots,
+                )
+                .is_err()
+                && let Some(first) = roots.first()
+                && let Some(obj) = body.as_object_mut()
+            {
+                obj.insert(
+                    "default_save_path".to_owned(),
+                    serde_json::Value::String(first.clone()),
+                );
+            }
+
             if let Err(err) = admin_client
                 .request_json("PUT", "/api/v1/admin/network", &body)
                 .await
@@ -849,6 +948,46 @@ impl SupervisorHandle {
             .any(|existing| existing.as_path() == path_buf.as_path())
         {
             self.approved_save_roots.push(path_buf);
+        }
+        Ok(sanitized)
+    }
+
+    /// Requests that the supervisor remove `path` from `approved_save_roots` via its in-memory
+    /// `Admin` token, persisting the updated list and triggering an engine respawn cleanly.
+    pub fn remove_save_root(&mut self, path: &Path) -> Result<String, AppError> {
+        let sanitized = bt_state::sanitize_resume_save_path(&path.to_string_lossy())
+            .map_err(|e| AppError::InvalidArgs(format!("invalid save root: {e}")))?;
+        let path_buf = PathBuf::from(&sanitized);
+        if !path_buf.is_absolute() {
+            return Err(AppError::InvalidArgs(format!(
+                "selected folder '{}' must be an absolute path",
+                path_buf.display()
+            )));
+        }
+        let Some(ref mut stdin) = self.stdin else {
+            return Err(AppError::InvalidArgs(
+                "supervisor stdin control pipe unavailable".to_owned(),
+            ));
+        };
+        let cmd = SupervisorControlCmd::RemoveSaveRoot {
+            path: sanitized.clone(),
+        };
+        let mut encoded = serde_json::to_vec(&cmd).map_err(|e| {
+            AppError::InvalidArgs(format!("failed encoding supervisor control command: {e}"))
+        })?;
+        encoded.push(b'\n');
+        stdin
+            .write_all(&encoded)
+            .and_then(|()| stdin.flush())
+            .map_err(AppError::Lock)?;
+        let candidate_remaining: Vec<PathBuf> = self
+            .approved_save_roots
+            .iter()
+            .filter(|existing| !same_save_root_path(&existing.display().to_string(), &sanitized))
+            .cloned()
+            .collect();
+        if !candidate_remaining.is_empty() {
+            self.approved_save_roots = candidate_remaining;
         }
         Ok(sanitized)
     }

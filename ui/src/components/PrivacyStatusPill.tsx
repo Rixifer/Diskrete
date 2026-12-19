@@ -530,8 +530,12 @@ export const PrivacyStatusPill: React.FC<PrivacyStatusPillProps> = ({
     const connectionLabel = formatConnectionLabel(wsState);
     const sessionHintBody =
       transportMode === "ipc"
-        ? `Local desktop connection. Live torrent updates are ${connectionLabel.toLowerCase()}.`
-        : `Connected remotely${scope !== "Admin" ? ` (${formatScopeLabel(scope)})` : ""}. Live torrent updates are ${connectionLabel.toLowerCase()}.`;
+        ? scope === "DesktopUi"
+          ? `Local desktop session on this PC (Desktop UI permissions). Live torrent updates are ${connectionLabel.toLowerCase()}.`
+          : scope === "Admin"
+            ? `Local desktop session on this PC (Admin permissions). Live torrent updates are ${connectionLabel.toLowerCase()}.`
+            : `Local desktop session on this PC (${formatScopeLabel(scope)}). Live torrent updates are ${connectionLabel.toLowerCase()}.`
+        : `Remote session over HTTPS${scope !== "Admin" ? ` (${formatScopeLabel(scope)})` : ""}. Live torrent updates are ${connectionLabel.toLowerCase()}.`;
 
     return (
       <div className="privacy-shield-bar is-sidebar" data-testid="privacy-status-pill">

@@ -16,6 +16,7 @@ export interface CreateTorrentModalProps {
   transport: ControlTransport;
   capabilities: RbacCapabilities;
   approvedSaveRoots: string[];
+  onApprovedRootAuthorized?: (root: string) => void;
   onCreatedSeed?: (torrentId: number) => void;
   onNotify?: (message: string, kind?: "info" | "success" | "warn") => void;
   onClose: () => void;
@@ -123,6 +124,7 @@ export const CreateTorrentModal: React.FC<CreateTorrentModalProps> = ({
   transport,
   capabilities,
   approvedSaveRoots,
+  onApprovedRootAuthorized,
   onCreatedSeed,
   onNotify,
   onClose,
@@ -247,6 +249,7 @@ export const CreateTorrentModal: React.FC<CreateTorrentModalProps> = ({
         setSourcePath(picked);
         setSourceError(null);
         setSourceTouched(true);
+        onApprovedRootAuthorized?.(picked);
       }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -371,7 +374,7 @@ export const CreateTorrentModal: React.FC<CreateTorrentModalProps> = ({
             <div className="create-well-head">
               <h3 className="create-well-title">Source Payload</h3>
               <span className="create-well-meta">
-                {capabilities.canUseCustomSavePath ? "Unrestricted path" : "Approved roots"}
+                {capabilities.canUseCustomSavePath ? "Any folder path" : "Approved folders"}
               </span>
             </div>
 
@@ -420,9 +423,13 @@ export const CreateTorrentModal: React.FC<CreateTorrentModalProps> = ({
               <span id={sourceHelpId} className="create-helper-text">
                 {capabilities.canUseCustomSavePath
                   ? "Regular files and directories only; OS symlinks are skipped automatically."
-                  : `Confined to approved folders${
-                      approvedSaveRoots.length > 0 ? `: ${approvedSaveRoots.join(", ")}` : "."
-                    }`}
+                  : transport.pickDirectory
+                    ? `Choose a folder inside your approved download folders, or use Browse Folder... to approve a folder on this PC${
+                        approvedSaveRoots.length > 0 ? `: ${approvedSaveRoots.join(", ")}` : "."
+                      }`
+                    : `Must be inside an approved download folder${
+                        approvedSaveRoots.length > 0 ? `: ${approvedSaveRoots.join(", ")}` : "."
+                      }`}
               </span>
               {sourceError && (
                 <div id={sourceErrorId} role="alert" className="error-banner">

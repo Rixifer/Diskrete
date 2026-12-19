@@ -21,6 +21,8 @@ export interface FirstRunWizardProps {
   capabilities: RbacCapabilities;
   detectedInterfaces?: DetectedInterfaceInfo[];
   onRefreshInterfaces?: () => void;
+  onApprovedRootAuthorized?: (root: string) => void;
+  onApprovedRootsReplaced?: (roots: string[]) => void;
   onComplete: (nextSettings: AppSettings) => void;
   onRunLeakTest: (draftSettings: AppSettings) => Promise<LeakSelfTestReport>;
   onDismiss: () => void;
@@ -150,6 +152,8 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
   capabilities,
   detectedInterfaces = [],
   onRefreshInterfaces,
+  onApprovedRootAuthorized,
+  onApprovedRootsReplaced,
   onComplete,
   onRunLeakTest,
   onDismiss,
@@ -164,6 +168,13 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
   const [leakReport, setLeakReport] = useState<LeakSelfTestReport | null>(null);
   const titleId = useId();
   const adapterListId = useId();
+  const defaultSaveId = useId();
+  const defaultSaveHelpId = useId();
+
+  const sessionCtx = transport.getSessionContext();
+  const isLocalDesktop = sessionCtx.isLocalIpc || sessionCtx.scope === "DesktopUi";
+  const canPickLocalFolder = Boolean(transport.pickDirectory) && isLocalDesktop;
+  const canRemoveLocalFolder = Boolean(transport.removeApprovedSaveRoot) && isLocalDesktop;
 
   useEffect(() => {
     if (!dirtyInWizard) {
@@ -245,7 +256,10 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
           ? prev.approvedSaveRoots
           : [...prev.approvedSaveRoots, picked],
       }));
-      onRefreshInterfaces?.();
+      onApprovedRootAuthorized?.(picked);
+      if (!onApprovedRootAuthorized) {
+        onRefreshInterfaces?.();
+      }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Failed to select download folder");
     }
@@ -264,9 +278,31 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
           ? prev.approvedSaveRoots
           : [...prev.approvedSaveRoots, picked],
       }));
-      onRefreshInterfaces?.();
+      onApprovedRootAuthorized?.(picked);
+      if (!onApprovedRootAuthorized) {
+        onRefreshInterfaces?.();
+      }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Failed to authorize folder");
+    }
+  };
+
+  const handleRemoveApprovedRootNative = async (root: string) => {
+    if (!transport.removeApprovedSaveRoot) return;
+    setErrorMsg(null);
+    try {
+      const updated = await transport.removeApprovedSaveRoot(root);
+      if (!updated) return;
+      setDraft((prev) => ({
+        ...prev,
+        approvedSaveRoots: [...updated],
+        defaultSavePath: updated.includes(prev.defaultSavePath)
+          ? prev.defaultSavePath
+          : (updated[0] ?? prev.defaultSavePath),
+      }));
+      onApprovedRootsReplaced?.(updated);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to remove approved folder");
     }
   };
 
@@ -763,20 +799,47 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
               className="wizard-section-card wizard-stagger-card"
               style={{ "--stagger-index": 0 } as React.CSSProperties}
             >
-              <label className="field-label">
-                <span>Default Save Path</span>
+              <div className="field-label">
+                <label htmlFor={defaultSaveId}>Default Download Folder</label>
                 <div className="inline-add-row">
-                  <input
-                    type="text"
-                    className="wizard-mono-input"
-                    aria-label="Default Save Path"
-                    value={draft.defaultSavePath}
-                    onChange={(e) => updateField("defaultSavePath", e.target.value)}
-                    autoCorrect="off"
-                    autoCapitalize="none"
-                    spellCheck={false}
-                  />
-                  {transport.pickDirectory && (
+                  {!capabilities.canUseCustomSavePath && canPickLocalFolder ? (
+                    <select
+                      id={defaultSaveId}
+                      aria-describedby={defaultSaveHelpId}
+                      value={draft.defaultSavePath}
+                      onChange={(e) => updateField("defaultSavePath", e.target.value)}
+                    >
+                      {(() => {
+                        const options: string[] = [];
+                        for (const root of draft.approvedSaveRoots) {
+                          if (root && !options.includes(root)) {
+                            options.push(root);
+                          }
+                        }
+                        if (draft.defaultSavePath && !options.includes(draft.defaultSavePath)) {
+                          options.push(draft.defaultSavePath);
+                        }
+                        return options.map((root) => (
+                          <option key={root} value={root}>
+                            {root}
+                          </option>
+                        ));
+                      })()}
+                    </select>
+                  ) : (
+                    <input
+                      id={defaultSaveId}
+                      type="text"
+                      className="wizard-mono-input"
+                      aria-describedby={defaultSaveHelpId}
+                      value={draft.defaultSavePath}
+                      onChange={(e) => updateField("defaultSavePath", e.target.value)}
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                    />
+                  )}
+                  {canPickLocalFolder && (
                     <button
                       type="button"
                       className="btn-compact"
@@ -787,24 +850,42 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
                     </button>
                   )}
                 </div>
-              </label>
+                <span id={defaultSaveHelpId} className="wizard-opt-sub">
+                  Pre-selected folder when adding new downloads. Must be an approved download folder.
+                </span>
+              </div>
 
               <div className="roots-editor">
-                <span className="field-title">Approved Folders for Remote Devices</span>
+                <span className="field-title">Approved Download Folders</span>
+                <p className="wizard-opt-sub">
+                  Folders Diskrete is allowed to write to on this PC (used by both this desktop app and any paired remote devices).
+                </p>
                 <ul className="wizard-roots-chips">
                   {draft.approvedSaveRoots.map((root) => (
                     <li key={root} className="wizard-root-pill">
-                      <code>{root}</code>
+                      <code dir="ltr">{root}</code>
                       {capabilities.canUseCustomSavePath && draft.approvedSaveRoots.length > 1 && (
                         <button
                           type="button"
                           className="wizard-chip-remove"
                           onClick={() => handleRemoveRoot(root)}
-                          aria-label={`Remove save root ${root}`}
+                          aria-label={`Remove approved download folder ${root}`}
                         >
                           ×
                         </button>
                       )}
+                      {!capabilities.canUseCustomSavePath &&
+                        canRemoveLocalFolder &&
+                        draft.approvedSaveRoots.length > 1 && (
+                          <button
+                            type="button"
+                            className="wizard-chip-remove"
+                            onClick={() => void handleRemoveApprovedRootNative(root)}
+                            aria-label={`Remove approved download folder ${root}`}
+                          >
+                            ×
+                          </button>
+                        )}
                     </li>
                   ))}
                 </ul>
@@ -813,7 +894,7 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
                     <input
                       type="text"
                       className="wizard-mono-input"
-                      aria-label="New Approved Save Root"
+                      aria-label="New Approved Download Folder"
                       placeholder="/media/anime"
                       value={newRoot}
                       onChange={(e) => setNewRoot(e.target.value)}
@@ -826,7 +907,7 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
                     </button>
                   </div>
                 ) : (
-                  transport.pickDirectory && (
+                  canPickLocalFolder && (
                     <div className="inline-add-row">
                       <button
                         type="button"

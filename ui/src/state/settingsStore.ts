@@ -294,13 +294,13 @@ export const SETTING_CATALOG: SettingDescriptor[] = [
   {
     key: "defaultSavePath",
     label: "Default Download Folder",
-    description: "Destination folder for completed downloads.",
+    description: "Pre-selected folder when adding new downloads. Must be an approved download folder.",
     tab: "downloads",
     adminOnly: true,
     kind: "text",
     help: {
-      summary: "Default folder for newly added downloads.",
-      whyItProtects: "Paths are checked to prevent writing outside allowed folders.",
+      summary: "Folder pre-selected in Add Torrent and used for magnet or .torrent links.",
+      whyItProtects: "Diskrete only writes to folders you explicitly approve.",
     },
   },
   {
@@ -318,14 +318,14 @@ export const SETTING_CATALOG: SettingDescriptor[] = [
   },
   {
     key: "approvedSaveRoots",
-    label: "Approved Remote Folders",
-    description: "Folders that paired remote devices are allowed to save into.",
+    label: "Approved Download Folders",
+    description: "Folders where Diskrete is allowed to save downloads on this PC (applies to both this desktop app and paired remote devices).",
     tab: "downloads",
     adminOnly: true,
     kind: "string_list",
     help: {
-      summary: "Allowlist of folders selectable from paired phones or remote browsers.",
-      whyItProtects: "Prevents remote sessions from writing anywhere else on your system.",
+      summary: "Only folders on this list can be used to save downloads, create torrents, or move files. On desktop, use Add Folder... or Remove to manage folders.",
+      whyItProtects: "Stops the UI or any paired remote device from writing files to unapproved locations on your system.",
     },
   },
   {
@@ -822,7 +822,7 @@ export async function commitSettingsDraft(
   }
 
   if (!hasNetwork && !hasHooks) {
-    const errMsg = "Approved save folders cannot be modified directly with your current permissions.";
+    const errMsg = "Approved download folders cannot be edited as plain text in this session. On Diskrete Desktop, use Add Folder... or Remove to confirm changes in a system dialog, or sign in with Admin access.";
     return {
       ok: false,
       errors: [errMsg],

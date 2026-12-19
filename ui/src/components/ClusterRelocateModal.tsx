@@ -18,6 +18,7 @@ export interface ClusterRelocateModalProps {
   transport: ControlTransport;
   capabilities: RbacCapabilities;
   approvedSaveRoots: string[];
+  onApprovedRootAuthorized?: (root: string) => void;
   onRelocated?: (resp: ClusterRelocateResponse) => void;
   onNotify?: (message: string, tone?: "info" | "success" | "warn") => void;
   onClose: () => void;
@@ -54,6 +55,7 @@ export const ClusterRelocateModal: React.FC<ClusterRelocateModalProps> = ({
   transport,
   capabilities,
   approvedSaveRoots,
+  onApprovedRootAuthorized,
   onRelocated,
   onNotify,
   onClose,
@@ -101,6 +103,7 @@ export const ClusterRelocateModal: React.FC<ClusterRelocateModalProps> = ({
         setDest(picked);
         setDestTouched(true);
         setDestError(validateDestinationPath(picked));
+        onApprovedRootAuthorized?.(picked);
       }
     } catch (err) {
       setSubmitError(err instanceof Error ? err.message : "Folder selection failed");
@@ -334,7 +337,7 @@ export const ClusterRelocateModal: React.FC<ClusterRelocateModalProps> = ({
                       *
                     </span>
                   </label>
-                  <span className="cluster-dest-badge">Approved save roots</span>
+                  <span className="cluster-dest-badge">Approved download folders</span>
                 </div>
 
                 <div className="cluster-dest-input-row">
@@ -401,7 +404,7 @@ export const ClusterRelocateModal: React.FC<ClusterRelocateModalProps> = ({
                 )}
 
                 <span id={destHelpId} className="cluster-dest-help">
-                  Must remain inside an approved save folder
+                  Must be inside an approved download folder
                   {approvedSaveRoots.length > 0
                     ? `: ${approvedSaveRoots.map((r) => revealAndEscapeBidi(r).safeDisplayName).join(", ")}`
                     : "."}

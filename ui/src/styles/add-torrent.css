@@ -237,6 +237,23 @@ dialog.modal-dialog.add-torrent-dialog .add-torrent-mono-input {
   font-size: 12.5px;
 }
 
+.add-torrent-dest-row {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.add-torrent-dest-row .add-torrent-select-wrap {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.add-torrent-browse-btn {
+  flex-shrink: 0;
+  min-height: 40px;
+  white-space: nowrap;
+}
+
 .add-torrent-select-wrap {
   position: relative;
   display: flex;
@@ -627,6 +644,14 @@ dialog.modal-dialog.add-torrent-dialog .modal-footer.add-torrent-footer .btn-com
 }
 
 @media (max-width: 600px) {
+  .add-torrent-dest-row {
+    flex-wrap: wrap;
+  }
+
+  .add-torrent-dest-row .add-torrent-select-wrap {
+    flex: 1 1 100%;
+  }
+
   dialog.modal-dialog.add-torrent-dialog .modal-header {
     padding: 16px 16px 12px;
   }

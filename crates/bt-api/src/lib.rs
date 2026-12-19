@@ -119,6 +119,7 @@ pub use range::{
 };
 pub use security::{
     CidrPrefix, OverlayAuthority, OverlayTransportKind, SecurityConfig, TrustedProxyHeader,
+    validate_save_path_against,
 };
 pub use server::{
     ControlPlaneServer, ControlServerConfig, DEFAULT_MAX_LAN_CONNECTIONS,

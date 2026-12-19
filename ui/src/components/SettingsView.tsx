@@ -58,6 +58,8 @@ export interface SettingsViewProps {
   onSaveSchedule?: (patch: AutomationSchedulePatch) => Promise<void> | void;
   onExportDiagnostics?: () => Promise<void> | void;
   onRefreshInterfaces?: () => Promise<void> | void;
+  onApprovedRootAuthorized?: (root: string) => void;
+  onApprovedRootsReplaced?: (roots: string[]) => void;
   onUpdateField: <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => void;
   onCancel: () => void;
   onApply: () => Promise<void>;
@@ -93,8 +95,8 @@ const TABS: TabMeta[] = [
   },
   {
     id: "downloads",
-    label: "Downloads & Save Roots",
-    subtitle: "Default paths, staging quarantine, approved remote roots, and client migration.",
+    label: "Downloads & Folders",
+    subtitle: "Default download folder, approved download folders, staging quarantine, and client migration.",
   },
   {
     id: "speed",
@@ -448,6 +450,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onSaveSchedule,
   onExportDiagnostics,
   onRefreshInterfaces,
+  onApprovedRootAuthorized,
+  onApprovedRootsReplaced,
   onUpdateField,
   onCancel,
   onApply,
@@ -499,8 +503,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [scheduleError, setScheduleError] = useState<string | null>(null);
   const [confirmShutdown, setConfirmShutdown] = useState(false);
   const [shuttingDown, setShuttingDown] = useState(false);
+  const [pickingFolder, setPickingFolder] = useState(false);
+  const [removingRoot, setRemovingRoot] = useState<string | null>(null);
   const feedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const tabRefs = useRef<Partial<Record<SettingsTabId, HTMLButtonElement | null>>>({});
+
+  const sessionCtx = transport.getSessionContext();
+  const isLocalDesktop = sessionCtx.isLocalIpc || sessionCtx.scope === "DesktopUi";
+  const canPickLocalFolder = Boolean(transport.pickDirectory) && isLocalDesktop;
+  const canRemoveLocalFolder = Boolean(transport.removeApprovedSaveRoot) && isLocalDesktop;
 
   const scheduleDragRef = useRef<{
     active: boolean;
@@ -717,25 +728,51 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   };
 
   const handlePickFolderSetting = async (forApprovedRoots: boolean) => {
-    if (!transport.pickDirectory || !capabilities.canManageAdminSettings) return;
+    if (!transport.pickDirectory || !capabilities.canManageAdminSettings || pickingFolder) return;
+    setPickingFolder(true);
     try {
       const picked = await transport.pickDirectory();
       if (!picked) return;
+      if (onApprovedRootAuthorized) {
+        onApprovedRootAuthorized(picked);
+      } else if (capabilities.canUseCustomSavePath) {
+        if (!store.draft.approvedSaveRoots.includes(picked)) {
+          onUpdateField("approvedSaveRoots", [...store.draft.approvedSaveRoots, picked]);
+        }
+        await Promise.resolve(onRefreshInterfaces?.());
+      } else {
+        await Promise.resolve(onRefreshInterfaces?.());
+      }
       if (!forApprovedRoots) {
         onUpdateField("defaultSavePath", picked);
       }
-      if (!store.draft.approvedSaveRoots.includes(picked)) {
-        onUpdateField("approvedSaveRoots", [...store.draft.approvedSaveRoots, picked]);
-      }
-      await Promise.resolve(onRefreshInterfaces?.());
       onNotify?.(
         forApprovedRoots
-          ? `Authorized download folder: ${picked}`
-          : `Selected download folder: ${picked}. Click Apply Settings to save default path.`,
+          ? `Approved download folder added: ${picked}`
+          : `Approved ${picked}. Click Apply Settings to save it as your default download folder.`,
         "success",
       );
     } catch (err) {
       onNotify?.(err instanceof Error ? err.message : "Failed to choose folder", "warn");
+    } finally {
+      setPickingFolder(false);
+    }
+  };
+
+  const handleRemoveApprovedRoot = async (root: string) => {
+    if (!transport.removeApprovedSaveRoot || !capabilities.canManageAdminSettings || removingRoot) {
+      return;
+    }
+    setRemovingRoot(root);
+    try {
+      const updated = await transport.removeApprovedSaveRoot(root);
+      if (!updated) return;
+      onApprovedRootsReplaced?.(updated);
+      onNotify?.(`Removed approved download folder: ${root}`, "success");
+    } catch (err) {
+      onNotify?.(err instanceof Error ? err.message : "Failed to remove approved folder", "warn");
+    } finally {
+      setRemovingRoot(null);
     }
   };
 
@@ -798,25 +835,54 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             />
           )}
 
-          {desc.kind === "text" && desc.key === "defaultSavePath" && transport.pickDirectory ? (
+          {desc.kind === "text" && desc.key === "defaultSavePath" && canPickLocalFolder ? (
             <div className="inline-add-row">
-              <input
-                id={`setting-${desc.key}`}
-                type="text"
-                disabled={locked}
-                value={typeof val === "string" ? val : ""}
-                onChange={(e) =>
-                  onUpdateField(desc.key, e.target.value as AppSettings[typeof desc.key])
-                }
-              />
+              {!capabilities.canUseCustomSavePath ? (
+                <select
+                  id={`setting-${desc.key}`}
+                  disabled={locked || pickingFolder}
+                  value={typeof val === "string" ? val : ""}
+                  onChange={(e) =>
+                    onUpdateField(desc.key, e.target.value as AppSettings[typeof desc.key])
+                  }
+                >
+                  {(() => {
+                    const current = typeof val === "string" ? val : "";
+                    const options: string[] = [];
+                    for (const root of store.draft.approvedSaveRoots) {
+                      if (root && !options.includes(root)) {
+                        options.push(root);
+                      }
+                    }
+                    if (current && !options.includes(current)) {
+                      options.push(current);
+                    }
+                    return options.map((root) => (
+                      <option key={root} value={root}>
+                        {root}
+                      </option>
+                    ));
+                  })()}
+                </select>
+              ) : (
+                <input
+                  id={`setting-${desc.key}`}
+                  type="text"
+                  disabled={locked}
+                  value={typeof val === "string" ? val : ""}
+                  onChange={(e) =>
+                    onUpdateField(desc.key, e.target.value as AppSettings[typeof desc.key])
+                  }
+                />
+              )}
               <button
                 type="button"
                 className="btn-compact"
                 data-testid="settings-pick-folder-btn"
-                disabled={locked}
+                disabled={locked || pickingFolder || removingRoot !== null}
                 onClick={() => void handlePickFolderSetting(false)}
               >
-                Choose Folder...
+                {pickingFolder ? "Authorizing..." : "Choose Folder..."}
               </button>
             </div>
           ) : (
@@ -853,23 +919,41 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           {desc.kind === "string_list" &&
           desc.key === "approvedSaveRoots" &&
           !capabilities.canUseCustomSavePath &&
-          transport.pickDirectory ? (
-            <div className="inline-add-row">
-              <input
-                id={`setting-${desc.key}`}
-                type="text"
-                readOnly
-                value={Array.isArray(val) ? val.join(", ") : ""}
-              />
-              <button
-                type="button"
-                className="btn-compact"
-                data-testid="settings-add-approved-folder-btn"
-                disabled={locked}
-                onClick={() => void handlePickFolderSetting(true)}
-              >
-                Add Folder...
-              </button>
+          canPickLocalFolder ? (
+            <div className="settings-roots-editor">
+              <ul className="settings-roots-chips">
+                {(Array.isArray(val) ? val : []).map((root) => (
+                  <li key={root} className="settings-root-pill">
+                    <code dir="ltr">{root}</code>
+                    {Array.isArray(val) && val.length > 1 && canRemoveLocalFolder && (
+                      <button
+                        type="button"
+                        className="settings-chip-remove"
+                        data-testid="settings-remove-approved-folder-btn"
+                        aria-label={`Remove approved download folder ${root}`}
+                        disabled={pickingFolder || removingRoot !== null}
+                        onClick={() => void handleRemoveApprovedRoot(root)}
+                      >
+                        ×
+                      </button>
+                    )}
+                  </li>
+                ))}
+              </ul>
+              <div className="inline-add-row">
+                <button
+                  type="button"
+                  className="btn-compact"
+                  data-testid="settings-add-approved-folder-btn"
+                  disabled={locked || pickingFolder || removingRoot !== null}
+                  onClick={() => void handlePickFolderSetting(true)}
+                >
+                  {pickingFolder ? "Authorizing..." : "Add Folder..."}
+                </button>
+              </div>
+              <p className="settings-roots-note">
+                Folder additions and removals apply immediately after you confirm in the system dialog.
+              </p>
             </div>
           ) : (
             desc.kind === "string_list" && (

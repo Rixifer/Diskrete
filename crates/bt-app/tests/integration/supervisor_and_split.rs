@@ -602,6 +602,22 @@ async fn unconfigured_boot_wizard_respawn_cold_reload_and_trusted_folder_picker(
     );
     assert_eq!(still_forbidden.status, 403);
 
+    // DesktopUi can set default_save_path to the approved extra_dir and it persists across restart.
+    let set_default_resp = must(
+        handler
+            .request(&bt_app::DesktopBridgeRequest {
+                method: bt_app::DesktopBridgeMethod::Put,
+                path: "/api/v1/admin/network".to_owned(),
+                query: BTreeMap::new(),
+                body: Some(serde_json::json!({
+                    "default_save_path": extra_dir.display().to_string(),
+                })),
+            })
+            .await,
+        "PUT default_save_path to authorized folder",
+    );
+    assert_eq!(set_default_resp.status, 200);
+
     let report = handler
         .shutdown()
         .await
@@ -655,6 +671,64 @@ async fn unconfigured_boot_wizard_respawn_cold_reload_and_trusted_folder_picker(
                     .any(|s| Path::new(s) == extra_dir.as_path())
             }),
         "persisted picked folder must survive cold restart"
+    );
+    assert_eq!(
+        restart_net_resp
+            .data
+            .get("default_save_path")
+            .and_then(|v| v.as_str())
+            .map(Path::new),
+        Some(extra_dir.as_path()),
+        "persisted default_save_path must survive cold restart"
+    );
+
+    // 5. Removing extra_dir via Supervisor stdin removes it, resets default_save_path,
+    // and refuses removing the last remaining approved folder.
+    let remaining_roots = must(
+        restarted.remove_approved_save_root(&extra_dir).await,
+        "remove_approved_save_root extra_dir",
+    );
+    assert!(
+        !remaining_roots
+            .iter()
+            .any(|s| Path::new(s) == extra_dir.as_path()),
+        "removed folder must no longer be in remaining approved_save_roots"
+    );
+    assert!(
+        restarted
+            .get_environment()
+            .approved_save_roots
+            .as_ref()
+            .is_some_and(|roots| !roots.iter().any(|s| Path::new(s) == extra_dir.as_path())),
+        "handler environment must reflect removed approved folder"
+    );
+    let after_remove_net = must(
+        restarted
+            .request(&bt_app::DesktopBridgeRequest {
+                method: bt_app::DesktopBridgeMethod::Get,
+                path: "/api/v1/admin/network".to_owned(),
+                query: BTreeMap::new(),
+                body: None,
+            })
+            .await,
+        "GET network after removing extra_dir",
+    );
+    assert_eq!(after_remove_net.status, 200);
+    assert_eq!(
+        after_remove_net
+            .data
+            .get("default_save_path")
+            .and_then(|v| v.as_str())
+            .map(Path::new),
+        Some(save_root.as_path()),
+        "default_save_path must fall back to remaining approved folder"
+    );
+    assert!(
+        restarted
+            .remove_approved_save_root(&save_root)
+            .await
+            .is_err(),
+        "removing the last remaining approved download folder must fail"
     );
 
     let _ = restarted.shutdown().await;

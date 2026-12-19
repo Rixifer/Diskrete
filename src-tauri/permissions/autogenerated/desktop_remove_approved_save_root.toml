@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-desktop-remove-approved-save-root"
+description = "Enables the desktop_remove_approved_save_root command without any pre-configured scope."
+commands.allow = ["desktop_remove_approved_save_root"]
+
+[[permission]]
+identifier = "deny-desktop-remove-approved-save-root"
+description = "Denies the desktop_remove_approved_save_root command without any pre-configured scope."
+commands.deny = ["desktop_remove_approved_save_root"]

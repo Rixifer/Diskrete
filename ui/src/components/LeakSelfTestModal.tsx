@@ -258,8 +258,8 @@ export const LeakSelfTestModal: React.FC<LeakSelfTestModalProps> = ({
     report?.overall === "pass"
       ? "PASS: Route Protected"
       : report?.overall === "warn"
-        ? "WARN \u2014 Live Drop Test Unverified"
-        : "FAIL \u2014 Leak Risk Detected";
+        ? "WARN: Live Drop Test Unverified"
+        : "FAIL: Leak Risk Detected";
 
   const safeEgress = report ? revealAndEscapeBidi(report.egressSummary).safeDisplayName : "";
 

@@ -343,6 +343,9 @@ pub(super) async fn dispatch_system_route<S: StreamIo>(
                     .collect();
                 persist_meta_json(runtime, "approved_save_roots", &root_strings).await?;
             }
+            if let Some(ref sp) = prepared.validated_default_save {
+                persist_meta_json(runtime, "default_save_path", sp).await?;
+            }
             let preview_net = merge_network_settings_snapshot(
                 runtime.automation.network_settings(),
                 &prepared.net_patch,

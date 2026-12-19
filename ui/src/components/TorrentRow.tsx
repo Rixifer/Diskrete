@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useRef } from "react";
 import { inspectFilenameSafety, revealAndEscapeBidi } from "../security/filenameSafety";
 import type { RbacCapabilities } from "../security/rbac";
 import type { CompactColumnId, ProgressDisplayMode, UiDensity } from "../state/uiPreferences";
@@ -10,6 +10,7 @@ import {
   formatTorrentSize,
   resolveDisplayState,
 } from "../utils/format";
+import { FloatingPopover } from "./FloatingPopover";
 
 export interface TorrentRowProps {
   torrent: TorrentView;
@@ -164,6 +165,7 @@ function TorrentRowInner({
   onRemove,
   onNotify,
 }: TorrentRowProps) {
+  const moreBtnRef = useRef<HTMLButtonElement | null>(null);
   const safety = inspectFilenameSafety(torrent.name);
   const hasHighRiskFlag = safety.isFlagged;
   const pctText = formatProgressPercent(torrent.progress_ppm);
@@ -176,6 +178,140 @@ function TorrentRowInner({
   const dlSpeedText = formatSpeed(downloadRateBps);
   const ulSpeedText = formatSpeed(uploadRateBps);
 
+  const renderOverflowActions = () => {
+    if (!capabilities.canControlTorrents && !capabilities.canRemoveTorrent) {
+      return null;
+    }
+    return (
+      <div className="row-actions-menu-wrap">
+        <button
+          ref={moreBtnRef}
+          type="button"
+          className="btn-xs btn-action-more"
+          aria-haspopup="menu"
+          aria-expanded={isActionMenuOpen}
+          aria-label={`More actions for ${safety.safeDisplayName}`}
+          data-testid={`row-actions-menu-btn-${torrent.id}`}
+          onClick={(e) => {
+            e.stopPropagation();
+            onToggleActionMenu?.(isActionMenuOpen ? null : torrent.id);
+          }}
+        >
+          ⋯
+        </button>
+        <FloatingPopover
+          open={isActionMenuOpen}
+          anchorRef={moreBtnRef}
+          onClose={() => onToggleActionMenu?.(null)}
+          align="end"
+          preferredPlacement={openMenuUpward ? "above" : "below"}
+          role="menu"
+          ariaLabel={`Actions for ${safety.safeDisplayName}`}
+          className="row-actions-menu is-portaled"
+          testId={`row-actions-menu-${torrent.id}`}
+          enableMenuKeyboardNav
+        >
+          {capabilities.canControlTorrents && (
+            <button
+              type="button"
+              role="menuitem"
+              className="row-actions-item"
+              onClick={() => {
+                onToggleActionMenu?.(null);
+                onRecheck(torrent.id);
+              }}
+            >
+              Recheck Pieces
+            </button>
+          )}
+          <button
+            type="button"
+            role="menuitem"
+            className="row-actions-item"
+            onClick={() => {
+              onToggleActionMenu?.(null);
+              onSelect(torrent.id);
+            }}
+          >
+            Inspect Details
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="row-actions-item"
+            onClick={() => {
+              onToggleActionMenu?.(null);
+              if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+                void navigator.clipboard.writeText(torrent.info_hash_v1);
+              }
+              onNotify?.("Info hash copied to clipboard", "success");
+            }}
+          >
+            Copy Info Hash
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="row-actions-item"
+            onClick={() => {
+              onToggleActionMenu?.(null);
+              const bridge =
+                typeof window !== "undefined" ? window.__BT_DESKTOP_BRIDGE__ : undefined;
+              const safeSavePath = revealAndEscapeBidi(torrent.save_path).safeDisplayName;
+              if (bridge?.revealPath) {
+                void bridge.revealPath(torrent.save_path).then(
+                  () => onNotify?.(`Opened ${safeSavePath}`, "info"),
+                  (err: unknown) => {
+                    const msg = err instanceof Error ? err.message : String(err);
+                    onNotify?.(`Could not open folder: ${msg}`, "warn");
+                  },
+                );
+              } else {
+                if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+                  void navigator.clipboard.writeText(torrent.save_path);
+                }
+                onNotify?.(`Folder path copied: ${safeSavePath}`, "info");
+              }
+            }}
+          >
+            {typeof window !== "undefined" && window.__BT_DESKTOP_BRIDGE__?.revealPath
+              ? "Show in Folder"
+              : "Copy Save Folder"}
+          </button>
+          {capabilities.canRemoveTorrent && (
+            <hr className="row-actions-divider" aria-hidden="true" />
+          )}
+          {capabilities.canRemoveTorrent && (
+            <button
+              type="button"
+              role="menuitem"
+              className="row-actions-item is-danger"
+              onClick={() => {
+                onToggleActionMenu?.(null);
+                onRemove(torrent.id, false);
+              }}
+            >
+              Remove from List
+            </button>
+          )}
+          {capabilities.canRemoveTorrent && capabilities.canDeleteFiles && (
+            <button
+              type="button"
+              role="menuitem"
+              className="row-actions-item is-danger"
+              onClick={() => {
+                onToggleActionMenu?.(null);
+                onRemove(torrent.id, true);
+              }}
+            >
+              Remove + Delete Files
+            </button>
+          )}
+        </FloatingPopover>
+      </div>
+    );
+  };
+
   if (isMobileLayout) {
     return (
       <div
@@ -184,7 +320,7 @@ function TorrentRowInner({
         data-testid={`torrent-row-${torrent.id}`}
         data-torrent-id={torrent.id}
         aria-selected={isSelected}
-        className={`torrent-row is-mobile-card ${isSelected ? "is-selected" : ""}`}
+        className={`torrent-row is-mobile-card ${isSelected ? "is-selected" : ""} ${isActionMenuOpen ? "has-open-menu" : ""}`}
         style={{
           transform: `translateY(${topOffset}px)`,
           height: `${Math.max(40, rowHeight - 8)}px`,
@@ -296,6 +432,7 @@ function TorrentRowInner({
               Remove
             </button>
           )}
+          {renderOverflowActions()}
         </div>
       </div>
     );
@@ -309,7 +446,7 @@ function TorrentRowInner({
         data-testid={`torrent-row-${torrent.id}`}
         data-torrent-id={torrent.id}
         aria-selected={isSelected}
-        className={`torrent-row is-comfortable ${isSelected ? "is-selected" : ""}`}
+        className={`torrent-row is-comfortable ${isSelected ? "is-selected" : ""} ${isActionMenuOpen ? "has-open-menu" : ""}`}
         style={{
           transform: `translateY(${topOffset}px)`,
           height: `${Math.max(40, rowHeight - 8)}px`,
@@ -435,6 +572,7 @@ function TorrentRowInner({
               Remove
             </button>
           )}
+          {renderOverflowActions()}
         </div>
       </div>
     );
@@ -641,128 +779,7 @@ function TorrentRowInner({
               )}
             </>
           )}
-          {(capabilities.canControlTorrents || capabilities.canRemoveTorrent) && (
-            <div className="row-actions-menu-wrap">
-              <button
-                type="button"
-                className="btn-xs btn-action-more"
-                aria-haspopup="menu"
-                aria-expanded={isActionMenuOpen}
-                aria-label={`More actions for ${safety.safeDisplayName}`}
-                data-testid={`row-actions-menu-btn-${torrent.id}`}
-                onClick={() =>
-                  onToggleActionMenu?.(isActionMenuOpen ? null : torrent.id)
-                }
-              >
-                ⋯
-              </button>
-              {isActionMenuOpen && (
-                <div
-                  role="menu"
-                  aria-label={`Actions for ${safety.safeDisplayName}`}
-                  className={`row-actions-menu ${openMenuUpward ? "is-upward" : ""}`}
-                  data-testid={`row-actions-menu-${torrent.id}`}
-                >
-                  {capabilities.canControlTorrents && (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      className="row-actions-item"
-                      onClick={() => {
-                        onToggleActionMenu?.(null);
-                        onRecheck(torrent.id);
-                      }}
-                    >
-                      Recheck Pieces
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="row-actions-item"
-                    onClick={() => {
-                      onToggleActionMenu?.(null);
-                      onSelect(torrent.id);
-                    }}
-                  >
-                    Inspect Details
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="row-actions-item"
-                    onClick={() => {
-                      onToggleActionMenu?.(null);
-                      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-                        void navigator.clipboard.writeText(torrent.info_hash_v1);
-                      }
-                      onNotify?.("Info hash copied to clipboard", "success");
-                    }}
-                  >
-                    Copy Info Hash
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="row-actions-item"
-                    onClick={() => {
-                      onToggleActionMenu?.(null);
-                      const bridge =
-                        typeof window !== "undefined" ? window.__BT_DESKTOP_BRIDGE__ : undefined;
-                      const safeSavePath = revealAndEscapeBidi(torrent.save_path).safeDisplayName;
-                      if (bridge?.revealPath) {
-                        void bridge.revealPath(torrent.save_path).then(
-                          () => onNotify?.(`Opened ${safeSavePath}`, "info"),
-                          (err: unknown) => {
-                            const msg = err instanceof Error ? err.message : String(err);
-                            onNotify?.(`Could not open folder: ${msg}`, "warn");
-                          },
-                        );
-                      } else {
-                        if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-                          void navigator.clipboard.writeText(torrent.save_path);
-                        }
-                        onNotify?.(`Folder path copied: ${safeSavePath}`, "info");
-                      }
-                    }}
-                  >
-                    {typeof window !== "undefined" && window.__BT_DESKTOP_BRIDGE__?.revealPath
-                      ? "Show in Folder"
-                      : "Copy Save Folder"}
-                  </button>
-                  {capabilities.canRemoveTorrent && (
-                    <div className="row-actions-divider" role="separator" />
-                  )}
-                  {capabilities.canRemoveTorrent && (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      className="row-actions-item is-danger"
-                      onClick={() => {
-                        onToggleActionMenu?.(null);
-                        onRemove(torrent.id, false);
-                      }}
-                    >
-                      Remove from List
-                    </button>
-                  )}
-                  {capabilities.canRemoveTorrent && capabilities.canDeleteFiles && (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      className="row-actions-item is-danger"
-                      onClick={() => {
-                        onToggleActionMenu?.(null);
-                        onRemove(torrent.id, true);
-                      }}
-                    >
-                      Remove + Delete Files
-                    </button>
-                  )}
-                </div>
-              )}
-            </div>
-          )}
+          {renderOverflowActions()}
         </div>
       )}
     </div>

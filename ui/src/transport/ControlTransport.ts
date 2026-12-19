@@ -135,6 +135,7 @@ export interface BtDesktopBridge {
   ) => () => void;
   resolveStreamUrl?: (torrentId: number, fileIndex: number, rawStreamUrl: string) => string;
   pickDirectory?: () => Promise<string | null>;
+  removeApprovedSaveRoot?: (path: string) => Promise<string[] | null>;
   revealPath?: (path: string) => Promise<void>;
   runLeakSelfTest?: (settings: AppSettings) => Promise<LeakSelfTestReport>;
   setCloseToTray?: (enabled: boolean) => Promise<void>;
@@ -234,6 +235,7 @@ export interface ControlTransport {
 
   resolveStreamUrl(rawStreamUrl: string, torrentId: number, fileIndex: number): string | null;
   pickDirectory?(): Promise<string | null>;
+  removeApprovedSaveRoot?(path: string): Promise<string[] | null>;
   runLeakSelfTest?(settings: AppSettings): Promise<LeakSelfTestReport>;
   pickImportSource?(sourceKind: MigrationSourceKind): Promise<string | null>;
   previewMigration?(

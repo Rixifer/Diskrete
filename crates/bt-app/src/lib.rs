@@ -52,7 +52,7 @@ pub use desktop::{
     MAX_DEEP_LINK_TORRENT_BYTES, PreparedInPlaceUpdate, ThemePreference, TrayActionOutcome,
     TrayMenuAction, audit_tauri_capabilities_json, audit_tauri_config_json,
     commit_staged_in_place_update, desktop_stream_origin, preload_bridge_script,
-    stage_verified_in_place_update, validate_strict_csp,
+    sanitize_approved_save_root, stage_verified_in_place_update, validate_strict_csp,
 };
 pub use release_check::{
     DEFAULT_RELEASE_HTTP_TIMEOUT_MS, MAX_RELEASE_HEADER_BYTES, MAX_RELEASE_MANIFEST_BYTES,

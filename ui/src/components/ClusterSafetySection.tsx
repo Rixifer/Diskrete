@@ -15,6 +15,7 @@ export interface ClusterSafetySectionProps {
   transport: ControlTransport;
   capabilities: RbacCapabilities;
   approvedSaveRoots?: string[];
+  onApprovedRootAuthorized?: (root: string) => void;
   onRelocated?: (resp: ClusterRelocateResponse) => void;
   onNotify?: (message: string, tone?: "info" | "success" | "warn") => void;
 }
@@ -26,6 +27,7 @@ export const ClusterSafetySection: React.FC<ClusterSafetySectionProps> = ({
   transport,
   capabilities,
   approvedSaveRoots = [],
+  onApprovedRootAuthorized,
   onRelocated,
   onNotify,
 }) => {
@@ -237,6 +239,7 @@ export const ClusterSafetySection: React.FC<ClusterSafetySectionProps> = ({
           transport={transport}
           capabilities={capabilities}
           approvedSaveRoots={approvedSaveRoots}
+          onApprovedRootAuthorized={onApprovedRootAuthorized}
           onRelocated={(resp) => {
             setRefreshTick((n) => n + 1);
             onRelocated?.(resp);
