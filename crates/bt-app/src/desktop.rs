@@ -1739,20 +1739,6 @@ impl DesktopBridgeHandler {
             )));
         }
 
-        let same_root_path = |a: &str, b: &str| -> bool {
-            if a == b || Path::new(a) == Path::new(b) {
-                return true;
-            }
-            #[cfg(windows)]
-            {
-                a.eq_ignore_ascii_case(b)
-            }
-            #[cfg(not(windows))]
-            {
-                false
-            }
-        };
-
         let extract_roots_and_default =
             |resp: &bt_api::HttpResponse| -> Option<(Vec<String>, Option<String>)> {
                 if resp.status != 200 {
@@ -1815,7 +1801,10 @@ impl DesktopBridgeHandler {
             ),
         };
 
-        if !current_roots.iter().any(|r| same_root_path(r, &sanitized)) {
+        if !current_roots
+            .iter()
+            .any(|r| crate::supervisor::same_save_root_path(r, &sanitized))
+        {
             return Err(AppError::InvalidArgs(
                 "folder is not in approved download folders".to_owned(),
             ));
@@ -1823,7 +1812,7 @@ impl DesktopBridgeHandler {
 
         let remaining: Vec<String> = current_roots
             .into_iter()
-            .filter(|r| !same_root_path(r, &sanitized))
+            .filter(|r| !crate::supervisor::same_save_root_path(r, &sanitized))
             .collect();
         if remaining.is_empty() {
             return Err(AppError::InvalidArgs(
@@ -1842,7 +1831,9 @@ impl DesktopBridgeHandler {
                     .raw_request("GET", "/api/v1/admin/network", &[], None)
                     .await
                     && let Some(roots) = extract_ready_roots(&net_resp)
-                    && !roots.iter().any(|r| same_root_path(r, &sanitized))
+                    && !roots
+                        .iter()
+                        .any(|r| crate::supervisor::same_save_root_path(r, &sanitized))
                 {
                     if let Ok(mut guard) = self.approved_save_roots.write() {
                         *guard = roots.clone();

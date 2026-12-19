@@ -34,17 +34,14 @@ const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const CHILD_SHUTDOWN_BUDGET: Duration = Duration::from_millis(2_500);
 const MAX_SUPERVISOR_CMD_BYTES: usize = 16 * 1024;
 
-fn same_save_root_path(a: &str, b: &str) -> bool {
-    if a == b || Path::new(a) == Path::new(b) {
-        return true;
-    }
+pub(crate) fn same_save_root_path(a: &str, b: &str) -> bool {
     #[cfg(windows)]
     {
-        a.eq_ignore_ascii_case(b)
+        a == b || Path::new(a) == Path::new(b) || a.eq_ignore_ascii_case(b)
     }
     #[cfg(not(windows))]
     {
-        false
+        a == b || Path::new(a) == Path::new(b)
     }
 }
 
