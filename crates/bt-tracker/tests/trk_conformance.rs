@@ -40,7 +40,7 @@ fn empty_tls() -> StrictTlsConfig {
 fn sample_req(event: TrackerEvent, is_private: bool) -> AnnounceRequest {
     AnnounceRequest {
         info_hash: InfoHashV1([0x42_u8; 20]),
-        peer_id: PeerId(*b"-DK0400-123456789012"),
+        peer_id: PeerId(*b"-DK0401-123456789012"),
         port: 51413,
         uploaded: 4096,
         downloaded: 8192,
@@ -1555,7 +1555,7 @@ async fn trk_04_bep12_tier_isolation_single_fire_events_and_clean_requests() {
     let mut dual_swarm = TrackerSwarmState::new(
         TrackerSwarmConfig {
             info_hashes: InfoHashSet::V1(InfoHashV1([0x67_u8; 20])),
-            peer_id: PeerId(*b"-DK0400-123456789012"),
+            peer_id: PeerId(*b"-DK0401-123456789012"),
             is_private: true,
             left: 4096,
             raw_tiers: vec![vec!["http://dual.tracker.example:8080/announce".to_owned()]],
@@ -1897,9 +1897,9 @@ async fn sec19_canonicalized_public_only_trackers_blocks_announce_and_scrape() {
 
 #[tokio::test]
 async fn trk_golden_profile_freeze_http_udp_and_stealth_policy() {
-    assert_eq!(DISKRETE_PEER_ID_PREFIX, *b"-DK0400-");
-    assert_eq!(DISKRETE_USER_AGENT, "Diskrete/0.4.0");
-    assert_eq!(DISKRETE_BEP10_CLIENT_VERSION, "Diskrete 0.4.0");
+    assert_eq!(DISKRETE_PEER_ID_PREFIX, *b"-DK0401-");
+    assert_eq!(DISKRETE_USER_AGENT, "Diskrete/0.4.1");
+    assert_eq!(DISKRETE_BEP10_CLIENT_VERSION, "Diskrete 0.4.1");
     assert_eq!(DISKRETE_DHT_VERSION, *b"DK04");
 
     let clock = SimClock::new();
@@ -1984,7 +1984,7 @@ async fn trk_golden_profile_freeze_http_udp_and_stealth_policy() {
 
     let mut rng = SimRng::from_seed(0x1133_5577);
     let priv_pid = PeerId(generate_peer_id_for_torrent(&mut rng, &std_privacy, true));
-    assert_eq!(priv_pid.0.get(..8), Some(b"-DK0400-".as_slice()));
+    assert_eq!(priv_pid.0.get(..8), Some(b"-DK0401-".as_slice()));
 
     // 1. Standard private HTTP announce -> exact query param order & canonical 5 headers.
     let mut swarm = TrackerSwarmState::new(
@@ -2058,8 +2058,8 @@ async fn trk_golden_profile_freeze_http_udp_and_stealth_policy() {
         &stealth_privacy,
         true,
     ));
-    assert_ne!(stealth_pub_pid.0.get(..8), Some(b"-DK0400-".as_slice()));
-    assert_eq!(stealth_priv_pid.0.get(..8), Some(b"-DK0400-".as_slice()));
+    assert_ne!(stealth_pub_pid.0.get(..8), Some(b"-DK0401-".as_slice()));
+    assert_eq!(stealth_priv_pid.0.get(..8), Some(b"-DK0401-".as_slice()));
 
     let mut stealth_pub_req = auth_req.clone();
     stealth_pub_req.is_private = false;
@@ -2120,7 +2120,7 @@ async fn trk_golden_profile_freeze_http_udp_and_stealth_policy() {
             r0.headers,
             vec![
                 ("Host".to_owned(), "203.0.113.90:8080".to_owned()),
-                ("User-Agent".to_owned(), "Diskrete/0.4.0".to_owned()),
+                ("User-Agent".to_owned(), "Diskrete/0.4.1".to_owned()),
                 ("Accept".to_owned(), "*/*".to_owned()),
                 ("Accept-Encoding".to_owned(), "identity".to_owned()),
                 ("Connection".to_owned(), "keep-alive".to_owned()),
@@ -2168,7 +2168,7 @@ async fn trk_golden_profile_freeze_http_udp_and_stealth_policy() {
             r3.headers,
             vec![
                 ("Host".to_owned(), "203.0.113.90:8080".to_owned()),
-                ("User-Agent".to_owned(), "Diskrete/0.4.0".to_owned()),
+                ("User-Agent".to_owned(), "Diskrete/0.4.1".to_owned()),
                 ("Accept".to_owned(), "*/*".to_owned()),
                 ("Accept-Encoding".to_owned(), "identity".to_owned()),
                 ("Connection".to_owned(), "keep-alive".to_owned()),
@@ -2181,7 +2181,7 @@ async fn trk_golden_profile_freeze_http_udp_and_stealth_policy() {
         );
     }
 
-    // 4. BEP 15 UDP announce carries `-DK0400-` peer_id, scoped HMAC `key`, and BEP 41 URLData.
+    // 4. BEP 15 UDP announce carries `-DK0401-` peer_id, scoped HMAC `key`, and BEP 41 URLData.
     let udp_ctx = AnnounceRuntimeContext {
         real_listen_port: 51413,
         key: Some(swarm.tracker_key_for_url("udp://203.0.113.90:6969/announce?passkey=udp_tok")),
@@ -2202,7 +2202,7 @@ async fn trk_golden_profile_freeze_http_udp_and_stealth_policy() {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let first = anns.first().unwrap_or_else(|| panic!("missing udp ann"));
-        assert_eq!(first.peer_id.0.get(..8), Some(b"-DK0400-".as_slice()));
+        assert_eq!(first.peer_id.0.get(..8), Some(b"-DK0401-".as_slice()));
         assert_eq!(
             first.key,
             swarm.tracker_key_for_url("udp://203.0.113.90:6969/announce?passkey=udp_tok")
@@ -2244,7 +2244,7 @@ async fn announce_to_all_tiers_defaults_true_for_public_and_false_for_private() 
     let mut public_swarm = TrackerSwarmState::new(
         TrackerSwarmConfig {
             info_hashes: InfoHashSet::V1(InfoHashV1([0x11_u8; 20])),
-            peer_id: PeerId(*b"-DK0400-123456789012"),
+            peer_id: PeerId(*b"-DK0401-123456789012"),
             is_private: false,
             left: 4096,
             raw_tiers: tiers.clone(),
@@ -2260,7 +2260,7 @@ async fn announce_to_all_tiers_defaults_true_for_public_and_false_for_private() 
     let mut private_swarm = TrackerSwarmState::new(
         TrackerSwarmConfig {
             info_hashes: InfoHashSet::V1(InfoHashV1([0x22_u8; 20])),
-            peer_id: PeerId(*b"-DK0400-123456789012"),
+            peer_id: PeerId(*b"-DK0401-123456789012"),
             is_private: true,
             left: 4096,
             raw_tiers: tiers,
@@ -3000,7 +3000,7 @@ async fn h14_immediate_completed_after_inflight_started_and_paused_guard() {
     let mut swarm = TrackerSwarmState::new(
         TrackerSwarmConfig {
             info_hashes: InfoHashSet::V1(InfoHashV1([0x14_u8; 20])),
-            peer_id: PeerId(*b"-DK0400-141414141414"),
+            peer_id: PeerId(*b"-DK0401-141414141414"),
             is_private: true,
             left: 16_384,
             raw_tiers: vec![vec![url.clone()]],
@@ -3059,7 +3059,7 @@ async fn h14_immediate_completed_after_inflight_started_and_paused_guard() {
     let mut paused_swarm = TrackerSwarmState::new(
         TrackerSwarmConfig {
             info_hashes: InfoHashSet::V1(InfoHashV1([0x15_u8; 20])),
-            peer_id: PeerId(*b"-DK0400-151515151515"),
+            peer_id: PeerId(*b"-DK0401-151515151515"),
             is_private: true,
             left: 16_384,
             raw_tiers: vec![vec![url]],
@@ -3107,7 +3107,7 @@ async fn h14_preserves_slot_state_across_tier_edits_and_endpoint_updates() {
     let mut swarm = TrackerSwarmState::new(
         TrackerSwarmConfig {
             info_hashes: InfoHashSet::V1(InfoHashV1([0x24_u8; 20])),
-            peer_id: PeerId(*b"-DK0400-242424242424"),
+            peer_id: PeerId(*b"-DK0401-242424242424"),
             is_private: true,
             left: 8_192,
             raw_tiers: vec![vec![t1.clone()]],
@@ -3219,7 +3219,7 @@ async fn h14_stale_job_key_and_slot_gen_rejected() {
     let mut swarm = TrackerSwarmState::new(
         TrackerSwarmConfig {
             info_hashes: InfoHashSet::V1(InfoHashV1([0x34_u8; 20])),
-            peer_id: PeerId(*b"-DK0400-343434343434"),
+            peer_id: PeerId(*b"-DK0401-343434343434"),
             is_private: true,
             left: 8_192,
             raw_tiers: vec![vec![t1.clone()]],

@@ -348,9 +348,9 @@ fn ci_and_release_workflows_include_cross_platform_reproducibility_and_sbom_veri
 fn private_tracker_conformance_report_covers_all_required_sections_and_evidence() {
     let report = read_repo_file("docs/PRIVATE_TRACKER_CONFORMANCE_REPORT.md");
     for needle in [
-        "-DK0400-",
-        "Diskrete/0.4.0",
-        "Diskrete 0.4.0",
+        "-DK0401-",
+        "Diskrete/0.4.1",
+        "Diskrete 0.4.1",
         "DK04",
         "HMAC",
         "obfuscation",
