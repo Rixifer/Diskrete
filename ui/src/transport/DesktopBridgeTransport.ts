@@ -422,8 +422,32 @@ export class DesktopBridgeControlTransport implements ControlTransport {
     return `/api/v1/torrents/${torrentId}/stream/${fileIndex}`;
   }
 
-  pickDirectory(): Promise<string | null> {
-    return this.bridge.pickDirectory ? this.bridge.pickDirectory() : Promise.resolve(null);
+  async pickDirectory(): Promise<string | null> {
+    if (!this.bridge.pickDirectory) {
+      return null;
+    }
+    const picked = await this.bridge.pickDirectory();
+    if (picked && !this.sessionCtx.approvedSaveRoots.includes(picked)) {
+      this.sessionCtx = {
+        ...this.sessionCtx,
+        approvedSaveRoots: [...this.sessionCtx.approvedSaveRoots, picked],
+      };
+    }
+    return picked;
+  }
+
+  async removeApprovedSaveRoot(path: string): Promise<string[] | null> {
+    if (!this.bridge.removeApprovedSaveRoot) {
+      return null;
+    }
+    const updated = await this.bridge.removeApprovedSaveRoot(path);
+    if (updated) {
+      this.sessionCtx = {
+        ...this.sessionCtx,
+        approvedSaveRoots: [...updated],
+      };
+    }
+    return updated;
   }
 
   runLeakSelfTest(settings: AppSettings): Promise<LeakSelfTestReport> | never {

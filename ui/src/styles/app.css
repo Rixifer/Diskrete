@@ -2415,6 +2415,20 @@ button.sb-kv-row.is-hintable.is-open .sb-kv-k {
   bottom: calc(100% + 5px);
 }
 
+.row-actions-menu.is-portaled,
+.sort-menu-popover.is-portaled,
+.columns-menu-popover.is-portaled {
+  margin: 0;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  z-index: 90;
+}
+
+.row-actions-menu.is-portaled.is-upward {
+  top: auto;
+  bottom: auto;
+}
+
 .row-actions-item {
   width: 100%;
   display: flex;
@@ -2444,6 +2458,7 @@ button.sb-kv-row.is-hintable.is-open .sb-kv-k {
 }
 
 .row-actions-divider {
+  border: 0;
   height: 1px;
   margin: 3px 6px;
   background: var(--border);

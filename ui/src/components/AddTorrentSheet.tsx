@@ -13,6 +13,8 @@ export interface AddTorrentSheetProps {
   transport: ControlTransport;
   capabilities: RbacCapabilities;
   approvedSaveRoots: string[];
+  defaultSavePath?: string;
+  onApprovedRootAuthorized?: (root: string) => void;
   initialSearchQuery?: string;
   onAdded: (torrentId: number) => void;
   onClose: () => void;
@@ -120,6 +122,8 @@ export const AddTorrentSheet: React.FC<AddTorrentSheetProps> = ({
   transport,
   capabilities,
   approvedSaveRoots,
+  defaultSavePath,
+  onApprovedRootAuthorized,
   initialSearchQuery,
   onAdded,
   onClose,
@@ -131,7 +135,23 @@ export const AddTorrentSheet: React.FC<AddTorrentSheetProps> = ({
   const [selectedFileSize, setSelectedFileSize] = useState<number | null>(null);
   const [selectedFilePrivate, setSelectedFilePrivate] = useState<boolean | null>(null);
   const [isDragOver, setIsDragOver] = useState(false);
-  const [selectedRoot, setSelectedRoot] = useState<string>(approvedSaveRoots[0] ?? "/downloads");
+  const [extraApprovedRoots, setExtraApprovedRoots] = useState<string[]>([]);
+  const [pickingFolder, setPickingFolder] = useState(false);
+  const selectableRoots = useMemo(() => {
+    const merged: string[] = [];
+    for (const root of [...approvedSaveRoots, ...extraApprovedRoots]) {
+      if (root && !merged.includes(root)) {
+        merged.push(root);
+      }
+    }
+    return merged;
+  }, [approvedSaveRoots, extraApprovedRoots]);
+  const preferredInitialRoot =
+    defaultSavePath && selectableRoots.includes(defaultSavePath)
+      ? defaultSavePath
+      : (selectableRoots[0] ?? "/downloads");
+  const [selectedRoot, setSelectedRoot] = useState<string>(preferredInitialRoot);
+  const hasUserChosenRootRef = useRef(false);
   const [useCustomPath, setUseCustomPath] = useState(false);
   const [customPath, setCustomPath] = useState("");
   const [paused, setPaused] = useState(false);
@@ -148,6 +168,7 @@ export const AddTorrentSheet: React.FC<AddTorrentSheetProps> = ({
   const magnetInputId = useId();
   const fileInputId = useId();
   const saveRootId = useId();
+  const saveFolderNoteId = useId();
   const customPathId = useId();
 
   const magnetTabRef = useRef<HTMLButtonElement | null>(null);
@@ -155,13 +176,28 @@ export const AddTorrentSheet: React.FC<AddTorrentSheetProps> = ({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const dragDepthRef = useRef(0);
 
+  const sessionCtx = transport.getSessionContext();
+  const isLocalDesktop = sessionCtx.isLocalIpc || sessionCtx.scope === "DesktopUi";
+  const canPickLocalFolder = Boolean(transport.pickDirectory) && isLocalDesktop;
+
   const magnetPreview = useMemo(() => parseMagnetPreview(magnetUri), [magnetUri]);
 
   useEffect(() => {
-    if (approvedSaveRoots.length > 0 && !approvedSaveRoots.includes(selectedRoot)) {
-      setSelectedRoot(approvedSaveRoots[0] ?? "/downloads");
+    if (selectableRoots.length === 0) return;
+    if (!hasUserChosenRootRef.current && defaultSavePath && selectableRoots.includes(defaultSavePath)) {
+      if (selectedRoot !== defaultSavePath) {
+        setSelectedRoot(defaultSavePath);
+      }
+      return;
     }
-  }, [approvedSaveRoots, selectedRoot]);
+    if (!selectableRoots.includes(selectedRoot)) {
+      setSelectedRoot(
+        defaultSavePath && selectableRoots.includes(defaultSavePath)
+          ? defaultSavePath
+          : (selectableRoots[0] ?? "/downloads"),
+      );
+    }
+  }, [selectableRoots, defaultSavePath, selectedRoot]);
 
   useEffect(() => {
     const queryStr =
@@ -269,6 +305,24 @@ export const AddTorrentSheet: React.FC<AddTorrentSheetProps> = ({
       e.preventDefault();
       const next = sourceKind === "magnet" ? "file" : "magnet";
       switchSourceKind(next, true);
+    }
+  };
+
+  const handlePickFolder = async () => {
+    if (!transport.pickDirectory || pickingFolder) return;
+    setErrorMsg(null);
+    setPickingFolder(true);
+    try {
+      const picked = await transport.pickDirectory();
+      if (!picked) return;
+      hasUserChosenRootRef.current = true;
+      setExtraApprovedRoots((prev) => (prev.includes(picked) ? prev : [...prev, picked]));
+      setSelectedRoot(picked);
+      onApprovedRootAuthorized?.(picked);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to choose download folder.");
+    } finally {
+      setPickingFolder(false);
     }
   };
 
@@ -642,32 +696,49 @@ export const AddTorrentSheet: React.FC<AddTorrentSheetProps> = ({
               <label htmlFor={saveRootId} className="add-torrent-field-label">
                 Save Folder
               </label>
-              <div className="add-torrent-select-wrap">
-                <select
-                  id={saveRootId}
-                  className="add-torrent-select"
-                  aria-label="Save Folder"
-                  value={selectedRoot}
-                  disabled={capabilities.canUseCustomSavePath && useCustomPath}
-                  onChange={(e) => setSelectedRoot(e.target.value)}
-                >
-                  {approvedSaveRoots.map((root) => (
-                    <option key={root} value={root}>
-                      {root}
-                    </option>
-                  ))}
-                </select>
-                <span className="add-torrent-select-chevron" aria-hidden="true">
-                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none">
-                    <path
-                      d="m6 9 6 6 6-6"
-                      stroke="currentColor"
-                      strokeWidth="1.9"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                    />
-                  </svg>
-                </span>
+              <div className="add-torrent-dest-row">
+                <div className="add-torrent-select-wrap">
+                  <select
+                    id={saveRootId}
+                    className="add-torrent-select"
+                    aria-label="Save Folder"
+                    aria-describedby={!capabilities.canUseCustomSavePath ? saveFolderNoteId : undefined}
+                    value={selectedRoot}
+                    disabled={capabilities.canUseCustomSavePath && useCustomPath}
+                    onChange={(e) => {
+                      hasUserChosenRootRef.current = true;
+                      setSelectedRoot(e.target.value);
+                    }}
+                  >
+                    {selectableRoots.map((root) => (
+                      <option key={root} value={root}>
+                        {root}
+                      </option>
+                    ))}
+                  </select>
+                  <span className="add-torrent-select-chevron" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" width="14" height="14" fill="none">
+                      <path
+                        d="m6 9 6 6 6-6"
+                        stroke="currentColor"
+                        strokeWidth="1.9"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                    </svg>
+                  </span>
+                </div>
+                {canPickLocalFolder && !(capabilities.canUseCustomSavePath && useCustomPath) && (
+                  <button
+                    type="button"
+                    className="btn-compact add-torrent-browse-btn"
+                    data-testid="add-torrent-pick-folder-btn"
+                    disabled={pickingFolder || submitting}
+                    onClick={() => void handlePickFolder()}
+                  >
+                    {pickingFolder ? "Authorizing..." : "Choose Folder..."}
+                  </button>
+                )}
               </div>
             </div>
 
@@ -682,7 +753,7 @@ export const AddTorrentSheet: React.FC<AddTorrentSheetProps> = ({
                   <span className="add-torrent-option-copy">
                     <span className="add-torrent-option-title">Use a custom folder path</span>
                     <span className="add-torrent-option-hint">
-                      Override approved roots with an explicit directory path
+                      Save outside your approved download folders by entering a custom path.
                     </span>
                   </span>
                 </label>
@@ -705,7 +776,11 @@ export const AddTorrentSheet: React.FC<AddTorrentSheetProps> = ({
                 )}
               </div>
             ) : (
-              <p className="add-torrent-confinement-note" data-testid="save-root-confinement-note">
+              <p
+                id={saveFolderNoteId}
+                className="add-torrent-confinement-note"
+                data-testid="save-root-confinement-note"
+              >
                 <svg viewBox="0 0 24 24" width="14" height="14" fill="none" aria-hidden="true">
                   <path
                     d="M12 3 5 6v6c0 4.5 3 8.4 7 9.5 4-1.1 7-5 7-9.5V6l-7-3Z"
@@ -715,7 +790,13 @@ export const AddTorrentSheet: React.FC<AddTorrentSheetProps> = ({
                     strokeLinejoin="round"
                   />
                 </svg>
-                <span>Remote sessions can save only to approved folders.</span>
+                <span>
+                  {canPickLocalFolder
+                    ? "Use Choose Folder... to pick and approve any folder on this PC. Diskrete only writes to folders you approve."
+                    : isLocalDesktop
+                      ? "Downloads save only to approved download folders. Manage your approved folders in Settings."
+                      : "Remote sessions can only save to approved download folders. To approve a new folder, add it in Diskrete on the host PC or sign in with Admin access."}
+                </span>
               </p>
             )}
           </section>

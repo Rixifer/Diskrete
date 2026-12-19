@@ -362,6 +362,12 @@ try {
     await page.getByTestId("first-run-wizard").waitFor({ state: "hidden" });
   }
 
+  const netDetails = page.getByTestId("sb-network-details");
+  if (await netDetails.isVisible().catch(() => false)) {
+    if ((await netDetails.getAttribute("open")) === null) {
+      await netDetails.locator("summary").click();
+    }
+  }
   await page.getByTestId("ws-state-badge").waitFor({ state: "visible" });
   try {
     await page.waitForFunction(
@@ -380,6 +386,7 @@ try {
   record("live-auth-and-websocket", true, "Signed in and reached Live WebSocket state", initShot);
 
   // 2. Create a real torrent from sample-asset.bin & start seeding immediately
+  await page.getByTestId("columns-picker-btn").click();
   await page.getByTestId("open-create-torrent-btn").click();
   await page.getByTestId("create-torrent-modal").waitFor({ state: "visible" });
   await page.getByTestId("create-source-path-input").fill(sampleFile);
@@ -417,6 +424,7 @@ try {
   record("live-inspector-5-tabs-and-cluster", true, "All 5 live Inspector tabs loaded", inspectorShot);
 
   // 4. Open TrackerManagerModal against real daemon
+  await page.getByTestId("columns-picker-btn").click();
   await page.getByTestId("open-tracker-manager-btn").click();
   await page.getByTestId("tracker-manager-modal").waitFor({ state: "visible" });
   await page.getByTestId("tracker-summary-pane").waitFor({ state: "visible" });
@@ -431,7 +439,7 @@ try {
   await page.getByTestId("settings-view").waitFor({ state: "visible" });
   for (const label of [
     "Privacy & Network",
-    "Downloads & Save Roots",
+    "Downloads & Folders",
     "Speed & Queue",
     "Remote Access & Pairing",
     "Automation",
@@ -480,6 +488,7 @@ try {
   void leakShot;
 
   // 7. Pause, resume, and remove the created torrent cleanly
+  await page.getByRole("button", { name: /^Downloads$/i }).first().click();
   await page.getByTestId("sidebar-filter-all").click();
   const inspVisible = await page.getByTestId("inspector-panel").isVisible().catch(() => false);
   if (!inspVisible) {

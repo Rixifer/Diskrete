@@ -383,6 +383,29 @@ impl DaemonInstance {
         let effective_approved_roots = persisted_roots
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| cfg.approved_save_roots.clone());
+        let persisted_default_save_path: Option<String> =
+            match state.load_meta("default_save_path").await {
+                Ok(Some(bytes)) => serde_json::from_slice::<String>(&bytes)
+                    .ok()
+                    .and_then(|raw| bt_state::sanitize_resume_save_path(&raw).ok()),
+                _ => None,
+            };
+        let effective_default_save_path: Option<String> = match persisted_default_save_path {
+            Some(p)
+                if effective_approved_roots.is_empty()
+                    || bt_api::validate_save_path_against(
+                        &p,
+                        RbacScope::DesktopUi,
+                        &effective_approved_roots,
+                    )
+                    .is_ok() =>
+            {
+                Some(p)
+            }
+            _ => effective_approved_roots
+                .first()
+                .map(|p| p.to_string_lossy().into_owned()),
+        };
         if apply_engine_sandbox {
             for root in &effective_approved_roots {
                 if !root.as_os_str().is_empty() {
@@ -693,6 +716,9 @@ impl DaemonInstance {
                 }
                 if let Some(sched) = persisted_schedule {
                     runtime.automation().set_scheduler(sched);
+                }
+                if let Some(ref default_sp) = effective_default_save_path {
+                    let _ = runtime.automation().set_default_save_path(default_sp, None);
                 }
                 let initial_lifecycle =
                     persisted_lifecycle.unwrap_or_else(|| cfg.lifecycle.clone());

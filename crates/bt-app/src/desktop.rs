@@ -1719,6 +1719,170 @@ impl DesktopBridgeHandler {
         ))
     }
 
+    /// Trusted-host removal of an approved download folder confirmed via a native OS dialog.
+    ///
+    /// Routes the mutation through the Supervisor's in-memory `Admin` channel (or direct embedded
+    /// runtime) while keeping the WebView's bearer token confined to `RbacScope::DesktopUi`.
+    pub async fn remove_approved_save_root(&self, path: &Path) -> Result<Vec<String>, AppError> {
+        if !self.is_local_ipc {
+            return Err(AppError::InvalidArgs(
+                "native folder removal is unavailable in remote thin-client mode".to_owned(),
+            ));
+        }
+        let sanitized = bt_state::sanitize_resume_save_path(&path.to_string_lossy())
+            .map_err(|e| AppError::InvalidArgs(format!("invalid selected folder: {e}")))?;
+        let candidate = PathBuf::from(&sanitized);
+        if !candidate.is_absolute() {
+            return Err(AppError::InvalidArgs(format!(
+                "selected folder '{}' must be an absolute path",
+                candidate.display()
+            )));
+        }
+
+        let extract_roots_and_default =
+            |resp: &bt_api::HttpResponse| -> Option<(Vec<String>, Option<String>)> {
+                if resp.status != 200 {
+                    return None;
+                }
+                let payload = serde_json::from_slice::<serde_json::Value>(&resp.body).ok()?;
+                let roots = payload
+                    .get("approved_save_roots")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok())?;
+                let default_path = payload
+                    .get("default_save_path")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+                Some((roots, default_path))
+            };
+        let extract_ready_roots = |resp: &bt_api::HttpResponse| -> Option<Vec<String>> {
+            if resp.status != 200 {
+                return None;
+            }
+            let payload = serde_json::from_slice::<serde_json::Value>(&resp.body).ok()?;
+            if payload
+                .get("respawn_required")
+                .and_then(serde_json::Value::as_bool)
+                != Some(false)
+            {
+                return None;
+            }
+            payload
+                .get("approved_save_roots")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok())
+        };
+
+        let client = self
+            .client
+            .read()
+            .map_err(|_| AppError::InvalidArgs("bridge client lock poisoned".to_owned()))?
+            .clone();
+
+        let (current_roots, current_default) = match client
+            .raw_request("GET", "/api/v1/admin/network", &[], None)
+            .await
+        {
+            Ok(resp) => extract_roots_and_default(&resp).unwrap_or_else(|| {
+                (
+                    self.approved_save_roots
+                        .read()
+                        .map(|g| g.clone())
+                        .unwrap_or_default(),
+                    None,
+                )
+            }),
+            Err(_) => (
+                self.approved_save_roots
+                    .read()
+                    .map(|g| g.clone())
+                    .unwrap_or_default(),
+                None,
+            ),
+        };
+
+        if !current_roots
+            .iter()
+            .any(|r| crate::supervisor::same_save_root_path(r, &sanitized))
+        {
+            return Err(AppError::InvalidArgs(
+                "folder is not in approved download folders".to_owned(),
+            ));
+        }
+
+        let remaining: Vec<String> = current_roots
+            .into_iter()
+            .filter(|r| !crate::supervisor::same_save_root_path(r, &sanitized))
+            .collect();
+        if remaining.is_empty() {
+            return Err(AppError::InvalidArgs(
+                "at least one approved download folder is required".to_owned(),
+            ));
+        }
+
+        let mut supervised_guard = self.supervised.lock().await;
+        if let Some(ref mut sup) = *supervised_guard {
+            sup.remove_save_root(&candidate)?;
+            drop(supervised_guard);
+
+            let wait_start = std::time::Instant::now();
+            while wait_start.elapsed() < std::time::Duration::from_secs(12) {
+                if let Ok(net_resp) = client
+                    .raw_request("GET", "/api/v1/admin/network", &[], None)
+                    .await
+                    && let Some(roots) = extract_ready_roots(&net_resp)
+                    && !roots
+                        .iter()
+                        .any(|r| crate::supervisor::same_save_root_path(r, &sanitized))
+                {
+                    if let Ok(mut guard) = self.approved_save_roots.write() {
+                        *guard = roots.clone();
+                    }
+                    return Ok(roots);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            return Err(AppError::InvalidArgs(
+                "timed out waiting for supervised engine to remove approved folder".to_owned(),
+            ));
+        }
+        drop(supervised_guard);
+
+        let daemon_guard = self.daemon.lock().await;
+        if daemon_guard.is_some() {
+            drop(daemon_guard);
+            let remaining_paths: Vec<PathBuf> = remaining.iter().map(PathBuf::from).collect();
+            let mut body = serde_json::json!({ "approved_save_roots": remaining });
+            if let Some(cur_default) = current_default
+                && bt_api::validate_save_path_against(
+                    &cur_default,
+                    RbacScope::DesktopUi,
+                    &remaining_paths,
+                )
+                .is_err()
+                && let Some(first) = remaining.first()
+                && let Some(obj) = body.as_object_mut()
+            {
+                obj.insert(
+                    "default_save_path".to_owned(),
+                    serde_json::Value::String(first.clone()),
+                );
+            }
+            client
+                .request_json("PUT", "/api/v1/admin/network", &body)
+                .await?;
+            if let Ok(mut guard) = self.approved_save_roots.write() {
+                *guard = remaining.clone();
+            }
+            return Ok(remaining);
+        }
+        drop(daemon_guard);
+
+        Err(AppError::InvalidArgs(
+            "native folder removal is unavailable in remote thin-client mode".to_owned(),
+        ))
+    }
+
     /// Dispatches one HTTP-over-IPC or HTTP-over-Pinned-TLS bridge call matching `BtDesktopBridge.request`.
     pub async fn request(
         &self,
@@ -3103,6 +3267,9 @@ pub const fn preload_bridge_script() -> &'static str {
     pickDirectory: function () {
       return invokeTauri('desktop_pick_directory', {});
     },
+    removeApprovedSaveRoot: function (path) {
+      return invokeTauri('desktop_remove_approved_save_root', { path: path });
+    },
     revealPath: function (path) {
       return invokeTauri('desktop_reveal_path', { path: path });
     },
@@ -3222,6 +3389,9 @@ pub const fn preload_bridge_script() -> &'static str {
     },
     pickDirectory: function () {
       return invokeTauri('desktop_pick_directory', {});
+    },
+    removeApprovedSaveRoot: function (path) {
+      return invokeTauri('desktop_remove_approved_save_root', { path: path });
     },
     revealPath: function (path) {
       return invokeTauri('desktop_reveal_path', { path: path });
@@ -3799,6 +3969,12 @@ pub fn audit_tauri_capabilities_json(raw_json: &str) -> Result<(), AppError> {
         }
     }
     Ok(())
+}
+
+/// Sanitizes a candidate approved download folder path for trusted-host dialogs.
+pub fn sanitize_approved_save_root(raw: &str) -> Result<String, AppError> {
+    bt_state::sanitize_resume_save_path(raw)
+        .map_err(|e| AppError::InvalidArgs(format!("invalid folder path: {e}")))
 }
 
 /// Checks whether a local filesystem path exists without leaking external directory capabilities.

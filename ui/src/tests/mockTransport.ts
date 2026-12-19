@@ -1,6 +1,6 @@
 import { vi } from "vitest";
 import { sanitizeStreamUrl } from "../security/urlSafety";
-import { ApiTransportError, type ControlTransport, type TransportSessionContext, type WsConnectionState } from "../transport/ControlTransport";
+import { ApiTransportError, type ControlTransport, type TransportMode, type TransportSessionContext, type WsConnectionState } from "../transport/ControlTransport";
 import type {
   AddTorrentRequest,
   AddTorrentResponse,
@@ -63,8 +63,10 @@ const MOCK_HTTPS_SCHEME = ["https", "://"].join("");
 const DEFAULT_MOCK_MANIFEST_URL = `${MOCK_HTTPS_SCHEME}releases.example/diskrete/release-manifest.json`;
 
 export interface MockTransportOptions {
+  mode?: TransportMode;
   scope?: RbacScope;
   authenticated?: boolean;
+  defaultSavePath?: string;
   approvedSaveRoots?: string[];
   allowStandardRemoteDeleteFiles?: boolean;
   torrents?: TorrentView[];
@@ -78,6 +80,7 @@ export interface MockTransportOptions {
   privacyHealth?: Partial<PrivacyHealthView>;
   sandboxTiers?: SandboxDiagnosticsView | null;
   pickDirectoryResult?: string | null;
+  enableRemoveApprovedSaveRoot?: boolean;
   enableDesktopMigration?: boolean;
   pickImportSourceResult?: string | null;
   migrationPreviewResult?: MigrationPlanSummary;
@@ -93,7 +96,7 @@ export interface MockTransportOptions {
 }
 
 export class MockControlTransport implements ControlTransport {
-  readonly mode = "https" as const;
+  readonly mode: TransportMode;
   private ctx: TransportSessionContext;
   private listeners = new Set<(pkt: DeltaSyncPacket) => void>();
   private stateListeners = new Set<(st: WsConnectionState) => void>();
@@ -176,7 +179,9 @@ export class MockControlTransport implements ControlTransport {
   readonly executeMigrationSpy = vi.fn<
     (sourceDir: string, options: MigrationScanOptions, authorizeRoots: boolean) => void
   >();
+  readonly removeApprovedSaveRootSpy = vi.fn<(path: string) => void>();
   pickDirectory?: () => Promise<string | null>;
+  removeApprovedSaveRoot?: (path: string) => Promise<string[] | null>;
   pickImportSource?: (sourceKind: MigrationSourceKind) => Promise<string | null>;
   previewMigration?: (
     sourceDir: string,
@@ -189,11 +194,12 @@ export class MockControlTransport implements ControlTransport {
   ) => Promise<MigrationExecutionReport>;
 
   constructor(opts: MockTransportOptions = {}) {
+    this.mode = opts.mode ?? "https";
     this.ctx = {
-      mode: "https",
+      mode: this.mode,
       authenticated: opts.authenticated ?? true,
       scope: opts.scope ?? "Admin",
-      isLocalIpc: false,
+      isLocalIpc: this.mode === "ipc",
       basePath: "",
       approvedSaveRoots: opts.approvedSaveRoots ?? ["/downloads", "/media/movies"],
       allowStandardRemoteDeleteFiles: opts.allowStandardRemoteDeleteFiles ?? false,
@@ -273,7 +279,29 @@ export class MockControlTransport implements ControlTransport {
       : undefined;
     if (opts.pickDirectoryResult !== undefined) {
       const picked = opts.pickDirectoryResult;
-      this.pickDirectory = vi.fn(async () => picked);
+      this.pickDirectory = vi.fn(async () => {
+        if (picked && !this.ctx.approvedSaveRoots.includes(picked)) {
+          this.ctx = {
+            ...this.ctx,
+            approvedSaveRoots: [...this.ctx.approvedSaveRoots, picked],
+          };
+        }
+        return picked;
+      });
+    }
+    if (opts.enableRemoveApprovedSaveRoot) {
+      this.removeApprovedSaveRoot = vi.fn(async (targetPath: string) => {
+        this.removeApprovedSaveRootSpy(targetPath);
+        const remaining = this.ctx.approvedSaveRoots.filter((r) => r !== targetPath);
+        if (remaining.length === 0) {
+          return null;
+        }
+        this.ctx = {
+          ...this.ctx,
+          approvedSaveRoots: remaining,
+        };
+        return [...remaining];
+      });
     }
     if (
       opts.enableDesktopMigration ||

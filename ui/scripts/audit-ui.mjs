@@ -621,6 +621,7 @@ try {
   await page.getByTestId("density-toggle-comfortable").click();
   await page.getByTestId("app-toast").waitFor({ state: "visible" });
 
+  await page.getByRole("button", { name: /^Downloads$/i }).first().click();
   await page.getByTestId("sidebar-filter-all").click();
   await page.getByTestId("torrent-row-1").waitFor({ state: "visible" });
   await page.waitForTimeout(120);
@@ -680,13 +681,7 @@ try {
   const recToastText = await page.getByTestId("app-toast").textContent();
 
   const summaryTipCount = await page.getByTestId("help-tip-watchdog-summary").count();
-  await page.getByTestId("watchdog-row-ipv6").hover();
-  const watchdogTooltip = page.getByRole("tooltip");
-  await watchdogTooltip.waitFor({ state: "visible" });
-  const watchdogBox = await watchdogTooltip.boundingBox();
   const privacyShot = await capture(page, "07-settings-privacy-1440.png");
-  await page.mouse.move(10, 10);
-  await page.keyboard.press("Escape");
 
   const settingsTabsAudit = await page.evaluate(() => {
     const tabs = Array.from(document.querySelectorAll(".settings-tabs .tab-btn"));
@@ -695,6 +690,20 @@ try {
       .map((t) => t.textContent?.trim());
     return { tabCount: tabs.length, clipped };
   });
+
+  await page.getByRole("button", { name: /^Downloads$/i }).first().click();
+  const netDetailsUi = page.getByTestId("sb-network-details");
+  if ((await netDetailsUi.getAttribute("open")) === null) {
+    await netDetailsUi.locator("summary").click();
+  }
+  await page.getByTestId("watchdog-row-ipv6").hover();
+  const watchdogTooltip = page.getByRole("tooltip");
+  await watchdogTooltip.waitFor({ state: "visible" });
+  const watchdogBox = await watchdogTooltip.boundingBox();
+  await page.mouse.move(10, 10);
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "Settings" }).click();
+  await page.getByRole("tab", { name: "Privacy & Network" }).click();
 
   record(
     "settings-privacy-feedback-and-watchdog",
@@ -765,6 +774,7 @@ try {
   // -----------------------------------------------------------------------
   // 10. Stress, Scale & Empty Fixtures (1440x900)
   // -----------------------------------------------------------------------
+  await page.getByRole("button", { name: /^Downloads$/i }).first().click();
   await page.getByTestId("sidebar-filter-all").click();
   await postDemoFixture(server.url, "stress");
   await page.getByTestId("torrent-row-6").waitFor({ state: "visible" });
@@ -1197,6 +1207,7 @@ try {
   // -----------------------------------------------------------------------
   // 13. Create Torrent Modal, Tracker Manager & Command Palette (1440x900)
   // -----------------------------------------------------------------------
+  await page.getByTestId("columns-picker-btn").click();
   await page.getByTestId("open-create-torrent-btn").click();
   await page.getByTestId("create-torrent-modal").waitFor({ state: "visible" });
   await page.getByTestId("create-source-path-input").fill("/downloads/DemoRelease");
@@ -1208,6 +1219,7 @@ try {
   const createOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
   await page.locator('[data-testid="create-torrent-modal"] button[aria-label^="Close"]').click();
 
+  await page.getByTestId("columns-picker-btn").click();
   await page.getByTestId("open-tracker-manager-btn").click();
   await page.getByTestId("tracker-manager-modal").waitFor({ state: "visible" });
   await page.getByTestId("tracker-summary-pane").waitFor({ state: "visible" });
@@ -1246,7 +1258,7 @@ try {
   await page.getByRole("button", { name: "Settings" }).click();
   await page.getByTestId("settings-view").waitFor({ state: "visible" });
 
-  await page.getByRole("tab", { name: "Downloads & Save Roots" }).click();
+  await page.getByRole("tab", { name: "Downloads & Folders" }).click();
   await page.waitForTimeout(200);
   await capture(page, "24-settings-downloads.png");
 
@@ -1394,6 +1406,7 @@ try {
     }, surfaceName);
 
   const settingsContrastIssues = await measureContrastIssues("daylight-settings");
+  await page.getByRole("button", { name: /^Downloads$/i }).first().click();
   await page.getByTestId("sidebar-filter-all").click();
   await page.getByTestId("torrent-row-3").click();
   await page.getByTestId("inspector-panel").waitFor({ state: "visible" });
@@ -1581,7 +1594,7 @@ try {
   });
   await desktopPage.goto(server.url, { waitUntil: "networkidle" });
   await desktopPage.getByRole("button", { name: "Settings" }).click();
-  await desktopPage.getByRole("tab", { name: "Downloads & Save Roots" }).click();
+  await desktopPage.getByRole("tab", { name: "Downloads & Folders" }).click();
   await desktopPage.getByTestId("open-migration-wizard-btn").click();
   await desktopPage.getByTestId("migration-pick-source-btn").click();
   await desktopPage.waitForFunction(

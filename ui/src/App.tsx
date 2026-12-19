@@ -15,7 +15,7 @@ import { PhonePairingModal } from "./components/PhonePairingModal";
 import { PrivacyStatusPill } from "./components/PrivacyStatusPill";
 import { SettingsView } from "./components/SettingsView";
 import { SwarmTelemetryCard } from "./components/SwarmTelemetryCard";
-import { orderTorrentsForDisplay, TorrentTable } from "./components/TorrentTable";
+import { orderTorrentsForDisplay, TorrentTable, type QueueGroupId } from "./components/TorrentTable";
 import { TrackerManagerModal } from "./components/TrackerManagerModal";
 import { canInstallUpdateInPlace } from "./components/UpdatesSettingsSection";
 import { revealAndEscapeBidi } from "./security/filenameSafety";
@@ -25,6 +25,7 @@ import {
   cancelSettingsDraft,
   cloneSettings,
   commitSettingsDraft,
+  computeDirtyKeys,
   createSettingsStoreState,
   updateSettingsDraft,
   type TransactionalSettingsStore,
@@ -240,6 +241,20 @@ export const App: React.FC<AppProps> = ({
   const [offset, setOffset] = useState(0);
   const [limit] = useState(100);
   const [selectedTorrentId, setSelectedTorrentId] = useState<number | null>(null);
+  const [collapsedGroups, setCollapsedGroups] = useState<ReadonlySet<QueueGroupId>>(
+    () => new Set(),
+  );
+  const handleToggleGroup = useCallback((groupId: QueueGroupId) => {
+    setCollapsedGroups((prev) => {
+      const next = new Set(prev);
+      if (next.has(groupId)) {
+        next.delete(groupId);
+      } else {
+        next.add(groupId);
+      }
+      return next;
+    });
+  }, []);
   const [actionError, setActionError] = useState<string | null>(null);
   const [toast, setToast] = useState<{
     id: number;
@@ -377,17 +392,33 @@ export const App: React.FC<AppProps> = ({
       }
       if (Array.isArray(resp.approved_save_roots) && resp.approved_save_roots.length > 0) {
         next.approvedSaveRoots = [...resp.approved_save_roots];
-        if (next.defaultSavePath === DEFAULT_APP_SETTINGS.defaultSavePath) {
-          next.defaultSavePath = resp.approved_save_roots[0] ?? next.defaultSavePath;
+      }
+      if (typeof resp.default_save_path === "string" && resp.default_save_path.trim().length > 0) {
+        const reportedDefault = resp.default_save_path;
+        if (
+          reportedDefault === DEFAULT_APP_SETTINGS.defaultSavePath &&
+          next.approvedSaveRoots.length > 0 &&
+          !next.approvedSaveRoots.includes(reportedDefault)
+        ) {
+          next.defaultSavePath = next.approvedSaveRoots[0] ?? reportedDefault;
+        } else {
+          next.defaultSavePath = reportedDefault;
         }
       } else if (
-        resp.default_save_path &&
+        next.approvedSaveRoots.length > 0 &&
         next.defaultSavePath === DEFAULT_APP_SETTINGS.defaultSavePath
       ) {
-        next.defaultSavePath = resp.default_save_path;
+        next.defaultSavePath = next.approvedSaveRoots[0] ?? next.defaultSavePath;
       }
       return createSettingsStoreState(next);
     });
+    if (Array.isArray(resp.approved_save_roots) && resp.approved_save_roots.length > 0) {
+      const nextRoots = [...resp.approved_save_roots];
+      setSessionCtx((prev) => ({
+        ...prev,
+        approvedSaveRoots: nextRoots,
+      }));
+    }
   }, []);
 
   const capabilities = useMemo(
@@ -411,6 +442,67 @@ export const App: React.FC<AppProps> = ({
     transport,
     applyAdminNetworkSnapshot,
   ]);
+
+  const handleApprovedRootAuthorized = useCallback(
+    (picked: string) => {
+      setSessionCtx((prev) =>
+        prev.approvedSaveRoots.includes(picked)
+          ? prev
+          : { ...prev, approvedSaveRoots: [...prev.approvedSaveRoots, picked] },
+      );
+      setSettingsStore((prev) => {
+        const rootsWereDirty = prev.dirtyKeys.includes("approvedSaveRoots");
+        const nextCommitted = cloneSettings(prev.committed);
+        const nextDraft = cloneSettings(prev.draft);
+        if (!nextCommitted.approvedSaveRoots.includes(picked)) {
+          nextCommitted.approvedSaveRoots = [...nextCommitted.approvedSaveRoots, picked];
+        }
+        if (!rootsWereDirty) {
+          nextDraft.approvedSaveRoots = [...nextCommitted.approvedSaveRoots];
+        } else if (!nextDraft.approvedSaveRoots.includes(picked)) {
+          nextDraft.approvedSaveRoots = [...nextDraft.approvedSaveRoots, picked];
+        }
+        return {
+          ...prev,
+          committed: nextCommitted,
+          draft: nextDraft,
+          dirtyKeys: computeDirtyKeys(nextCommitted, nextDraft),
+        };
+      });
+      void refreshAdminNetwork();
+    },
+    [refreshAdminNetwork],
+  );
+
+  const handleApprovedRootsReplaced = useCallback(
+    (roots: string[]) => {
+      const nextRoots = [...roots];
+      setSessionCtx((prev) => ({ ...prev, approvedSaveRoots: nextRoots }));
+      setSettingsStore((prev) => {
+        const defaultWasDirty = prev.dirtyKeys.includes("defaultSavePath");
+        const prevCommittedDefault = prev.committed.defaultSavePath;
+        const nextCommitted = cloneSettings(prev.committed);
+        const nextDraft = cloneSettings(prev.draft);
+        nextCommitted.approvedSaveRoots = [...nextRoots];
+        nextDraft.approvedSaveRoots = [...nextRoots];
+        if (nextRoots.length > 0 && !nextRoots.includes(nextCommitted.defaultSavePath)) {
+          const fallbackDefault = nextRoots[0] ?? nextCommitted.defaultSavePath;
+          nextCommitted.defaultSavePath = fallbackDefault;
+          if (!defaultWasDirty || nextDraft.defaultSavePath === prevCommittedDefault) {
+            nextDraft.defaultSavePath = fallbackDefault;
+          }
+        }
+        return {
+          ...prev,
+          committed: nextCommitted,
+          draft: nextDraft,
+          dirtyKeys: computeDirtyKeys(nextCommitted, nextDraft),
+        };
+      });
+      void refreshAdminNetwork();
+    },
+    [refreshAdminNetwork],
+  );
 
   useEffect(() => {
     if (!sessionCtx.authenticated) {
@@ -1596,8 +1688,8 @@ export const App: React.FC<AppProps> = ({
     !serverPaged &&
     visibleTorrents.length > 0;
   const keyboardOrderedTorrents = useMemo(
-    () => orderTorrentsForDisplay(visibleTorrents, isGroupedDisplay),
-    [visibleTorrents, isGroupedDisplay],
+    () => orderTorrentsForDisplay(visibleTorrents, isGroupedDisplay, collapsedGroups),
+    [visibleTorrents, isGroupedDisplay, collapsedGroups],
   );
 
   useEffect(() => {
@@ -1621,6 +1713,12 @@ export const App: React.FC<AppProps> = ({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.altKey || e.ctrlKey || e.metaKey) return;
       if (typeof document !== "undefined" && document.querySelector("dialog[open]")) return;
+      if (
+        typeof document !== "undefined" &&
+        document.querySelector('[data-floating-popover-open="true"]')
+      ) {
+        return;
+      }
       const target = e.target;
       if (target instanceof Element) {
         if (
@@ -1950,7 +2048,7 @@ export const App: React.FC<AppProps> = ({
                 layout="sidebar"
                 settings={settingsStore.committed}
                 wsState={wsState}
-                transportMode={transport.mode}
+                transportMode={sessionCtx.isLocalIpc ? "ipc" : "https"}
                 scope={sessionCtx.scope}
                 privacyHealth={statusInfo?.privacy_health ?? null}
                 privacyHealthStale={privacyHealthStale}
@@ -2042,6 +2140,8 @@ export const App: React.FC<AppProps> = ({
                       onRemoveTorrent={handleRemoveAction}
                       onNotify={showToast}
                       onOpenAddTorrent={handleOpenAddTorrent}
+                      collapsedGroups={collapsedGroups}
+                      onToggleGroup={handleToggleGroup}
                       ledgerTitle="Downloads"
                       onOpenCreateTorrent={
                         capabilities.canCreateTorrent && transport.createTorrent
@@ -2071,6 +2171,7 @@ export const App: React.FC<AppProps> = ({
                         localScannerName={localScanner?.engine_name ?? null}
                         stagingDir={settingsStore.committed.stagingDir}
                         approvedSaveRoots={approvedSaveRoots}
+                        onApprovedRootAuthorized={handleApprovedRootAuthorized}
                         heightPx={uiPrefs.inspectorHeightPx ?? DEFAULT_INSPECTOR_HEIGHT_PX}
                         onResizeHeight={handleUpdateInspectorHeight}
                         onClusterRelocated={serverPaged ? () => void refreshServerPage() : undefined}
@@ -2106,6 +2207,8 @@ export const App: React.FC<AppProps> = ({
                     onSaveSchedule={handleSaveSchedule}
                     onExportDiagnostics={handleExportDiagnostics}
                     onRefreshInterfaces={refreshAdminNetwork}
+                    onApprovedRootAuthorized={handleApprovedRootAuthorized}
+                    onApprovedRootsReplaced={handleApprovedRootsReplaced}
                     onUpdateField={handleUpdateSettingField}
                     onCancel={handleCancelSettings}
                     onApply={handleApplySettings}
@@ -2323,7 +2426,7 @@ export const App: React.FC<AppProps> = ({
                 layout="bar"
                 settings={settingsStore.committed}
                 wsState={wsState}
-                transportMode={transport.mode}
+                transportMode={sessionCtx.isLocalIpc ? "ipc" : "https"}
                 scope={sessionCtx.scope}
                 privacyHealth={statusInfo?.privacy_health ?? null}
                 privacyHealthStale={privacyHealthStale}
@@ -2377,6 +2480,25 @@ export const App: React.FC<AppProps> = ({
                     onRemoveTorrent={handleRemoveAction}
                     onNotify={showToast}
                     onOpenAddTorrent={handleOpenAddTorrent}
+                    unregisteredCount={queueCounts.unregistered}
+                    collapsedGroups={collapsedGroups}
+                    onToggleGroup={handleToggleGroup}
+                    onOpenCreateTorrent={
+                      capabilities.canCreateTorrent && transport.createTorrent
+                        ? () => setCreateModalOpen(true)
+                        : undefined
+                    }
+                    onOpenTrackerManager={
+                      capabilities.canManageTrackers
+                        ? () => setTrackerModalOpen(true)
+                        : undefined
+                    }
+                    altSpeedActive={Boolean(scheduleInfo?.alt_active_now)}
+                    onToggleAltSpeed={
+                      capabilities.canManageAdminSettings && transport.updateAutomationSchedule
+                        ? () => void handleToggleAltSpeed()
+                        : undefined
+                    }
                   />
 
                   {selectedTorrent && (
@@ -2389,6 +2511,7 @@ export const App: React.FC<AppProps> = ({
                       localScannerName={localScanner?.engine_name ?? null}
                       stagingDir={settingsStore.committed.stagingDir}
                       approvedSaveRoots={approvedSaveRoots}
+                      onApprovedRootAuthorized={handleApprovedRootAuthorized}
                       onClusterRelocated={serverPaged ? () => void refreshServerPage() : undefined}
                       onPause={handlePauseAction}
                       onResume={handleResumeAction}
@@ -2406,6 +2529,7 @@ export const App: React.FC<AppProps> = ({
                   store={settingsStore}
                   transport={transport}
                   capabilities={capabilities}
+                  sessionScope={sessionCtx.scope}
                   detectedInterfaces={detectedInterfaces}
                   localScanner={localScanner}
                   lastLeakReport={lastLeakReport}
@@ -2421,6 +2545,8 @@ export const App: React.FC<AppProps> = ({
                   onSaveSchedule={handleSaveSchedule}
                   onExportDiagnostics={handleExportDiagnostics}
                   onRefreshInterfaces={refreshAdminNetwork}
+                  onApprovedRootAuthorized={handleApprovedRootAuthorized}
+                  onApprovedRootsReplaced={handleApprovedRootsReplaced}
                   onUpdateField={handleUpdateSettingField}
                   onCancel={handleCancelSettings}
                   onApply={handleApplySettings}
@@ -2505,6 +2631,8 @@ export const App: React.FC<AppProps> = ({
         capabilities={capabilities}
         detectedInterfaces={detectedInterfaces}
         onRefreshInterfaces={() => void refreshAdminNetwork()}
+        onApprovedRootAuthorized={handleApprovedRootAuthorized}
+        onApprovedRootsReplaced={handleApprovedRootsReplaced}
         onComplete={handleWizardComplete}
         onRunLeakTest={async (draftCfg) => {
           const rep = await runKillSwitchLeakSelfTest(draftCfg, transport, leakProbeOverride);
@@ -2546,6 +2674,8 @@ export const App: React.FC<AppProps> = ({
         transport={transport}
         capabilities={capabilities}
         approvedSaveRoots={approvedSaveRoots}
+        defaultSavePath={settingsStore.committed.defaultSavePath}
+        onApprovedRootAuthorized={handleApprovedRootAuthorized}
         initialSearchQuery={initialSearchQuery}
         onAdded={(newId) => {
           setAddSheetOpen(false);
@@ -2560,6 +2690,7 @@ export const App: React.FC<AppProps> = ({
         transport={transport}
         capabilities={capabilities}
         approvedSaveRoots={approvedSaveRoots}
+        onApprovedRootAuthorized={handleApprovedRootAuthorized}
         onCreatedSeed={(newId) => {
           setSelectedTorrentId(newId);
           if (serverPaged) void refreshServerPage();

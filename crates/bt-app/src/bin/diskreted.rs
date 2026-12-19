@@ -15,8 +15,35 @@ use bt_app::{
     parse_daemon_args_from, resolve_debug_log_from_env, role_from_raw_args, run_supervisor,
 };
 
+fn print_usage() {
+    println!(
+        "\
+Usage: diskreted [OPTIONS]
+
+Options:
+  --data-dir <PATH>          Daemon data directory
+  --save-root <PATH>         Approved download save root (repeatable)
+  --compartment-mode <MODE>  Network compartment policy (vpn, socks5, i2p, clearnet)
+  --lan-ip <IP>              Optional LAN HTTPS bind IP
+  --lan-port <PORT>          Optional LAN HTTPS bind port
+  --listen-port <PORT>       BitTorrent peer listener port
+  --password-file <PATH>     Read remote access password from file
+  --role <ROLE>              Process role (standalone, supervisor, engine, parser-worker, exec-launcher)
+  --debug-log <PATH>         Optional redacted debug log file path
+  --debug-stderr             Also emit redacted debug logs to stderr
+  --no-dht                   Disable DHT
+  --no-utp                   Disable uTP
+  --no-tcp-listener          Disable TCP peer listener
+  -h, --help                 Print this help message"
+    );
+}
+
 fn main() -> ExitCode {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if raw_args.iter().any(|a| a == "--help" || a == "-h") {
+        print_usage();
+        return ExitCode::SUCCESS;
+    }
     let role = match role_from_raw_args(&raw_args) {
         Ok(r) => r,
         Err(err) => {

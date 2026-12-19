@@ -199,9 +199,11 @@ export const TrackerManagerModal: React.FC<TrackerManagerModalProps> = ({
   useEffect(() => {
     modalSessionRef.current += 1;
     if (!open) {
-      // Clear any typed tracker passkey from React state as soon as the modal closes.
+      // Clear any typed tracker passkey and reset view state as soon as the modal closes.
       setNewPasskey("");
       setShowPasskey(false);
+      setTab("summary");
+      setOpKind("swap_domain");
       return;
     }
     setFromDomain(initialDomainFilter);

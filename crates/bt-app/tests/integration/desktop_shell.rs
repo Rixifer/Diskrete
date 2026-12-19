@@ -2181,6 +2181,15 @@ async fn prepare_verified_update_install_rehashes_staged_artifact_and_fails_clos
     let preload = preload_bridge_script();
     assert!(preload.contains("desktop_install_verified_update"));
     assert!(preload.contains("installVerifiedUpdate"));
+    assert!(preload.contains("desktop_remove_approved_save_root"));
+    assert!(preload.contains("removeApprovedSaveRoot"));
+    let caps_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../src-tauri/capabilities/default.json");
+    let caps_raw = must(std::fs::read_to_string(&caps_path), "read default.json");
+    must(
+        bt_app::audit_tauri_capabilities_json(&caps_raw),
+        "audit default.json capabilities",
+    );
 
     let base = make_temp_dir("upd-apply");
     let save_root = base.join("downloads");

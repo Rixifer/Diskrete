@@ -63,7 +63,7 @@ describe("Group 5: First-Run Privacy Wizard & One-Click Kill-Switch Leak Self-Te
     await user.click(screen.getByRole("button", { name: /Run Leak Self-Test/i }));
 
     await waitFor(() => {
-      expect(screen.getByTestId("leak-test-overall")).toHaveTextContent("WARN — Live Drop Test Unverified");
+      expect(screen.getByTestId("leak-test-overall")).toHaveTextContent("WARN: Live Drop Test Unverified");
     });
     expect(screen.getByTestId("leak-badge-bound-interface")).toHaveTextContent("PASS");
     expect(screen.getByTestId("leak-badge-dns-leak")).toHaveTextContent("WARN");
@@ -87,7 +87,7 @@ describe("Group 5: First-Run Privacy Wizard & One-Click Kill-Switch Leak Self-Te
     await user.click(screen.getByRole("button", { name: /Run Leak Self-Test/i }));
 
     await waitFor(() => {
-      expect(screen.getByTestId("leak-test-overall")).toHaveTextContent("FAIL — Leak Risk Detected");
+      expect(screen.getByTestId("leak-test-overall")).toHaveTextContent("FAIL: Leak Risk Detected");
     });
     expect(screen.getByTestId("leak-badge-bound-interface")).toHaveTextContent("FAIL");
     expect(screen.getByTestId("leak-step-bound-interface")).toHaveTextContent(/Live daemon policy is Clearnet/i);
@@ -114,7 +114,7 @@ describe("Group 5: First-Run Privacy Wizard & One-Click Kill-Switch Leak Self-Te
     await user.click(screen.getByRole("button", { name: /Run Leak Self-Test/i }));
 
     await waitFor(() => {
-      expect(screen.getByTestId("leak-test-overall")).toHaveTextContent("FAIL — Leak Risk Detected");
+      expect(screen.getByTestId("leak-test-overall")).toHaveTextContent("FAIL: Leak Risk Detected");
     });
     expect(screen.getByTestId("leak-badge-dns-leak")).toHaveTextContent("FAIL");
     expect(screen.getByTestId("leak-badge-simulated-drop")).toHaveTextContent("FAIL");
@@ -342,11 +342,11 @@ describe("Group 5: First-Run Privacy Wizard & One-Click Kill-Switch Leak Self-Te
     await user.click(screen.getByRole("button", { name: "Next" }));
     await user.click(screen.getByRole("button", { name: "Next" }));
 
-    // Native folder picker populates Default Save Path; DesktopUi omits manual approvedSaveRoots editor.
-    expect(screen.queryByLabelText("New Approved Save Root")).not.toBeInTheDocument();
+    // Native folder picker populates Default Download Folder; DesktopUi omits manual approvedSaveRoots editor.
+    expect(screen.queryByLabelText("New Approved Download Folder")).not.toBeInTheDocument();
     await user.click(screen.getByTestId("wizard-pick-folder-btn"));
     await waitFor(() => {
-      expect((screen.getByLabelText("Default Save Path") as HTMLInputElement).value).toBe(
+      expect((screen.getByLabelText("Default Download Folder") as HTMLInputElement).value).toBe(
         "/home/alice/Downloads",
       );
     });

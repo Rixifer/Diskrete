@@ -530,6 +530,8 @@ function makeInitialState() {
       { token_id: "tok_cli_monitor", scope: "ReadOnly", expires_at_ms: null, is_cookie_session: false },
     ],
     ipv6LeakRisk: true,
+    externalIpWarning: null,
+    forceOffline: false,
     unconfigured: false,
     schedule: {
       enabled: false,
@@ -827,14 +829,19 @@ export async function startDemoServer({
         ? "unconfigured"
         : state.networkSettings.compartmentMode,
       compartment_ready:
-        !state.unconfigured && state.networkSettings.compartmentMode !== "clearnet",
+        !state.unconfigured &&
+        !state.forceOffline &&
+        state.networkSettings.compartmentMode !== "clearnet",
       restart_required: false,
+      external_ip_warning: state.externalIpWarning,
       privacy_health: {
         compartment_mode: state.unconfigured
           ? "unconfigured"
           : state.networkSettings.compartmentMode,
         compartment_ready:
-          !state.unconfigured && state.networkSettings.compartmentMode !== "clearnet",
+          !state.unconfigured &&
+          !state.forceOffline &&
+          state.networkSettings.compartmentMode !== "clearnet",
         bound_interface: state.networkSettings.vpnInterfaceName,
         dns_policy: state.networkSettings.dnsPolicy,
         ipv6_leak_risk: state.ipv6LeakRisk,
@@ -890,11 +897,13 @@ export async function startDemoServer({
         const scope =
           pw === "standard"
             ? "StandardRemote"
-            : pw === "readonly"
-              ? "ReadOnly"
-              : pw === "stream"
-                ? "StreamOnly"
-                : "Admin";
+            : pw === "arr"
+              ? "ArrAutomation"
+              : pw === "readonly"
+                ? "ReadOnly"
+                : pw === "stream"
+                  ? "StreamOnly"
+                  : "Admin";
         return sendJson(res, 200, {
           token_id: `tok_login_${scope.toLowerCase()}`,
           raw_token: `demo-token-${scope.toLowerCase()}`,
@@ -1836,9 +1845,84 @@ export async function startDemoServer({
         state.trackersByTorrent = fresh.trackersByTorrent;
         state.trackerPolicies = fresh.trackerPolicies;
         state.updates = fresh.updates;
+        state.orphanToken = fresh.orphanToken;
+        state.ipv6LeakRisk = fresh.ipv6LeakRisk;
+        state.externalIpWarning = fresh.externalIpWarning;
+        state.forceOffline = fresh.forceOffline;
         state.unconfigured = false;
         broadcastFullSnapshot();
         return sendJson(res, 200, { ok: true, fixture: "reset", count: state.torrents.length });
+      }
+
+      if (pathname === "/api/v1/demo/single-seeding" && method === "POST") {
+        const fresh = makeInitialState();
+        state.torrents = fresh.torrents.filter((t) => t.id === 4);
+        state.filesByTorrent = fresh.filesByTorrent;
+        state.unconfigured = false;
+        broadcastFullSnapshot();
+        return sendJson(res, 200, { ok: true, fixture: "single-seeding", count: state.torrents.length });
+      }
+
+      if (pathname === "/api/v1/demo/advisories" && method === "POST") {
+        state.ipv6LeakRisk = true;
+        state.forceOffline = true;
+        state.externalIpWarning = "Observed exit IP differs from bound VPN tunnel.";
+        return sendJson(res, 200, {
+          ok: true,
+          fixture: "advisories",
+          ipv6_leak_risk: state.ipv6LeakRisk,
+          force_offline: state.forceOffline,
+          external_ip_warning: state.externalIpWarning,
+        });
+      }
+
+      if (pathname === "/api/v1/demo/stale-orphan" && method === "POST") {
+        state.orphanToken = crypto.randomBytes(32).toString("hex");
+        return sendJson(res, 200, { ok: true, fixture: "stale-orphan" });
+      }
+
+      if (pathname === "/api/v1/demo/update-staged" && method === "POST") {
+        state.updates.last_checked_unix_secs = Math.floor(Date.now() / 1000);
+        state.updates.candidate = {
+          version: "0.5.0",
+          tag: "v0.5.0",
+          published_at: "2026-12-12T00:00:00Z",
+          seq: 4,
+          expires_at: "2027-01-12T00:00:00Z",
+          is_newer_than_current: true,
+          signature_verified: true,
+          manifest_sha256: "deadbeef".repeat(8),
+          recommended_artifact: {
+            target: "x86_64-pc-windows-msvc",
+            filename: "Diskrete_0.5.0_x64-setup.exe",
+            sha256: "abcdef01".repeat(8),
+            size_bytes: 28_311_552,
+          },
+          artifacts: [
+            {
+              target: "x86_64-pc-windows-msvc",
+              filename: "Diskrete_0.5.0_x64-setup.exe",
+              sha256: "abcdef01".repeat(8),
+              size_bytes: 28_311_552,
+            },
+          ],
+        };
+        if (reqUrl.searchParams.get("downloaded") === "1") {
+          state.updates.downloaded = {
+            version: "0.5.0",
+            tag: "v0.5.0",
+            target: "x86_64-pc-windows-msvc",
+            filename: "Diskrete_0.5.0_x64-setup.exe",
+            sha256: "abcdef01".repeat(8),
+            size_bytes: 28_311_552,
+            downloaded_path: "C:\\Users\\demo\\AppData\\Local\\Diskrete\\updates\\0.5.0\\Diskrete_0.5.0_x64-setup.exe",
+            verified: true,
+            already_downloaded: false,
+          };
+        } else {
+          state.updates.downloaded = null;
+        }
+        return sendJson(res, 200, { ok: true, fixture: "update-staged", updates: state.updates });
       }
 
       if (pathname === "/api/v1/demo/stress" && method === "POST") {
